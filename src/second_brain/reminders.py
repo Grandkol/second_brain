@@ -9,11 +9,14 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 
 from second_brain.digests import initialize_digests, send_digest
+from second_brain.task_sync import synchronize
+from second_brain.task_versions import initialize_versions
 from second_brain.tasks import InvalidTask, Task, read_task
 
 
 def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
     initialize_digests(db)
+    initialize_versions(db)
     db.execute("""
         CREATE TABLE IF NOT EXISTS task_signals (
             id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -119,8 +122,13 @@ def finish(database: str, signal: Signal, state: str) -> None:
 async def send_due(
     bot: Bot, owner_id: int, vault: Path, database: str, now: datetime
 ) -> None:
-    await send_digest(bot, owner_id, vault, database, now)
+    allowed = await synchronize(bot, owner_id, vault, database, now)
+    if allowed is None:
+        return
+    await send_digest(bot, owner_id, vault, database, now, allowed)
     for signal in await asyncio.to_thread(due_signals, database, bot.id, owner_id, now):
+        if signal.task_id not in allowed:
+            continue
         task = await asyncio.to_thread(
             claim, database, vault, bot.id, owner_id, signal, now
         )

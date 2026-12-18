@@ -78,6 +78,10 @@ def replace_document(
                 with document_directory(vault, path) as current:
                     if (
                         not os.path.sameopenfile(directory, current)
+                        or not os.stat(
+                            name, dir_fd=directory, follow_symlinks=False
+                        ).st_mode
+                        & 0o222
                         or not os.access(
                             name, os.W_OK, dir_fd=directory, follow_symlinks=False
                         )

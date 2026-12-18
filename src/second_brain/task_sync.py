@@ -1,0 +1,237 @@
+import asyncio
+from contextlib import suppress
+from datetime import datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import psycopg
+from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError
+
+from second_brain.task_files import documents, with_id
+from second_brain.task_versions import (
+    Connection,
+    archive,
+    blocked,
+    head,
+    remember,
+    snapshot,
+)
+from second_brain.task_write import replace_document
+from second_brain.vault import read_document
+
+
+def stable(
+    db: Connection, owner: tuple[int, int], path: Path, version: str, now: datetime
+) -> bool:
+    stamp = db.execute(
+        """INSERT INTO task_observations AS obs(bot_id,owner_id,path,version,since)
+        VALUES (%s,%s,%s,%s,%s) ON CONFLICT (bot_id,owner_id,path)
+        DO UPDATE SET version=excluded.version,since=excluded.since,warning=NULL,assigned=NULL
+        WHERE obs.version<>excluded.version OR obs.since>excluded.since""",
+        (*owner, str(path), version, now),
+    )
+    if stamp.rowcount:
+        return False
+    row = db.execute(
+        """SELECT since FROM task_observations WHERE bot_id=%s AND owner_id=%s AND path=%s""",
+        (*owner, str(path)),
+    ).fetchone()
+    return bool(row and now - row[0] >= timedelta(seconds=2))
+
+
+def absent(
+    db: Connection,
+    owner: tuple[int, int],
+    task_id: UUID,
+    path: Path,
+    vault: Path,
+    now: datetime,
+    warnings: list[str],
+) -> None:
+    if not stable(db, owner, path, "missing", now):
+        return
+    key = (*owner, task_id)
+    with db.transaction():
+        db.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (str(task_id),)
+        )
+        current = head(db, key)
+        if not current or current.conflict or current.path != str(path):
+            return
+        if not (vault / path.parent).is_dir() or (vault / path).exists():
+            return
+        if current.local_edit:
+            warnings.append(
+                f"Проверьте удаление и правку. Запись приостановлена. /sync {task_id}"
+            )
+        db.execute(
+            """UPDATE task_heads SET conflict=%s WHERE bot_id=%s AND owner_id=%s AND task_id=%s""",
+            ("delete-edit" if current.local_edit else "deleted", *key),
+        )
+        db.execute(
+            """DELETE FROM task_signals WHERE bot_id=%s AND owner_id=%s AND task_id=%s AND state='pending'""",
+            key,
+        )
+
+
+def outage(database: str, owner: tuple[int, int], now: datetime) -> list[str]:
+    with psycopg.connect(database) as db:
+        result = db.execute(
+            """INSERT INTO task_observations(bot_id,owner_id,path,version,since)
+            SELECT %s,%s,'','offline',%s
+            WHERE EXISTS (SELECT 1 FROM task_heads WHERE bot_id=%s AND owner_id=%s)
+            ON CONFLICT DO NOTHING""",
+            (*owner, now, *owner),
+        )
+        return (
+            [
+                "Хранилище недоступно или пропало несколько задач. Проверьте папки. Напоминания приостановлены."
+            ]
+            if result.rowcount
+            else []
+        )
+
+
+def scan(
+    database: str, vault: Path, bot_id: int, owner_id: int, now: datetime
+) -> tuple[set[UUID], list[str]]:
+    from second_brain.reminders import reconcile
+
+    owner = bot_id, owner_id
+    warnings: list[str] = []
+    allowed: set[UUID] = set()
+    with psycopg.connect(database, autocommit=True) as db:
+        db.execute(
+            "SELECT pg_advisory_lock(hashtextextended(%s,0))",
+            (f"scan:{bot_id}:{owner_id}",),
+        )
+        files = documents(vault)
+        paths = {
+            Path(path): task_id
+            for task_id, path in db.execute(
+                "SELECT task_id,path FROM task_heads WHERE bot_id=%s AND owner_id=%s AND conflict IS DISTINCT FROM 'deleted'",
+                owner,
+            )
+        }
+        seen = {doc.identifier for doc in files}
+        found = {doc.path for doc in files}
+        missing = [
+            (path, identity)
+            for path, identity in paths.items()
+            if identity not in seen
+            and path not in found
+            and not (vault / path).exists()
+        ]
+        if len(missing) > 1 or any(
+            not (vault / path.parent).is_dir() for path, _ in missing
+        ):
+            raise OSError("Incomplete Vault")
+        for path, identity in missing:
+            absent(db, owner, identity, path, vault, now, warnings)
+        warned: set[UUID | None] = set()
+        for doc in files:
+            version = sha256(doc.raw).hexdigest()
+            ready = stable(db, owner, doc.path, version, now)
+            task = doc.task
+            previous = paths.get(doc.path)
+            problem = doc.problem
+            if previous and previous != doc.identifier:
+                problem = "изменён или удалён UUID"
+            if not task and not problem and ready:
+                try:
+                    assigned = db.execute(
+                        """UPDATE task_observations SET assigned=COALESCE(assigned,%s)
+                        WHERE bot_id=%s AND owner_id=%s AND path=%s RETURNING assigned""",
+                        (uuid4(), *owner, str(doc.path)),
+                    ).fetchone()
+                    assert assigned
+                    task = with_id(doc, assigned[0])
+                    archive(db, (*owner, task.id), doc.raw)
+                    replace_document(vault, doc.path, doc.raw, task.raw)
+                    if read_document(vault, doc.path) != task.raw:
+                        continue
+                except ValueError:
+                    problem = "повреждены поля задачи"
+                except OSError:
+                    problem = "не удалось записать UUID, проверьте версию и права"
+            if problem:
+                identifier = previous or doc.identifier
+                if identifier:
+                    archive(db, (*owner, identifier), doc.raw)
+                if (
+                    ready
+                    and db.execute(
+                        """UPDATE task_observations SET warning=%s
+                    WHERE bot_id=%s AND owner_id=%s AND path=%s AND warning IS DISTINCT FROM %s""",
+                        (problem, *owner, str(doc.path), problem),
+                    ).rowcount
+                    and identifier not in warned
+                ):
+                    warnings.append(
+                        f"Проверьте файл {str(doc.path)[:500]}, {problem}. Запись приостановлена."
+                    )
+                    warned.add(identifier)
+                continue
+            if not task:
+                continue
+            key = (*owner, task.id)
+            with db.transaction():
+                db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                    (str(task.id),),
+                )
+                current = head(db, key)
+                if current and blocked(current, task):
+                    archive(db, key, task.raw)
+                    if current.conflict in (None, "deleted") and ready:
+                        reason = (
+                            "версии расходятся"
+                            if snapshot(db, key, current.common)
+                            else "нет общей версии"
+                        )
+                        if current.conflict == "deleted":
+                            reason = "после удаления получена копия"
+                        db.execute(
+                            """UPDATE task_heads SET conflict=%s
+                            WHERE bot_id=%s AND owner_id=%s AND task_id=%s""",
+                            (reason, *key),
+                        )
+                        warnings.append(
+                            f"Запись приостановлена, {reason}. Сверьте снимки /sync {task.id}"
+                        )
+                    continue
+                if ready and (
+                    not current
+                    or current.path != str(task.path)
+                    or current.version != task.version
+                ):
+                    if read_document(vault, task.path) != task.raw:
+                        continue
+                    remember(
+                        db, key, task, local_edit=bool(current and current.local_edit)
+                    )
+                    reconcile(db, bot_id, owner_id, task)
+                allowed.add(task.id)
+        db.execute(
+            "DELETE FROM task_observations WHERE bot_id=%s AND owner_id=%s AND path=''",
+            owner,
+        )
+    return allowed, warnings
+
+
+async def synchronize(
+    bot: Bot, owner_id: int, vault: Path, database: str, now: datetime
+) -> set[UUID] | None:
+    try:
+        allowed, warnings = await asyncio.to_thread(
+            scan, database, vault, bot.id, owner_id, now
+        )
+    except OSError:
+        allowed = None
+        warnings = await asyncio.to_thread(outage, database, (bot.id, owner_id), now)
+    for warning in warnings:
+        with suppress(TelegramAPIError, OSError):
+            await bot.send_message(owner_id, warning)
+    return allowed

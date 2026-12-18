@@ -2,11 +2,12 @@ import re
 from base64 import b32encode
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from uuid import UUID
 
-from second_brain.tasks import InvalidTask, Task, read_task
+from second_brain import task_files
+from second_brain.tasks import Task
 
-DIGEST_PATH = Path("Сводки/Задачи.md")
+DIGEST_PATH = task_files.DIGEST_PATH
+
 VIEWS = {
     "/today": "Сегодня",
     "/week": "Семь дней",
@@ -23,17 +24,14 @@ def open_command(task: Task) -> str:
 
 
 def active_tasks(vault: Path) -> list[Task]:
-    found: dict[UUID, Task] = {}
-    for path in sorted(vault.rglob("*.[mM][dD]")):
-        if path.relative_to(vault) == DIGEST_PATH:
-            continue
-        try:
-            task = read_task(vault, path.relative_to(vault))
-        except (InvalidTask, OSError):
-            continue
-        if task.status == "active":
-            found.setdefault(task.id, task)
-    return list(found.values())
+    try:
+        return [
+            task
+            for doc in task_files.documents(vault)
+            if (task := doc.task) and task.status == "active"
+        ]
+    except OSError:
+        return []
 
 
 def local_due(task: Task, now: datetime) -> date | None:
