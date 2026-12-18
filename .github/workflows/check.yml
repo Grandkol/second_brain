@@ -21,7 +21,4 @@ jobs:
         with:
           version-file: pyproject.toml
           enable-cache: false
-      - name: Run make check
-        run: |
-          export DATABASE_URL="postgresql://test:synthetic-${GITHUB_RUN_ID}@127.0.0.1:1/db"
-          make check
+      - run: make check

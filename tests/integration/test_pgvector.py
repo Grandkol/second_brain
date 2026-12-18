@@ -12,7 +12,7 @@ def test_pgvector_ranks_by_euclidean_distance() -> None:
         db.execute("CREATE TEMP TABLE samples (id text, embedding vector(2))")
         db.execute("INSERT INTO samples VALUES ('A', '[1,0]'), ('B', '[0,1]')")
 
-        for query, expected in [("[2,0]", ["B", "A"]), ("[0,2]", ["B", "A"])]:
+        for query, expected in [("[2,0]", ["A", "B"]), ("[0,2]", ["B", "A"])]:
             rows = db.execute(
                 "SELECT id, embedding <-> %s::vector AS distance FROM samples ORDER BY distance",
                 (query,),
