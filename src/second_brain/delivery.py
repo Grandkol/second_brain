@@ -24,24 +24,39 @@ def initialize(database: str) -> None:
         """)
 
 
+def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
+    with psycopg.connect(database) as db:
+        rows = db.execute(
+            """
+            SELECT message_id FROM telegram_captures
+            WHERE bot_id = %s AND chat_id = %s AND NOT answered
+            ORDER BY message_id
+            """,
+            (bot_id, owner_id),
+        )
+        return [row[0] for row in rows]
+
+
 def capture_note(
     database: str,
     vault: Path,
     key: tuple[int, int, int],
-    date: datetime,
-    text: str,
+    payload: tuple[datetime, str] | None,
 ) -> tuple[UUID, str | None]:
     with psycopg.connect(database, autocommit=True) as db:
-        # Commit the original payload before any file operation.
-        db.execute(
-            """
-            INSERT INTO telegram_captures
-                (bot_id, chat_id, message_id, note_id, created, pending_text)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
-            """,
-            (*key, uuid4(), date, text),
-        )
+        resume = True
+        if payload is not None:
+            # Commit the original payload before any file operation.
+            inserted = db.execute(
+                """
+                INSERT INTO telegram_captures
+                    (bot_id, chat_id, message_id, note_id, created, pending_text)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
+                """,
+                (*key, uuid4(), *payload),
+            )
+            resume = inserted.rowcount == 0
         with db.transaction():
             row = db.execute(
                 """
@@ -56,7 +71,7 @@ def capture_note(
             note_id, created, pending = row
             if pending is None:
                 return note_id, None
-            name = save_note(vault, created, pending, note_id)
+            name = save_note(vault, created, pending, note_id, resume=resume)
             db.execute(
                 "UPDATE telegram_captures SET pending_text = NULL WHERE note_id = %s",
                 (note_id,),

@@ -2,15 +2,17 @@ import asyncio
 import logging
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 
 import psycopg
 from aiogram import Bot, Dispatcher, loggers
 from aiogram.enums import ContentType
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.types import Message
 
-from second_brain.delivery import capture_note, initialize, mark_answered
-from second_brain.vault import save_note
+from second_brain.delivery import capture_note, initialize, mark_answered, unanswered
+from second_brain.vault import AmbiguousNote, save_note
 
 NON_TEXT_INPUT = {
     ContentType.ANIMATION,
@@ -48,6 +50,7 @@ def create_dispatcher(
     async def capture(message: Message, bot: Bot) -> None:
         if (
             message.chat.type != "private"
+            or message.chat.id != owner_id
             or message.from_user is None
             or message.from_user.id != owner_id
             or message.sender_chat is not None
@@ -78,43 +81,69 @@ def create_dispatcher(
         if not text.strip():
             await message.answer("Пришлите текст заметки отдельно или после /note.")
             return
+        await deliver(bot, message.message_id, (message.date, text))
+
+    @dispatcher.startup()
+    async def recover(bot: Bot) -> None:
+        if database is not None:
+            ids = await asyncio.to_thread(unanswered, database, bot.id, owner_id)
+            for message_id in ids:
+                await deliver(bot, message_id, None)
+
+    async def deliver(
+        bot: Bot, message_id: int, payload: tuple[datetime, str] | None
+    ) -> None:
         try:
             name: str | None
             if database is None:
-                name = save_note(vault, message.date, text)
+                assert payload is not None
+                name = save_note(vault, *payload)
             else:
-                key = (bot.id, message.chat.id, message.message_id)
+                key = (bot.id, owner_id, message_id)
                 note_id, name = await asyncio.to_thread(
-                    capture_note, database, vault, key, message.date, text
+                    capture_note, database, vault, key, payload
                 )
         except psycopg.Error:
-            await message.answer(
-                "Не удалось проверить сохранение заметки. Проверьте подключение к базе данных."
+            await bot.send_message(
+                owner_id,
+                "Не удалось проверить сохранение заметки. Проверьте подключение к базе данных. "
+                "Сохраните исходное сообщение до проверки.",
+            )
+            raise
+        except AmbiguousNote as error:
+            await bot.send_message(
+                owner_id,
+                f"Не удалось подтвердить запись. Сверьте UUID {error.note_id} и текст "
+                "в хранилище с исходным сообщением. Сохраните все версии. "
+                "Не переходите по символическим ссылкам.",
             )
             return
         except FileExistsError:
-            await message.answer(
+            await bot.send_message(
+                owner_id,
                 "Конфликт имён в Inbox. Сравните версии на сервере, включая скрытый "
-                "файл .conflict. Не переходите по символическим ссылкам."
+                "файл .conflict. Не переходите по символическим ссылкам.",
             )
             return
         except PermissionError:
-            await message.answer(
-                "Доступ запрещён. Проверьте права бота на хранилище и папку Inbox."
+            await bot.send_message(
+                owner_id,
+                "Доступ запрещён. Проверьте права бота на хранилище и папку Inbox.",
             )
             return
         except OSError:
-            await message.answer(
+            await bot.send_message(
+                owner_id,
                 "Не удалось подтвердить запись. Проверьте доступность хранилища, "
-                "свободное место и содержимое Inbox перед повтором."
+                "свободное место и содержимое Inbox. Затем перезапустите бота.",
             )
             return
         if name is None:
-            await message.answer(
-                f"Заметка уже была сохранена на сервере. UUID {note_id}"
+            await bot.send_message(
+                owner_id, f"Заметка уже была сохранена на сервере. UUID {note_id}"
             )
         else:
-            await message.answer(f"Сохранено на сервере\n{name}")
+            await bot.send_message(owner_id, f"Сохранено на сервере\n{name}")
         if database is not None:
             await asyncio.to_thread(mark_answered, database, note_id)
 
@@ -129,6 +158,25 @@ def _safe_diagnostic(record: logging.LogRecord) -> bool:
     record.args = (record.name, record.levelname)
     record.exc_info = record.exc_text = None
     return True
+
+
+async def _poll(bot: Bot, dispatcher: Dispatcher) -> None:
+    async with bot:
+        await bot.me()
+        await dispatcher.emit_startup(bot=bot)
+        offset = None
+        while True:
+            try:
+                updates = await bot.get_updates(
+                    offset=offset, timeout=30, allowed_updates=["message"]
+                )
+                for update in updates:
+                    if update.message:
+                        await dispatcher.feed_update(bot, update)
+                    # Only the next getUpdates request acknowledges this update.
+                    offset = update.update_id + 1
+            except (TelegramNetworkError, OSError):
+                await asyncio.sleep(1)
 
 
 def main() -> None:
@@ -153,12 +201,11 @@ def main() -> None:
         logger.addFilter(_safe_diagnostic)
     try:
         dispatcher = create_dispatcher(int(owner), vault, database)
+        asyncio.run(_poll(Bot(token), dispatcher))
     except psycopg.Error:
         raise SystemExit(
             "Проверьте TEST_DATABASE_URL и доступ к базе данных."
         ) from None
-    try:
-        dispatcher.run_polling(Bot(token), handle_as_tasks=False)
     except Exception:  # noqa: BLE001 - prevent third-party exceptions leaking credentials
         raise SystemExit(
             "Не удалось запустить бота. Проверьте токен и связь с Telegram."
