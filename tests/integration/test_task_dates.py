@@ -205,3 +205,22 @@ def test_recover_after_publication_before_schedule(tmp_path: Path) -> None:
     (reply,) = app.messages
     assert "15:00" in reply.text
     assert len(app.tick("2026-10-06T12:00Z", workers=2)) == 1
+
+
+def test_markdown_snooze_replaces_due_but_keeps_independent_signal(
+    tmp_path: Path,
+) -> None:
+    app = Scenario(tmp_path)
+    app.message("/task Завтра в 15:00 проверить сервер, напомни в 16:00")
+    (path,) = tmp_path.rglob("*.md")
+    path.write_text(
+        path.read_text().replace(
+            "status: active", "status: active\nsnoozed_until: 2026-10-06T14:00:00Z"
+        )
+    )
+    assert not app.tick("2026-10-06T12:00Z")
+    assert not app.tick("2026-10-06T12:00:02Z")
+    app.restart()
+    assert not app.tick("2026-10-06T12:00:05Z")
+    assert len(app.tick("2026-10-06T13:00Z")) == 1
+    assert len(app.tick("2026-10-06T14:00Z")) == 1

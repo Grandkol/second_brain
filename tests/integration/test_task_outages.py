@@ -114,6 +114,8 @@ def test_rejection_waits_and_rechecks(tmp_path: Path) -> None:
     assert len(app.tick("2026-10-06T05:00Z")) == 2
     app.failure = ""
     app.click(closed, "Выполнено")
+    path = next(p for p in tmp_path.rglob("*.md") if "Архив" in p.read_text())
+    path.rename(path.with_name("moved.md"))
     app.restart()
     assert not app.tick("2026-10-06T05:01Z")
     (retry,) = app.tick("2026-10-06T05:01:30Z", workers=2)
@@ -133,6 +135,8 @@ def test_unconfirmed_signal_needs_explicit_retry(tmp_path: Path, failure: str) -
     else:
         assert len(app.tick("2026-10-06T05:00Z")) == 1
     app.failure = ""
+    (path,) = tmp_path.rglob("*.md")
+    path.rename(path.with_name("moved.md"))
     app.restart()
     (summary,) = app.tick("2026-10-06T05:02Z", workers=2)
     assert "Доставка не подтверждена" in summary.text
@@ -214,6 +218,11 @@ def test_missing_journal_requires_backup_check(tmp_path: Path, fresh: bool) -> N
             db.execute("CREATE SCHEMA public")
         else:
             db.execute("TRUNCATE task_signals,daily_digests")
+    path = next(p for p in tmp_path.rglob("*.md") if "Новый" in p.read_text())
+    path.write_text(path.read_text() + " текст")
+    app.now = datetime.fromisoformat("2026-10-06T05:00:20Z")
+    app.restart()
+    assert not app.tick("2026-10-06T05:00:20Z")
     app.now = datetime.fromisoformat("2026-10-06T05:10Z")
     app.restart()
     assert not app.tick("2026-10-06T05:11Z")

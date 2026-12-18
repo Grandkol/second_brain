@@ -25,6 +25,7 @@ LINKED = {
     "timezone",
     "reminders",
     "snoozed_until",
+    "snoozed_from",
     "series_id",
     "repeat",
     "weekdays",

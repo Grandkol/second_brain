@@ -90,7 +90,9 @@ def reconcile(
         for at, kind in item.schedule.signals():
             db.execute(
                 """INSERT INTO task_signals(bot_id,owner_id,task_id,kind,at,path,version,occurrence)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (bot_id,owner_id,task_id,occurrence,kind,at) DO UPDATE
+                SET path=excluded.path,version=excluded.version""",
                 (
                     *key,
                     kind,
@@ -179,6 +181,9 @@ def reserve(
         """UPDATE task_signals SET state='unknown',attempted_at=%s,
             retry_token=NULL,summary_id=NULL,retry_at=NULL
         WHERE id=%s AND bot_id=%s AND owner_id=%s AND version=%s
+        AND NOT EXISTS (SELECT 1 FROM task_recovery r
+            WHERE r.bot_id=task_signals.bot_id AND r.owner_id=task_signals.owner_id
+            AND task_signals.at<=r.unverified_through)
         AND ((state='pending' AND NOT deferred)
              OR (state IN ('requested','rejected') AND retry_at<=%s))""",
         (now, signal.id, bot_id, owner_id, signal.version, now),

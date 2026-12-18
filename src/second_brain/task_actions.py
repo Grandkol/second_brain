@@ -232,6 +232,16 @@ def apply_action(
         if not state:
             return None
         finished, clicked, target, zone = state
+        current = head(db, (bot_id, owner_id, task_id))
+        if current and current.path != path and not current.conflict:
+            moved = next(
+                (doc.task for doc in documents(vault) if doc.identifier == task_id),
+                None,
+            )
+            if not moved or blocked(current, moved):
+                raise OSError("Unverified move")
+            db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
+            return selected(moved, occurrence, now)
         task = read_task(vault, Path(path))
         if task.id != task_id:
             raise OSError("Wrong task")
@@ -361,6 +371,14 @@ def apply_action(
             else:
                 changes["due"] = day.isoformat()
         elif action == "snooze":
+            source = db.execute(
+                "SELECT kind,at FROM task_signals JOIN task_actions ON signal_id=id WHERE token=%s",
+                (token,),
+            ).fetchone()
+            if source and source[0] == "separate":
+                changes["snoozed_from"] = source[1].astimezone(UTC).isoformat()
+            elif source and source[0] == "due" and task.schedule.snoozed_from:
+                changes["snoozed_from"] = None
             changes["snoozed_until"] = (
                 now.astimezone(UTC) + timedelta(hours=1)
             ).isoformat()
@@ -370,6 +388,8 @@ def apply_action(
                 changes["completed_at"] = now.astimezone(UTC).isoformat()
         if not series_edit and action != "snooze" and task.schedule.snoozed_until:
             changes["snoozed_until"] = None
+            if task.schedule.snoozed_from:
+                changes["snoozed_from"] = None
         if not any(
             doc.task and doc.path == task.path and doc.raw == task.raw
             for doc in documents(vault)

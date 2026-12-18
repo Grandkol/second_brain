@@ -335,3 +335,18 @@ def test_worker_retries_db_outage_while_polling(
     ):
         asyncio.run(run_bot(app.bot, OWNER, tmp_path, DB, clock=lambda: app.now))
     assert len(app.messages) == 2 and "отчёт" in app.messages[-1].text
+
+
+def test_old_button_after_move_shows_current_card(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    old = app.message("/task Архив")
+    (path,) = tmp_path.rglob("*.md")
+    renamed = path.rename(tmp_path / "moved.md")
+    original = renamed.read_bytes()
+    app.tick("2026-10-06T01:00Z")
+    app.tick("2026-10-06T01:00:02Z")
+    app.click(old, "Выполнено")
+    assert renamed.read_bytes() == original
+    assert "активна" in app.messages[-1].text
+    app.click(app.messages[-1], "Выполнено", query="new")
+    assert app.read()["status"] == "completed"

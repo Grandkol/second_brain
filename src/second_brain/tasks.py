@@ -28,10 +28,17 @@ class Schedule:
     zone: str
     reminders: tuple[str, ...]
     snoozed_until: datetime | None
+    snoozed_from: datetime | None
 
     @property
     def version(self) -> str:
-        fields = (self.due, self.zone, self.reminders, self.snoozed_until)
+        fields = (
+            self.due,
+            self.zone,
+            self.reminders,
+            self.snoozed_until,
+            self.snoozed_from,
+        )
         return sha256(json.dumps(fields, default=str).encode()).hexdigest()
 
     def signals(self) -> list[tuple[datetime, str]]:
@@ -41,7 +48,13 @@ class Schedule:
         for rule in self.reminders:
             if rule not in ("due", "prior_digest", "digest"):
                 signals[datetime.fromisoformat(rule)] = "separate"
-        if isinstance(self.due, datetime) and "due" in self.reminders:
+        if self.snoozed_until and self.snoozed_from:
+            signals.pop(self.snoozed_from, None)
+        if (
+            isinstance(self.due, datetime)
+            and "due" in self.reminders
+            and (not self.snoozed_until or self.snoozed_from)
+        ):
             signals[self.due.astimezone(UTC)] = "due"
         return sorted(signals.items())
 
@@ -93,6 +106,9 @@ def schedule(properties: dict[str, object]) -> Schedule:
             for item in reminders
         ),
         utc_moment(snooze) if snooze else None,
+        utc_moment(properties["snoozed_from"])
+        if snooze and properties.get("snoozed_from")
+        else None,
     )
 
 
