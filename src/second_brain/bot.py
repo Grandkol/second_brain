@@ -151,7 +151,9 @@ def create_dispatcher(
                 preferences, database, bot.id, owner_id, zone
             )
             local = clock().astimezone(ZoneInfo(current.zone))
-            tasks = await asyncio.to_thread(active_tasks, vault)
+            tasks = await asyncio.to_thread(
+                active_tasks, vault, database, bot.id, owner_id
+            )
             if text in VIEWS:
                 lists = views(tasks, local)
                 warning = await asyncio.to_thread(

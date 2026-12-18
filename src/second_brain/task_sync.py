@@ -115,6 +115,14 @@ def scan(
                 owner,
             )
         }
+        # A task file may still be waiting for its paired note to be verified.
+        pending = {
+            row[0]
+            for row in db.execute(
+                """SELECT note_id FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND pending_text IS NOT NULL""",
+                owner,
+            )
+        }
         seen = {doc.identifier for doc in files}
         found = {doc.path for doc in files}
         missing = [
@@ -132,6 +140,8 @@ def scan(
             absent(db, owner, identity, path, vault, now, warnings)
         warned: set[UUID | None] = set()
         for doc in files:
+            if doc.identifier in pending:
+                continue
             version = sha256(doc.raw).hexdigest()
             ready = stable(db, owner, doc.path, version, now)
             task = doc.task

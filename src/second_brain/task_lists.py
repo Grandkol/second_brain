@@ -2,6 +2,9 @@ import re
 from base64 import b32encode
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
+
+import psycopg
 
 from second_brain import task_files
 from second_brain.tasks import Task
@@ -23,12 +26,22 @@ def open_command(task: Task) -> str:
     return "/open_" + b32encode(task.id.bytes).decode().lower().rstrip("=")
 
 
-def active_tasks(vault: Path) -> list[Task]:
+def active_tasks(vault: Path, database: str, bot_id: int, owner_id: int) -> list[Task]:
+    with psycopg.connect(database) as db:
+        versions: dict[UUID, str] = dict(
+            db.execute(
+                """SELECT task_id,version FROM task_heads
+            WHERE bot_id=%s AND owner_id=%s AND conflict IS NULL""",
+                (bot_id, owner_id),
+            ).fetchall()
+        )
     try:
         return [
             task
             for doc in task_files.documents(vault)
-            if (task := doc.task) and task.status == "active"
+            if (task := doc.task)
+            and task.status == "active"
+            and versions.get(task.id) == task.version
         ]
     except OSError:
         return []

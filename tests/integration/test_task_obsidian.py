@@ -84,6 +84,7 @@ def test_divergent_versions_survive_restart_and_reordered_delivery(
     app.click(card, "Выполнено")
     assert server.read_bytes() == local
     assert not app.tick("2026-10-07T12:00Z")
+    assert "Нет задач" in app.message("/tasks", 5).text
     report = app.message(f"/sync {task_id}", 4).text
     assert (
         f"Общая версия — {common if base == 'common' else 'не подтверждена'}" in report
