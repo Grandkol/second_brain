@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 
 from second_brain.dates import Clarify, parse_schedule
 from second_brain.reminders import initialize_queue, reconcile
+from second_brain.task_actions import initialize_actions
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import AmbiguousNote, DocumentKind, save_document
 
@@ -28,6 +29,7 @@ class Capture(NamedTuple):
 def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
         initialize_queue(db)
+        initialize_actions(db)
         db.execute("""
             CREATE TABLE IF NOT EXISTS telegram_captures (
                 bot_id bigint NOT NULL,

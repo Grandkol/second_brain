@@ -34,9 +34,9 @@ class Schedule:
         return sha256(json.dumps(fields, default=str).encode()).hexdigest()
 
     def signals(self) -> list[tuple[datetime, str]]:
-        if self.snoozed_until:
-            return [(self.snoozed_until, "snooze")]
         signals: dict[datetime, str] = {}
+        if self.snoozed_until:
+            signals[self.snoozed_until] = "snooze"
         for rule in self.reminders:
             if rule not in ("due", "prior_digest", "digest"):
                 signals[datetime.fromisoformat(rule)] = "separate"
@@ -46,8 +46,10 @@ class Schedule:
 
     def describe(self, at: datetime | None = None) -> str:
         if self.due is None:
-            return "без срока и напоминаний"
-        if isinstance(self.due, datetime):
+            label = "без срока"
+            if not self.signals():
+                return "без срока и напоминаний"
+        elif isinstance(self.due, datetime):
             label = f"Срок {self.due:%d.%m.%Y %H:%M} {self.zone}"
         else:
             label = f"Срок {self.due:%d.%m.%Y}"
@@ -66,6 +68,7 @@ def utc_moment(value: object) -> datetime:
 
 def schedule(properties: dict[str, object]) -> Schedule:
     zone = str(properties.get("timezone", DEFAULT_ZONE))
+    ZoneInfo(zone)
     value = str(properties.get("due", ""))
     due: date | None = None
     if value:
@@ -110,7 +113,17 @@ class Task:
             "completed": "выполнена",
             "cancelled": "отменена",
         }[self.status]
-        return f"Задача {state}. {self.schedule.describe(at)}\n{self.text[:3500]}"
+        schedule_text = self.schedule.describe(at)
+        if self.status != "active":
+            schedule_text = schedule_text.split(". ")[0] + ". Напоминания отключены"
+        elif self.schedule.snoozed_until and (
+            at is None or self.schedule.snoozed_until > at
+        ):
+            repeat = self.schedule.snoozed_until.astimezone(
+                ZoneInfo(self.schedule.zone)
+            )
+            schedule_text += f". Повтор {repeat:%d.%m.%Y %H:%M} {self.schedule.zone}"
+        return f"Задача {state}. {schedule_text}\n{self.text[:3500]}"
 
 
 class InvalidTask(ValueError):

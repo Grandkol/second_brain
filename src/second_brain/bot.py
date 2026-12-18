@@ -31,7 +31,21 @@ from second_brain.delivery import (
     unanswered,
 )
 from second_brain.reminders import send_due
-from second_brain.tasks import DEFAULT_ZONE, Clock, schedule, utc_now
+from second_brain.task_actions import (
+    DatePrompt,
+    apply_action,
+    card_buttons,
+    pending_actions,
+    remember_prompt,
+)
+from second_brain.tasks import (
+    DEFAULT_ZONE,
+    Clock,
+    InvalidTask,
+    read_task,
+    schedule,
+    utc_now,
+)
 from second_brain.vault import AmbiguousNote, DocumentKind, WriteFailure, save_document
 
 NON_TEXT_INPUT = {
@@ -112,6 +126,10 @@ def create_dispatcher(
             return
         elif database and message.reply_to_message and text.strip():
             try:
+                if await handle_action(
+                    bot, message.reply_to_message.message_id, text=text
+                ):
+                    return
                 reply = await asyncio.to_thread(
                     reply_key,
                     database,
@@ -143,10 +161,16 @@ def create_dispatcher(
             or message.chat.id != owner_id
             or message.chat.type != "private"
             or not query.data
-            or not re.fullmatch("skip:[0-9a-f]{32}", query.data)
+            or not re.fullmatch("(skip|act|exit):[0-9a-f]{32}", query.data)
         ):
             return
-        token = UUID(hex=query.data[5:])
+        prefix, value = query.data.split(":")
+        token = UUID(hex=value)
+        if prefix in ("act", "exit"):
+            await handle_action(bot, token, cancel=prefix == "exit")
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            return
         try:
             key = await asyncio.to_thread(prompt_key, database, bot.id, owner_id, token)
         except (psycopg.Error, OSError):
@@ -156,13 +180,61 @@ def create_dispatcher(
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
 
+    async def handle_action(
+        bot: Bot, token: UUID | int, *, text: str | None = None, cancel: bool = False
+    ) -> bool:
+        assert database is not None
+        now = clock()
+        try:
+            result = await asyncio.to_thread(
+                apply_action,
+                database,
+                vault,
+                bot.id,
+                owner_id,
+                token,
+                now,
+                text=text,
+                cancel=cancel,
+            )
+            if result is None:
+                return False
+            if isinstance(result, DatePrompt):
+                reply = await bot.send_message(
+                    owner_id, result.text, reply_markup=result.markup
+                )
+                await asyncio.to_thread(
+                    remember_prompt,
+                    database,
+                    result.token,
+                    reply.message_id,
+                )
+            else:
+                markup = await asyncio.to_thread(
+                    card_buttons, database, bot.id, owner_id, result
+                )
+                await bot.send_message(owner_id, result.card(now), reply_markup=markup)
+        except psycopg.Error:
+            await registration_failed(bot)
+        except (InvalidTask, OSError):
+            await bot.send_message(
+                owner_id,
+                "Не удалось проверить задачу и расписание. Проверьте файл и перезапустите бота.",
+            )
+        return True
+
     @dispatcher.startup()
     async def recover(bot: Bot) -> None:
         if database is not None:
             try:
                 ids = await asyncio.to_thread(unanswered, database, bot.id, owner_id)
+                tokens = await asyncio.to_thread(
+                    pending_actions, database, bot.id, owner_id
+                )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
+            for token in tokens:
+                await handle_action(bot, token)
             for message_id in ids:
                 await deliver(bot, message_id, None)
 
@@ -252,7 +324,17 @@ def create_dispatcher(
                 owner_id, f"{label} уже была сохранена на сервере. UUID {note_id}"
             )
         else:
-            await bot.send_message(owner_id, confirmation(kind, result, properties))
+            markup = None
+            if kind == "task":
+                task = await asyncio.to_thread(read_task, vault, Path("Inbox") / result)
+                if task.id != note_id:
+                    raise RegistrationError
+                markup = await asyncio.to_thread(
+                    card_buttons, database, bot.id, owner_id, task
+                )
+            await bot.send_message(
+                owner_id, confirmation(kind, result, properties), reply_markup=markup
+            )
         await asyncio.to_thread(mark_answered, database, note_id)
 
     async def registration_failed(bot: Bot) -> Never:

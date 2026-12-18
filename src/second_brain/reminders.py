@@ -124,7 +124,15 @@ async def send_due(
         if task is None:
             continue
         try:
-            await bot.send_message(owner_id, task.card(signal.at))
+            from second_brain.task_actions import card_buttons
+
+            buttons = await asyncio.to_thread(
+                card_buttons, database, bot.id, owner_id, task, signal
+            )
+            if await asyncio.to_thread(current_task, vault, signal) != task:
+                await asyncio.to_thread(finish, database, signal, "pending")
+                continue
+            await bot.send_message(owner_id, task.card(signal.at), reply_markup=buttons)
         except (OSError, TelegramNetworkError):
             continue
         except TelegramAPIError:
