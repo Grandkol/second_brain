@@ -1,0 +1,195 @@
+import re
+from datetime import date, datetime, timedelta
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+from second_brain.dates import DAY, HOUR, Clarify, local_time, parse_schedule
+
+DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+WEEKDAY = (
+    r"понедельник(?:ам)?",
+    r"вторник(?:ам)?",
+    r"сред(?:у|ам)",
+    r"четверг(?:ам)?",
+    r"пятниц(?:у|ам)",
+    r"суббот(?:у|ам)",
+    r"воскресень(?:е|ям)",
+)
+POLICIES = {
+    "skip": "Продолжить расписание",
+    "one": "Оставить один",
+    "all": "Накопить все",
+}
+
+
+def parse_task_schedule(
+    text: str,
+    created: datetime,
+    zone: str,
+    now: datetime,
+    correction: str | None = None,
+) -> dict[str, object]:
+    phrase = (correction or text).lower()
+    if not re.search(
+        r"\b(?:кажд\w+|еже\w+|раз в \w+|по (?:" + "|".join(WEEKDAY) + r"))\b", phrase
+    ):
+        return parse_schedule(phrase, created, zone, now)
+    if correction:
+        original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
+        for pattern in (DAY, HOUR):
+            matches = re.findall(pattern, original)
+            if len(matches) == 1 and not re.search(pattern, phrase):
+                phrase = f"{matches[0]} {phrase}"
+    days = [
+        code
+        for code, pattern in zip(DAYS, WEEKDAY, strict=True)
+        if re.search(rf"\b{pattern}\b", phrase)
+    ]
+    daily = bool(re.search(r"\b(?:каждый день|ежедневно)\b", phrase))
+    if daily == bool(days) or re.search(
+        r"\b(?:месяц\w*|год\w*|кажд\w+ (?:\d+|второй|вторую|две|три))\b", phrase
+    ):
+        raise Clarify(repeat=True)
+    today = created.astimezone(ZoneInfo(zone)).date()
+    if not re.search(DAY, phrase):
+        offset = (
+            0 if daily else min((DAYS.index(d) - today.weekday()) % 7 for d in days)
+        )
+        phrase = f"{today + timedelta(days=offset)} {phrase}"
+    properties = parse_schedule(phrase, created, zone, now)
+    properties.update(series_id=str(uuid4()), repeat="daily" if daily else "weekly")
+    if days:
+        properties["weekdays"] = days
+    return properties
+
+
+def series_hint(props: dict[str, object]) -> str:
+    if "series_id" not in props:
+        return ""
+    policy = POLICIES.get(str(props.get("missed_policy")))
+    label = policy or "Настройка не завершена. Выберите режим пропусков"
+    days = strings(props, "weekdays")
+    rule = ", ".join(DAY_NAMES[d] for d in days) if days else "ежедневно"
+    return f"\nСерия ({rule}). {label}. Выполнение, отмена и перенос меняют только этот экземпляр."
+
+
+def strings(props: dict[str, object], field: str) -> list[str]:
+    value = props.get(field, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("Invalid series list")
+    return value
+
+
+def validate_local(value: str, zone: ZoneInfo) -> None:
+    if len(value) == 10:
+        date.fromisoformat(value)
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?", value):
+        local_time(datetime.fromisoformat(value), zone)
+    else:
+        raise ValueError("Invalid local time")
+
+
+def exception_map(props: dict[str, object]) -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {}
+    for value in strings(props, "exceptions"):
+        original, kind, *args = value.split()
+        zone = ZoneInfo(str(props["timezone"]))
+        validate_local(original, zone)
+        entry = result.setdefault(original, {})
+        if (
+            kind in entry
+            or len(args) > 1
+            or kind not in ("completed", "cancelled", "snoozed", "moved")
+        ):
+            raise ValueError("Invalid exception")
+        if kind == "moved":
+            if not args:
+                raise ValueError("Invalid move")
+            validate_local(args[0], zone)
+        elif (
+            args
+            and not datetime.fromisoformat(args[0]).tzinfo
+            or kind == "snoozed"
+            and not args
+        ):
+            raise ValueError("Invalid timestamp")
+        entry[kind] = args[0] if args else ""
+    return result
+
+
+def validate_series(props: dict[str, object]) -> None:
+    if "series_id" not in props and "repeat" not in props:
+        return
+    UUID(str(props["series_id"]))
+    days = strings(props, "weekdays")
+    if (
+        not props.get("due")
+        or not props.get("timezone")
+        or props["repeat"] not in ("daily", "weekly")
+        or (props["repeat"] == "weekly") != bool(days)
+        or any(day not in DAYS for day in days)
+        or ("missed_policy" in props and props["missed_policy"] not in POLICIES)
+    ):
+        raise ValueError("Invalid series")
+    exception_map(props)
+    periods(props)
+
+
+DAY_NAMES = dict(zip(DAYS, ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"), strict=True))
+
+
+def series_choices(props: dict[str, object]) -> dict[str, str]:
+    days = strings(props, "weekdays")
+    choices = {**POLICIES, "daily": "Ежедневно"}
+    for code, label in DAY_NAMES.items():
+        choices[code] = f"Только {label}"
+        if days and code not in days:
+            choices["+" + code] = f"Добавить {label}"
+    return choices
+
+
+def edit_series(
+    props: dict[str, object], action: str, now: datetime
+) -> dict[str, object]:
+    days = strings(props, "weekdays")
+    changes: dict[str, object] = {}
+    if action in POLICIES:
+        changes["missed_policy"] = action
+    else:
+        changes["repeat"] = "daily" if action == "daily" else "weekly"
+        changes["weekdays"] = (
+            []
+            if action == "daily"
+            else [*days, action[1:]]
+            if action.startswith("+")
+            else [action]
+        )
+    if "missed_policy" in props:
+        history = strings(props, "series_history").copy()
+        today = now.astimezone(ZoneInfo(str(props["timezone"]))).date()
+        if not history or not history[-1].startswith(f"{today} "):
+            rule = " ".join(days) if days else "daily"
+            history.append(f"{today} {props['missed_policy']} {rule}")
+        changes["series_history"] = history
+    return changes
+
+
+def periods(props: dict[str, object]) -> list[tuple[date, str, list[str]]]:
+    result = []
+    last = date.min
+    for line in strings(props, "series_history"):
+        end, policy, *days = line.split()
+        through = date.fromisoformat(end)
+        if (
+            through <= last
+            or policy not in POLICIES
+            or not days
+            or (days != ["daily"] and any(day not in DAYS for day in days))
+        ):
+            raise ValueError("Invalid history")
+        result.append((through, policy, [] if days == ["daily"] else days))
+        last = through
+    result.append(
+        (date.max, str(props.get("missed_policy", "")), strings(props, "weekdays"))
+    )
+    return result
