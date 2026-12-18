@@ -36,6 +36,7 @@ from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
 from second_brain.preferences import preferences, settings
 from second_brain.reminders import send_due
+from second_brain.series import series_hint
 from second_brain.task_actions import (
     DatePrompt,
     apply_action,
@@ -129,7 +130,7 @@ def create_dispatcher(
         if database and re.match(r"/sync(?:\s|$)", text):
             await message.answer(
                 await asyncio.to_thread(
-                    confirm_common, database, vault, bot.id, owner_id, text
+                    confirm_common, database, vault, bot.id, owner_id, text, clock()
                 )
             )
             return
@@ -163,7 +164,14 @@ def create_dispatcher(
                 for page in telegram_list(title, lists[text], local):
                     await message.answer(page)
             else:
-                task = next((t for t in tasks if open_command(t) == text), None)
+                task = next(
+                    (
+                        t
+                        for t in views(tasks, local)["/tasks"]
+                        if open_command(t) == text
+                    ),
+                    None,
+                )
                 if task:
                     markup = await asyncio.to_thread(
                         card_buttons, database, bot.id, owner_id, task
@@ -319,7 +327,7 @@ def create_dispatcher(
         if kind == "task":
             if not properties:
                 return f"Задача сохранена на сервере без срока и напоминаний.\n{name}"
-            return f"Задача сохранена на сервере. {schedule(properties).describe()}.\n{name}"
+            return f"Задача сохранена на сервере. {schedule(properties).describe()}.{series_hint(properties)}\n{name}"
         return f"Заметка сохранена на сервере\n{name}"
 
     async def deliver(

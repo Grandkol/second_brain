@@ -4,7 +4,14 @@ from zoneinfo import ZoneInfo
 
 
 class Clarify(ValueError):
-    def __init__(self, day: date | None = None, *, past: bool = False) -> None:
+    def __init__(
+        self, day: date | None = None, *, past: bool = False, repeat: bool = False
+    ) -> None:
+        if repeat:
+            super().__init__(
+                "Уточните повтор в ответе, например «каждый день» или «по понедельникам в 09:00»"
+            )
+            return
         reason = "Срок или напоминание уже прошли. " if past else ""
         label = f" ({day:%d.%m.%Y})" if day else ""
         super().__init__(f"{reason}Уточните дату или время задачи{label}")

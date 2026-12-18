@@ -71,6 +71,10 @@ def absent(
             ("delete-edit" if current.local_edit else "deleted", *key),
         )
         db.execute(
+            "DELETE FROM task_calendars WHERE bot_id=%s AND owner_id=%s AND task_id=%s",
+            key,
+        )
+        db.execute(
             """DELETE FROM task_signals WHERE bot_id=%s AND owner_id=%s AND task_id=%s AND state='pending'""",
             key,
         )
@@ -222,7 +226,7 @@ def scan(
                     remember(
                         db, key, task, local_edit=bool(current and current.local_edit)
                     )
-                    reconcile(db, bot_id, owner_id, task)
+                    reconcile(db, bot_id, owner_id, task, now)
                 allowed.add(task.id)
         db.execute(
             "DELETE FROM task_observations WHERE bot_id=%s AND owner_id=%s AND path=''",

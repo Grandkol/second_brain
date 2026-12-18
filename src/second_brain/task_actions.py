@@ -10,8 +10,10 @@ import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from second_brain.dates import Clarify, parse_schedule
+from second_brain.occurrences import change_occurrence, occurrence_key, selected
 from second_brain.preferences import read_preferences
 from second_brain.reminders import Signal, reconcile
+from second_brain.series import POLICIES, edit_series, series_choices
 from second_brain.task_files import documents
 from second_brain.task_versions import blocked, head, remember
 from second_brain.task_write import changed, replace_document
@@ -28,42 +30,65 @@ def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
             previous bytea, target text, clicked timestamptz, finished boolean NOT NULL DEFAULT false
         )
     """)
+    db.execute(
+        "ALTER TABLE task_actions ADD COLUMN IF NOT EXISTS occurrence text NOT NULL DEFAULT ''"
+    )
 
 
 def card_buttons(
     database: str, bot_id: int, owner_id: int, task: Task, signal: Signal | None = None
 ) -> InlineKeyboardMarkup | None:
-    if task.status != "active":
-        return None
-    rows = []
     with psycopg.connect(database) as db:
+        if task.status != "active":
+            if task.occurrence and not task.properties.get("missed_policy"):
+                return action_buttons(
+                    db, bot_id, owner_id, task, list(POLICIES.items())
+                )
+            return None
         actions = [
             ("completed", "Выполнено"),
             ("tomorrow", "На завтра"),
             ("choose", "Выбрать дату"),
             ("cancelled", "Отменить задачу"),
         ]
+        if "series_id" in task.properties and not task.properties.get("missed_policy"):
+            actions.extend(POLICIES.items())
+        if task.properties.get("missed_policy"):
+            actions.append(("series", "Вся серия"))
         if signal:
             actions.insert(1, ("snooze", "Отложить на час"))
-        for action, label in actions:
-            token = uuid4()
-            db.execute(
-                """INSERT INTO task_actions (token,bot_id,owner_id,task_id,path,version,action,signal_id)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (
-                    token,
-                    bot_id,
-                    owner_id,
-                    task.id,
-                    str(task.path),
-                    task.version,
-                    action,
-                    signal.id if signal else None,
-                ),
-            )
-            rows.append(
-                [InlineKeyboardButton(text=label, callback_data=f"act:{token.hex}")]
-            )
+        return action_buttons(db, bot_id, owner_id, task, actions, signal)
+
+
+def action_buttons(
+    db: psycopg.Connection[tuple[object, ...]],
+    bot_id: int,
+    owner_id: int,
+    task: Task,
+    actions: list[tuple[str, str]],
+    signal: Signal | None = None,
+) -> InlineKeyboardMarkup:
+    rows = []
+    for action, label in actions:
+        token = uuid4()
+        db.execute(
+            """INSERT INTO task_actions (token,bot_id,owner_id,task_id,path,version,action,signal_id,occurrence)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (
+                token,
+                bot_id,
+                owner_id,
+                task.id,
+                str(task.path),
+                task.version,
+                action,
+                signal.id if signal else None,
+                occurrence_key(task),
+            ),
+        )
+        rows.append(
+            [InlineKeyboardButton(text=label, callback_data=f"act:{token.hex}")]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -117,8 +142,8 @@ def date_prompt(
         db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (previous,))
         db.execute(
             """INSERT INTO task_actions
-        (token,bot_id,owner_id,task_id,path,version,action,proposal,zone)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (token,bot_id,owner_id,task_id,path,version,action,proposal,zone,occurrence)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 token,
                 bot_id,
@@ -129,6 +154,7 @@ def date_prompt(
                 "apply" if selected else "prompt",
                 selected or proposal,
                 zone,
+                task.occurrence,
             ),
         )
     question = f"Ответьте на это сообщение датой ГГГГ-ММ-ДД с необязательным временем ЧЧ:ММ ({zone})."
@@ -157,10 +183,11 @@ def finish_action(
     owner_id: int,
     token: UUID,
     saved: Task,
+    now: datetime,
 ) -> Task:
     with db.transaction():
         remember(db, (bot_id, owner_id, saved.id), saved, local_edit=True)
-        reconcile(db, bot_id, owner_id, saved)
+        reconcile(db, bot_id, owner_id, saved, now)
         db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
     return saved
 
@@ -189,13 +216,13 @@ def apply_action(
             token = prompt[0]
         key = (token, bot_id, owner_id)
         row = db.execute(
-            """SELECT task_id,path,version,action,proposal FROM task_actions
+            """SELECT task_id,path,version,action,proposal,occurrence FROM task_actions
             WHERE token=%s AND bot_id=%s AND owner_id=%s""",
             key,
         ).fetchone()
         if not row:
             return None
-        task_id, path, version, action, proposal = row
+        task_id, path, version, action, proposal, occurrence = row
         db.execute("SELECT pg_advisory_lock(hashtextextended(%s,0))", (str(task_id),))
         state = db.execute(
             "SELECT finished,clicked,target,zone FROM task_actions WHERE token=%s",
@@ -208,24 +235,57 @@ def apply_action(
         if task.id != task_id:
             raise OSError("Wrong task")
         if finished:
-            return task
+            return selected(task, occurrence, now)
+        now = clicked or now
+        task = selected(task, occurrence, now)
         if clicked is not None and task.version == target:
             # Publication succeeded but fsync or the schedule transaction failed.
             with document_directory(vault, task.path) as directory:
                 os.fsync(directory)
             if read_task(vault, task.path).version != target:
                 raise OSError("Task changed")
-            return finish_action(db, bot_id, owner_id, token, task)
+            return selected(
+                finish_action(
+                    db, bot_id, owner_id, token, read_task(vault, task.path), now
+                ),
+                occurrence,
+                now,
+            )
         if blocked(head(db, (bot_id, owner_id, task.id)), task):
             raise OSError("Unresolved task versions")
-        if task.status != "active" or task.version != version or cancel:
+        pending_policy = (
+            occurrence
+            and action in POLICIES
+            and not task.properties.get("missed_policy")
+        )
+        if (
+            (task.status != "active" and not pending_policy)
+            or task.version != version
+            or cancel
+        ):
             db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
             return task
-        now = clicked or now
         if not zone:
             zone = read_preferences(db, bot_id, owner_id, default_zone, at=now).zone
-            if action != "tomorrow" and "timezone" in task.properties:
+            if occurrence or action != "tomorrow" and "timezone" in task.properties:
                 zone = task.schedule.zone
+        if action == "series":
+            with db.transaction():
+                db.execute(
+                    "UPDATE task_actions SET finished=true WHERE token=%s", (token,)
+                )
+                markup = action_buttons(
+                    db,
+                    bot_id,
+                    owner_id,
+                    task,
+                    list(series_choices(task.properties).items()),
+                )
+            return DatePrompt(
+                token,
+                "Вся серия. Выберите новое правило или режим для будущих дат с завтрашнего дня. История, переносы и открытые долги сохранятся. Можно продолжить без новых долгов, оставить один самый ранний или накопить все.",
+                markup,
+            )
         if action == "choose" or text is not None:
             return date_prompt(
                 db, bot_id, owner_id, task, token, now, text, proposal, zone
@@ -233,7 +293,10 @@ def apply_action(
         if action == "prompt":
             return task
         changes: dict[str, object] = {}
-        if action == "apply":
+        series_edit = bool(occurrence and action in series_choices(task.properties))
+        if series_edit:
+            changes = edit_series(task.properties, action, now)
+        elif action == "apply":
             value = proposal.replace("T", " ")
             try:
                 parse_schedule(value, now, zone, now)
@@ -267,10 +330,15 @@ def apply_action(
             changes["status"] = action
             if action == "completed":
                 changes["completed_at"] = now.astimezone(UTC).isoformat()
-        if action != "snooze" and task.schedule.snoozed_until:
+        if not series_edit and action != "snooze" and task.schedule.snoozed_until:
             changes["snoozed_until"] = None
-        if not any(doc.task == task for doc in documents(vault)):
+        if not any(
+            doc.task and doc.path == task.path and doc.raw == task.raw
+            for doc in documents(vault)
+        ):
             raise OSError("Ambiguous task")
+        if occurrence and not series_edit:
+            changes = change_occurrence(task, action, changes, now)
         updated = changed(task, changes)
         if clicked is None:
             db.execute(
@@ -283,4 +351,6 @@ def apply_action(
         saved = read_task(vault, task.path)
         if saved.raw != updated.raw:
             raise OSError("Task changed")
-        return finish_action(db, bot_id, owner_id, token, saved)
+        return selected(
+            finish_action(db, bot_id, owner_id, token, saved, now), occurrence, now
+        )

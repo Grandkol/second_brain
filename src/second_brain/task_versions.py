@@ -1,3 +1,4 @@
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -90,7 +91,7 @@ def blocked(current: Head | None, task: Task) -> bool:
 
 
 def confirm_common(
-    database: str, vault: Path, bot_id: int, owner_id: int, command: str
+    database: str, vault: Path, bot_id: int, owner_id: int, command: str, now: datetime
 ) -> str:
     try:
         _, identifier, *hashes = command.split()
@@ -128,7 +129,7 @@ def confirm_common(
             from second_brain.reminders import reconcile
 
             remember(db, key, task)
-            reconcile(db, bot_id, owner_id, task)
+            reconcile(db, bot_id, owner_id, task, now)
             db.execute(
                 """UPDATE task_heads SET common=version, conflict=NULL
                 WHERE bot_id=%s AND owner_id=%s AND task_id=%s""",

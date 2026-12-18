@@ -11,6 +11,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from second_brain.dates import local_time
+from second_brain.series import series_hint, validate_series
 from second_brain.vault import read_document
 
 type Clock = Callable[[], datetime]
@@ -104,6 +105,7 @@ class Task:
     id: UUID
     status: str
     schedule: Schedule
+    occurrence: str = ""
 
     @property
     def version(self) -> str:
@@ -114,6 +116,7 @@ class Task:
             "active": "активна",
             "completed": "выполнена",
             "cancelled": "отменена",
+            "skipped": "пропущена",
         }[self.status]
         schedule_text = self.schedule.describe(at)
         if self.status != "active":
@@ -125,7 +128,7 @@ class Task:
                 ZoneInfo(self.schedule.zone)
             )
             schedule_text += f". Повтор {repeat:%d.%m.%Y %H:%M} {self.schedule.zone}"
-        return f"Задача {state}. {schedule_text}\n{self.text[:3500]}"
+        return f"Задача {state}. {schedule_text}{series_hint(self.properties)}\n{self.text[:3500]}"
 
 
 class InvalidTask(ValueError):
@@ -159,6 +162,7 @@ def parse_task(path: Path, raw: bytes) -> Task:
         or props.get("status") not in ("active", "completed", "cancelled")
     ):
         raise ValueError("Invalid task")
+    validate_series(props)
     return Task(
         path, raw, props, text, UUID(str(props["id"])), props["status"], schedule(props)
     )
