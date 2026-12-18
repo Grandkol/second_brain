@@ -1,0 +1,19 @@
+[project]
+name = "second-brain"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+
+[build-system]
+requires = ["uv_build==0.11.12"]
+build-backend = "uv_build"
+
+[tool.uv]
+required-version = "==0.11.12"
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
+
+[dependency-groups]
+dev = ["ruff", "mypy", { include-group = "integration" }]
+integration = ["pytest", "psycopg[binary]"]
+
+[tool.mypy]
+strict = true
