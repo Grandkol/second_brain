@@ -12,7 +12,8 @@ required-version = "==0.11.12"
 cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
 
 [dependency-groups]
-dev = ["pytest", "ruff", "mypy"]
+dev = ["ruff", "mypy", { include-group = "integration" }]
+integration = ["pytest", "psycopg[binary]"]
 
 [tool.mypy]
 strict = true

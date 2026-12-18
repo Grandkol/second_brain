@@ -29,7 +29,8 @@ $label: $status"
 check "Format" .venv/bin/ruff format --check src tests
 check "Lint" .venv/bin/ruff check --no-fix src tests
 check "Types" .venv/bin/mypy src tests
-check "Tests" .venv/bin/pytest tests
+check "Tests" .venv/bin/pytest tests --ignore=tests/integration
+check "PostgreSQL + pgvector" sh scripts/check-db.sh
 
 printf '\n%s\n' "$summary"
 exit "$result"
