@@ -59,3 +59,4 @@ tests/test_safe_write.py::test_directory_move_during_save_never_leaves_external_
 tests/test_safe_write.py::test_directory_move_during_save_never_leaves_external_note[link]
 tests/test_safe_write.py::test_directory_move_during_save_never_leaves_external_note[conflict]
 tests/test_safe_write.py::test_directory_move_during_save_never_leaves_external_note[replaced]
+tests/test_capture.py::test_task_and_note_have_separate_complete_files_before_reply

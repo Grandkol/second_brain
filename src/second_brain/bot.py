@@ -3,7 +3,6 @@ import logging
 import os
 import re
 from contextlib import suppress
-from datetime import datetime
 from pathlib import Path
 from typing import Never
 
@@ -14,13 +13,14 @@ from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.types import Message
 
 from second_brain.delivery import (
+    Capture,
     MessageKey,
-    capture_note,
+    capture_message,
     initialize,
     mark_answered,
     unanswered,
 )
-from second_brain.vault import AmbiguousNote, WriteFailure, save_note
+from second_brain.vault import AmbiguousNote, DocumentKind, WriteFailure, save_document
 
 NON_TEXT_INPUT = {
     ContentType.ANIMATION,
@@ -80,7 +80,10 @@ def create_dispatcher(
         text = message.text
         if text is None:
             return
-        if command := re.match(r"/note(?:\s|$)", text):
+        kind: DocumentKind = "note"
+        if command := re.match(r"/(note|task)(?:\s|$)", text):
+            if command[1] == "task":
+                kind = "task"
             text = text[command.end() :]
         elif any(
             entity.type == "bot_command" and entity.offset == 0
@@ -91,9 +94,13 @@ def create_dispatcher(
             )
             return
         if not text.strip():
-            await message.answer("Пришлите текст заметки отдельно или после /note.")
+            await message.answer(
+                "Пришлите текст задачи после /task."
+                if kind == "task"
+                else "Пришлите текст заметки отдельно или после /note."
+            )
             return
-        await deliver(bot, message.message_id, (message.date, text))
+        await deliver(bot, message.message_id, Capture(message.date, text, kind))
 
     @dispatcher.startup()
     async def recover(bot: Bot) -> None:
@@ -105,20 +112,25 @@ def create_dispatcher(
             for message_id in ids:
                 await deliver(bot, message_id, None)
 
-    async def deliver(
-        bot: Bot, message_id: int, payload: tuple[datetime, str] | None
-    ) -> None:
+    def confirmation(kind: DocumentKind, name: str) -> str:
+        if kind == "task":
+            return f"Задача сохранена на сервере без срока и напоминаний.\n{name}"
+        return f"Сохранено на сервере\n{name}"
+
+    async def deliver(bot: Bot, message_id: int, payload: Capture | None) -> None:
         try:
             if database is None:
                 assert payload is not None
-                name = save_note(vault, *payload)
-                await bot.send_message(owner_id, f"Сохранено на сервере\n{name}")
+                name = save_document(
+                    vault, payload.created, payload.text, kind=payload.kind
+                )
+                await bot.send_message(owner_id, confirmation(payload.kind, name))
                 return
 
             key = MessageKey(bot.id, owner_id, message_id)
             try:
-                note_id, result = await asyncio.to_thread(
-                    capture_note, database, vault, key, payload
+                note_id, kind, result = await asyncio.to_thread(
+                    capture_message, database, vault, key, payload
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
@@ -148,18 +160,19 @@ def create_dispatcher(
             await bot.send_message(owner_id, advice)
             return
         if result is None:
+            label = "Задача" if kind == "task" else "Заметка"
             await bot.send_message(
-                owner_id, f"Заметка уже была сохранена на сервере. UUID {note_id}"
+                owner_id, f"{label} уже была сохранена на сервере. UUID {note_id}"
             )
         else:
-            await bot.send_message(owner_id, f"Сохранено на сервере\n{result}")
+            await bot.send_message(owner_id, confirmation(kind, result))
         await asyncio.to_thread(mark_answered, database, note_id)
 
     async def registration_failed(bot: Bot) -> Never:
         with suppress(TelegramAPIError, OSError):
             await bot.send_message(
                 owner_id,
-                "Не удалось проверить сохранение заметки. Проверьте сервер и подключение "
+                "Не удалось проверить сохранение. Проверьте сервер и подключение "
                 "к базе данных. Сохраните исходное сообщение до проверки.",
             )
         raise RegistrationError from None

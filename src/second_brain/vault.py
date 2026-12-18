@@ -3,9 +3,14 @@ import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
+from io import StringIO
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 from uuid import UUID, uuid4
+
+from ruamel.yaml import YAML
+
+type DocumentKind = Literal["note", "task"]
 
 
 class WriteFailure(Exception):
@@ -18,18 +23,41 @@ class AmbiguousNote(Exception):
         self.note_id = note_id
 
 
-def save_note(
+def task_markdown(properties: dict[str, object], text: str) -> str:
+    yaml = YAML(typ="safe")
+    yaml.default_flow_style = False
+    yaml.allow_unicode = True
+    yaml.indent(mapping=2, sequence=4, offset=2)
+    header = StringIO()
+    yaml.dump(properties, header)
+    return f"---\n{header.getvalue()}---\n{text}"
+
+
+def save_document(
     vault: Path,
     date: datetime,
     text: str,
     note_id: UUID | None = None,
     *,
+    kind: DocumentKind = "note",
     resume: bool = False,
 ) -> str:
     created = date.astimezone(UTC)
     note_id = note_id or uuid4()
     name = f"{created:%Y%m%d-%H%M%S}-{note_id}.md"
-    content = f"---\nid: {note_id}\ncreated: {created.isoformat()}\nsource: telegram\n---\n{text}"
+    if kind == "task":
+        content = task_markdown(
+            {
+                "id": str(note_id),
+                "created": created.isoformat(),
+                "source": "telegram",
+                "type": "task",
+                "status": "active",
+            },
+            text,
+        )
+    else:
+        content = f"---\nid: {note_id}\ncreated: {created.isoformat()}\nsource: telegram\n---\n{text}"
     try:
         _write(vault, name, note_id, content, resume)
     except OSError as error:
