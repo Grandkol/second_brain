@@ -55,7 +55,9 @@ def changed(task: Task, changes: dict[str, object]) -> Task:
         raise InvalidTask("Invalid update") from error
 
 
-def replace_document(vault: Path, path: Path, expected: bytes, updated: bytes) -> None:
+def replace_document(
+    vault: Path, path: Path, expected: bytes | None, updated: bytes
+) -> None:
     with document_directory(vault, path) as directory:
         name = path.name
         fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=directory)
@@ -63,6 +65,13 @@ def replace_document(vault: Path, path: Path, expected: bytes, updated: bytes) -
             stream.write(updated)
             stream.flush()
             os.fsync(fd)
+            if expected is None:
+                with document_directory(vault, path) as current:
+                    if not os.path.sameopenfile(directory, current):
+                        raise OSError("Document directory changed")
+                os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=directory)
+                os.fsync(directory)
+                return
             temporary = f".{uuid4().hex}.tmp"
             os.link(f"/proc/self/fd/{fd}", temporary, dst_dir_fd=directory)
             try:

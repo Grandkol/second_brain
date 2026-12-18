@@ -6,6 +6,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Never
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram import Bot, Dispatcher, loggers
@@ -30,6 +31,9 @@ from second_brain.delivery import (
     reply_key,
     unanswered,
 )
+from second_brain.digest_file import update_file
+from second_brain.digests import refresh_digest_file
+from second_brain.preferences import preferences, settings
 from second_brain.reminders import send_due
 from second_brain.task_actions import (
     DatePrompt,
@@ -37,6 +41,14 @@ from second_brain.task_actions import (
     card_buttons,
     pending_actions,
     remember_prompt,
+)
+from second_brain.task_lists import (
+    OPEN,
+    VIEWS,
+    active_tasks,
+    open_command,
+    telegram_list,
+    views,
 )
 from second_brain.tasks import (
     DEFAULT_ZONE,
@@ -110,6 +122,43 @@ def create_dispatcher(
             return
         text = message.text
         if text is None:
+            return
+        if database and re.match(r"/settings(?:\s|$)", text):
+            answer = await asyncio.to_thread(
+                settings,
+                database,
+                bot.id,
+                owner_id,
+                zone,
+                message.message_id,
+                message.date,
+                text,
+            )
+            await message.answer(answer)
+            return
+        if database and (text in VIEWS or OPEN.fullmatch(text)):
+            current = await asyncio.to_thread(
+                preferences, database, bot.id, owner_id, zone
+            )
+            local = clock().astimezone(ZoneInfo(current.zone))
+            tasks = await asyncio.to_thread(active_tasks, vault)
+            if text in VIEWS:
+                lists = views(tasks, local)
+                warning = await asyncio.to_thread(
+                    update_file, database, bot.id, owner_id, vault, lists, local
+                )
+                title = f"{warning}\n{VIEWS[text]}" if warning else VIEWS[text]
+                for page in telegram_list(title, lists[text], local):
+                    await message.answer(page)
+            else:
+                task = next((t for t in tasks if open_command(t) == text), None)
+                if task:
+                    markup = await asyncio.to_thread(
+                        card_buttons, database, bot.id, owner_id, task
+                    )
+                    await message.answer(task.card(local), reply_markup=markup)
+                else:
+                    await message.answer("Активная задача не найдена.")
             return
         kind: DocumentKind = "note"
         if command := re.match(r"/(note|task)(?:\s|$)", text):
@@ -196,6 +245,7 @@ def create_dispatcher(
                 now,
                 text=text,
                 cancel=cancel,
+                default_zone=zone,
             )
             if result is None:
                 return False
@@ -366,8 +416,24 @@ async def run_bot(
 
     async def worker() -> None:
         while True:
-            await send_due(bot, owner_id, vault, database, clock())
+            # A transient database outage must not cancel polling in the middle
+            # of registering an update or warning the owner.
+            with suppress(psycopg.OperationalError):
+                await send_due(bot, owner_id, vault, database, clock())
             await asyncio.sleep(1)
+
+    async def refresh() -> None:
+        while True:
+            await asyncio.sleep(60)
+            try:
+                warning = await asyncio.to_thread(
+                    refresh_digest_file, database, bot.id, owner_id, vault, clock()
+                )
+            except psycopg.OperationalError:
+                continue
+            if warning:
+                with suppress(TelegramAPIError, OSError):
+                    await bot.send_message(owner_id, warning)
 
     async def poll() -> None:
         offset = None
@@ -389,7 +455,11 @@ async def run_bot(
     async with bot:
         await bot.me()
         await dispatcher.emit_startup(bot=bot)
-        jobs = [asyncio.create_task(poll()), asyncio.create_task(worker())]
+        jobs = [
+            asyncio.create_task(poll()),
+            asyncio.create_task(worker()),
+            asyncio.create_task(refresh()),
+        ]
         try:
             await asyncio.gather(*jobs)
         finally:

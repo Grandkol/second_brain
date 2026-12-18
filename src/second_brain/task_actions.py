@@ -10,6 +10,7 @@ import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from second_brain.dates import Clarify, parse_schedule
+from second_brain.preferences import read_preferences
 from second_brain.reminders import Signal, reconcile
 from second_brain.task_write import changed, replace_document
 from second_brain.tasks import Task, read_task, schedule
@@ -21,7 +22,7 @@ def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
         CREATE TABLE IF NOT EXISTS task_actions (
             token uuid PRIMARY KEY, bot_id bigint NOT NULL, owner_id bigint NOT NULL,
             task_id uuid NOT NULL, path text NOT NULL, version text NOT NULL,
-            action text NOT NULL, signal_id bigint, prompt_id bigint, proposal text,
+            action text NOT NULL, signal_id bigint, prompt_id bigint, proposal text, zone text,
             previous bytea, target text, clicked timestamptz, finished boolean NOT NULL DEFAULT false
         )
     """)
@@ -86,8 +87,8 @@ def date_prompt(
     now: datetime,
     text: str | None,
     proposal: str | None,
+    zone: str,
 ) -> DatePrompt:
-    zone = task.schedule.zone
     token = uuid4()
     suggestion = ""
     selected = None
@@ -114,8 +115,8 @@ def date_prompt(
         db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (previous,))
         db.execute(
             """INSERT INTO task_actions
-        (token,bot_id,owner_id,task_id,path,version,action,proposal)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (token,bot_id,owner_id,task_id,path,version,action,proposal,zone)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 token,
                 bot_id,
@@ -125,6 +126,7 @@ def date_prompt(
                 task.version,
                 "apply" if selected else "prompt",
                 selected or proposal,
+                zone,
             ),
         )
     question = f"Ответьте на это сообщение датой ГГГГ-ММ-ДД с необязательным временем ЧЧ:ММ ({zone})."
@@ -170,6 +172,7 @@ def apply_action(
     *,
     text: str | None = None,
     cancel: bool = False,
+    default_zone: str,
 ) -> Task | DatePrompt | None:
     with psycopg.connect(database, autocommit=True) as db:
         if isinstance(token, int):
@@ -192,11 +195,12 @@ def apply_action(
         task_id, path, version, action, proposal = row
         db.execute("SELECT pg_advisory_lock(hashtextextended(%s,0))", (str(task_id),))
         state = db.execute(
-            "SELECT finished,clicked,target FROM task_actions WHERE token=%s", (token,)
+            "SELECT finished,clicked,target,zone FROM task_actions WHERE token=%s",
+            (token,),
         ).fetchone()
         if not state:
             return None
-        finished, clicked, target = state
+        finished, clicked, target, zone = state
         task = read_task(vault, Path(path))
         if task.id != task_id:
             raise OSError("Wrong task")
@@ -212,30 +216,36 @@ def apply_action(
         if task.status != "active" or task.version != version or cancel:
             db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
             return task
+        now = clicked or now
+        if not zone:
+            zone = read_preferences(db, bot_id, owner_id, default_zone, at=now).zone
+            if action != "tomorrow" and "timezone" in task.properties:
+                zone = task.schedule.zone
         if action == "choose" or text is not None:
-            return date_prompt(db, bot_id, owner_id, task, token, now, text, proposal)
+            return date_prompt(
+                db, bot_id, owner_id, task, token, now, text, proposal, zone
+            )
         if action == "prompt":
             return task
-        now = clicked or now
         changes: dict[str, object] = {}
         if action == "apply":
             value = proposal.replace("T", " ")
             try:
-                parse_schedule(value, now, task.schedule.zone, now)
+                parse_schedule(value, now, zone, now)
             except Clarify:
                 return date_prompt(
-                    db, bot_id, owner_id, task, token, now, value, proposal
+                    db, bot_id, owner_id, task, token, now, value, proposal, zone
                 )
             changes["due"] = proposal
-            changes["timezone"] = task.schedule.zone
+            changes["timezone"] = zone
             rules = [item for item in task.schedule.reminders if item != "due"]
             if "T" in proposal:
                 rules.insert(0, "due")
             changes["reminders"] = rules
         elif action == "tomorrow":
-            day = now.astimezone(ZoneInfo(task.schedule.zone)).date() + timedelta(
-                days=1
-            )
+            day = now.astimezone(ZoneInfo(zone)).date() + timedelta(days=1)
+            if "timezone" not in task.properties:
+                changes["timezone"] = zone
             due = task.schedule.due
             if isinstance(due, datetime):
                 moment = datetime.combine(day, due.time())
@@ -257,8 +267,8 @@ def apply_action(
         updated = changed(task, changes)
         if clicked is None:
             db.execute(
-                "UPDATE task_actions SET previous=%s,clicked=%s,target=%s WHERE token=%s",
-                (task.raw, now, updated.version, token),
+                "UPDATE task_actions SET previous=%s,clicked=%s,target=%s,zone=%s WHERE token=%s",
+                (task.raw, now, updated.version, zone, token),
             )
         elif target != updated.version:
             raise OSError("Unexpected update")

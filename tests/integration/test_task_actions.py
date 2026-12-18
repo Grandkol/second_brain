@@ -1,10 +1,19 @@
+import asyncio
+import os
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
+import psycopg
 import pytest
+from aiogram import Bot
+from aiogram.methods import GetMe, GetUpdates
+from aiogram.types import InlineKeyboardMarkup, Update, User
 
-from tests.integration.scenario import Scenario
-from tests.test_capture import OWNER
+from second_brain.bot import run_bot
+from tests.disk import fail_directory_sync
+from tests.integration.scenario import DB, Scenario
+from tests.test_capture import OWNER, incoming
 
 pytestmark = pytest.mark.usefixtures("database")
 
@@ -85,7 +94,6 @@ def test_tomorrow_uses_click_and_keeps_independent_signal(
 
 @pytest.mark.parametrize("confirm", [True, False], ids=["apply", "exit"])
 def test_preview_and_refine_before_moving(tmp_path: Path, confirm: bool) -> None:
-    from tests.test_capture import incoming
 
     app = Scenario(tmp_path)
     card = app.message("/task Завтра в 15:00 отчёт")
@@ -149,7 +157,6 @@ def test_stale_card_preserves_user_bytes_and_source(tmp_path: Path) -> None:
 
 
 def test_recover_after_replacement_before_replanning(tmp_path: Path) -> None:
-    from tests.disk import fail_directory_sync
 
     app = Scenario(tmp_path)
     card = app.message("/task Завтра в 15:00 отчёт")
@@ -170,16 +177,6 @@ def test_recover_after_replacement_before_replanning(tmp_path: Path) -> None:
 def test_real_poll_rejects_edit_and_foreign_chat_then_acknowledges_button(
     tmp_path: Path,
 ) -> None:
-    import asyncio
-    from unittest.mock import patch
-
-    from aiogram import Bot
-    from aiogram.methods import GetMe, GetUpdates
-    from aiogram.types import InlineKeyboardMarkup, Update, User
-
-    from second_brain.bot import run_bot
-    from tests.integration.scenario import DB
-    from tests.test_capture import incoming
 
     app = Scenario(tmp_path)
     card = app.message("/task Завтра в 15:00 отчёт")
@@ -243,8 +240,6 @@ def test_real_poll_rejects_edit_and_foreign_chat_then_acknowledges_button(
     "damage", ["uuid", "invalid", "symlink", "changed_during_write"]
 )
 def test_never_overwrite_another_version(tmp_path: Path, damage: str) -> None:
-    import os
-    from unittest.mock import patch
 
     app = Scenario(tmp_path)
     card = app.message("/task Завтра в 15:00 отчёт")
@@ -278,7 +273,6 @@ def test_never_overwrite_another_version(tmp_path: Path, damage: str) -> None:
 
 
 def test_expired_preview_requires_fresh_owner_choice(tmp_path: Path) -> None:
-    from tests.test_capture import incoming
 
     app = Scenario(tmp_path)
     card = app.message("/task Завтра в 15:00 отчёт")
@@ -296,3 +290,48 @@ def test_expired_preview_requires_fresh_owner_choice(tmp_path: Path) -> None:
     assert app.read()["due"] == "2026-10-06T15:00"
     assert "прош" in app.messages[-1].text
     assert not app.tick("2026-10-06T01:02+03:00")
+
+
+def test_action_from_list_uses_owner_day_for_undated_task(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.message("/task Подготовить отчёт")
+    app.message("/settings 10:00 Asia/Tokyo", message_id=3)
+    app.now = datetime.fromisoformat("2026-10-06T16:00Z")
+    listing = app.message("/undated", message_id=4)
+    card = app.message(listing.text.split()[-1], message_id=5)
+    app.click(card, "На завтра")
+    assert "08.10.2026" in app.messages[-1].text
+    app.click(app.messages[-1], "Выполнено")
+    assert "Нет задач" in app.message("/tasks", message_id=6).text
+
+
+def test_worker_retries_db_outage_while_polling(
+    tmp_path: Path, database: psycopg.Connection[tuple[object, ...]]
+) -> None:
+
+    app = Scenario(tmp_path)
+    app.message("/task Завтра в 15:00 отчёт")
+    app.now = datetime.fromisoformat("2026-10-06T12:00Z")
+    delivered = asyncio.Event()
+
+    async def exchange(bot: Bot, method: object, **kwargs: object) -> object:
+        if isinstance(method, GetMe):
+            return User(id=bot.id, is_bot=True, first_name="Test")
+        if isinstance(method, GetUpdates):
+            database.execute("ALTER DATABASE recovery ALLOW_CONNECTIONS false")
+            try:
+                await asyncio.sleep(0.3)
+            finally:
+                database.execute("ALTER DATABASE recovery ALLOW_CONNECTIONS true")
+            await asyncio.wait_for(delivered.wait(), 5)
+            raise asyncio.CancelledError
+        result = await app.exchange(bot, method)
+        delivered.set()
+        return result
+
+    with (
+        patch.object(app.bot.session, "make_request", side_effect=exchange),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        asyncio.run(run_bot(app.bot, OWNER, tmp_path, DB, clock=lambda: app.now))
+    assert len(app.messages) == 2 and "отчёт" in app.messages[-1].text

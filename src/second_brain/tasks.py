@@ -56,6 +56,8 @@ class Schedule:
         if signals := [t for t, _ in self.signals() if at is None or t >= at]:
             first = min(signals).astimezone(ZoneInfo(self.zone))
             return f"{label}. Напоминание {first:%d.%m.%Y %H:%M} {self.zone}"
+        if "prior_digest" in self.reminders:
+            return f"{label}. Напоминания в сводке накануне и в день срока"
         return f"{label}. Без отдельного напоминания"
 
 
