@@ -28,6 +28,9 @@ def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
             PRIMARY KEY(bot_id,owner_id)
         )
     """)
+    db.execute(
+        "ALTER TABLE task_recovery ADD COLUMN IF NOT EXISTS interrupted boolean NOT NULL DEFAULT false"
+    )
     db.execute("""
         CREATE TABLE IF NOT EXISTS task_signals (
             id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -42,6 +45,9 @@ def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
         "ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS deferred boolean NOT NULL DEFAULT false"
     )
     db.execute("ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS summary_id uuid")
+    db.execute(
+        "ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS outcomes text[] NOT NULL DEFAULT '{}'"
+    )
     db.execute("ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS retry_token uuid")
     db.execute("ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS retry_at timestamptz")
     db.execute("""
@@ -178,9 +184,9 @@ def reserve(
     db: Connection, bot_id: int, owner_id: int, signal: Signal, now: datetime
 ) -> bool:
     result = db.execute(
-        """UPDATE task_signals SET state='unknown',attempted_at=%s,
+        """UPDATE task_signals SET state='unknown',attempted_at=%s,outcomes=array_append(outcomes,'unknown'),
             retry_token=NULL,summary_id=NULL,retry_at=NULL
-        WHERE id=%s AND bot_id=%s AND owner_id=%s AND version=%s
+        WHERE id=(SELECT id FROM task_signals WHERE id=%s FOR UPDATE SKIP LOCKED) AND bot_id=%s AND owner_id=%s AND version=%s
         AND NOT EXISTS (SELECT 1 FROM task_recovery r
             WHERE r.bot_id=task_signals.bot_id AND r.owner_id=task_signals.owner_id
             AND task_signals.at<=r.unverified_through)
@@ -224,8 +230,8 @@ def finish(
 ) -> None:
     with psycopg.connect(database) as db:
         db.execute(
-            "UPDATE task_signals SET state=%s, retry_at=%s WHERE id=%s",
-            (state, retry_at, signal.id),
+            "UPDATE task_signals SET state=%s, retry_at=%s,outcomes[cardinality(outcomes)]=%s WHERE id=%s",
+            (state, retry_at, state, signal.id),
         )
 
 
@@ -237,25 +243,35 @@ def claim_warning(
     signal: Signal,
     now: datetime,
 ) -> Notice | None:
-    with psycopg.connect(database) as db:
+    with psycopg.connect(database, autocommit=True) as db:
         db.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+            "SELECT pg_advisory_lock(hashtextextended(%s,0))",
             (str(signal.task_id),),
         )
-        if reserve(db, bot_id, owner_id, signal, now):
-            prompt = conflict_notice(
-                db, vault, (bot_id, owner_id, signal.task_id), signal.version
-            )
-            if not prompt:
-                db.rollback()
-            return prompt
+        prompt = conflict_notice(
+            db, vault, (bot_id, owner_id, signal.task_id), signal.version
+        )
+        if prompt:
+            with db.transaction():
+                if reserve(db, bot_id, owner_id, signal, now):
+                    return prompt
     return None
+
+
+def interrupted(database: str, bot_id: int, owner_id: int) -> None:
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE task_recovery SET interrupted=true WHERE bot_id=%s AND owner_id=%s",
+            (bot_id, owner_id),
+        )
 
 
 async def send_due(
     bot: Bot, owner_id: int, vault: Path, database: str, now: datetime
 ) -> None:
     scan = await synchronize(bot, owner_id, vault, database, now)
+    if scan is None or scan[1]:
+        await asyncio.to_thread(interrupted, database, bot.id, owner_id)
     if scan is None:
         return
     allowed, settling = scan

@@ -9,9 +9,11 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from second_brain.digests import daily_lines
 from second_brain.notifications import notify
 from second_brain.preferences import read_preferences
 from second_brain.reminders import Signal, current_task
+from second_brain.summary_pages import Entry, paginate
 from second_brain.task_conflicts import conflict_notice
 from second_brain.task_files import documents
 from second_brain.task_lists import active_tasks, line, open_command, views
@@ -120,7 +122,14 @@ def claim_summary(
     allowed: set[UUID],
 ) -> Summary | None:
     owner = bot_id, owner_id
-    with psycopg.connect(database) as db:
+    with psycopg.connect(database, autocommit=True) as db:
+        # A session lock releases on disconnect, including a crash during the scan.
+        lock = db.execute(
+            "SELECT pg_try_advisory_lock(hashtextextended(%s,0))",
+            (f"summary:{bot_id}:{owner_id}",),
+        ).fetchone()
+        if not lock or not lock[0]:
+            return None
         prefs = read_preferences(db, *owner)
         local = now.astimezone(ZoneInfo(prefs.zone))
         db.execute(
@@ -134,19 +143,50 @@ def claim_summary(
             WHERE bot_id=%s AND owner_id=%s AND at<=%s
             AND ((state='pending' AND (deferred OR at<=%s)) OR
                  (state='unknown' AND attempted_at<=%s) OR
-                 (state IN ('missed_rejected','reported_rejected') AND retry_at<=%s)) ORDER BY at,id FOR UPDATE""",
+                 (state IN ('missed_rejected','reported_rejected') AND retry_at<=%s)) ORDER BY at,id""",
             (*owner, now, now - timedelta(minutes=1), now - timedelta(minutes=1), now),
         ).fetchall()
+        morning = datetime.combine(local.date(), prefs.digest_time, local.tzinfo)
+        if local >= morning + timedelta(minutes=1):
+            db.execute(
+                """INSERT INTO daily_digests(bot_id,owner_id,day,attempted_at,state)
+                SELECT bot_id,owner_id,%s,%s,'deferred' FROM task_recovery
+                WHERE bot_id=%s AND owner_id=%s AND checked<%s AND interrupted
+                ON CONFLICT DO NOTHING""",
+                (local.date(), now, *owner, morning),
+            )
+        day = (*owner, local.date())
+        daily_row = db.execute(
+            "SELECT state,retry_at FROM daily_digests WHERE bot_id=%s AND owner_id=%s AND day=%s",
+            day,
+        ).fetchone()
+        deferred = bool(
+            daily_row
+            and (
+                daily_row[0] == "deferred"
+                or (daily_row[0] == "summary_rejected" and daily_row[1] <= now)
+            )
+        )
+        include_day = deferred or bool(rows and not daily_row and local >= morning)
+        initial = {}
+        for candidate in rows:
+            signal = Signal(*candidate[:-1])
+            if signal.kind != "conflict" and signal.task_id in allowed:
+                initial[signal.id] = current_task(vault, signal, now)
+        # Re-read the whole set, including UUID collisions and changed versions.
+        tasks = active_tasks(vault, database, *owner) if initial or include_day else []
+        latest = {t.id: t.raw for t in tasks}
+        tokens: dict[int, UUID] = {}
         summary_id = uuid4()
-        uncertain = []
+        uncertain: list[Entry] = []
         missed = []
-        buttons = []
         seen = set()
         ids = []
         for row in rows:
             signal = Signal(*row[:-1])
             unknown = row[-1] in ("unknown", "reported_rejected")
             key = signal.task_id, signal.occurrence
+            markup = None
             if signal.kind == "conflict":
                 notice = conflict_notice(
                     db, vault, (*owner, signal.task_id), signal.version
@@ -155,65 +195,43 @@ def claim_summary(
                     continue
                 entry = notice.text
                 if not unknown:
-                    buttons.extend(notice.markup.inline_keyboard)
+                    markup = notice.markup
             else:
                 if signal.task_id not in allowed:
                     continue
-                task = current_task(vault, signal, now)
-                if not task:
+                task = initial.get(signal.id)
+                if not task or latest.get(task.id) != task.raw:
                     continue
                 entry = f"{line(task, local)} {open_command(task)}"
             if unknown:
                 token = uuid4()
-                uncertain.append(entry)
-                label = (
-                    "Повторить" if len(rows) == 1 else f"Повторить №{len(uncertain)}"
-                )
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            text=label, callback_data=f"retry:{token.hex}"
-                        )
+                number = len(uncertain) + 1
+                label = "Повторить" if len(rows) == 1 else f"Повторить №{number}"
+                repeat = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text=label, callback_data=f"retry:{token.hex}"
+                            )
+                        ]
                     ]
                 )
-                db.execute(
-                    """UPDATE task_signals SET state='reported_unknown',summary_id=%s,retry_token=%s
-                    WHERE id=%s""",
-                    (summary_id, token, signal.id),
-                )
+                uncertain.append(Entry(f"{number}. {entry}", repeat))
+                tokens[signal.id] = token
             else:
                 if key not in seen:
-                    missed.append(entry)
+                    missed.append(Entry(entry, markup))
                 ids.append(signal.id)
             seen.add(key)
-        db.execute(
-            "UPDATE task_recovery SET checked=%s WHERE bot_id=%s AND owner_id=%s",
-            (now, *owner),
-        )
-        lines = ["Пропущенные напоминания", *missed] if ids else []
+        lines = [Entry("Пропущенные напоминания"), *missed] if ids else []
         if uncertain:
             lines.extend(
                 [
-                    "Доставка не подтверждена. При повторе возможен дубль.",
-                    *(f"{num}. {entry}" for num, entry in enumerate(uncertain, 1)),
+                    Entry("Доставка не подтверждена. При повторе возможен дубль."),
+                    *uncertain,
                 ]
             )
-        daily = bool(
-            db.execute(
-                """UPDATE daily_digests SET state='unknown',attempted_at=%s
-               WHERE bot_id=%s AND owner_id=%s AND day=%s
-               AND (state='deferred' OR (state='summary_rejected' AND retry_at<=%s))""",
-                (now, *owner, local.date(), now),
-            ).rowcount
-        )
-        if lines and not daily and local.time() >= prefs.digest_time:
-            daily = bool(
-                db.execute(
-                    """INSERT INTO daily_digests(bot_id,owner_id,day,attempted_at)
-                VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                    (*owner, local.date(), now),
-                ).rowcount
-            )
+        daily = deferred or bool(lines and include_day)
         if daily:
             seen.update(
                 db.execute(
@@ -222,36 +240,64 @@ def claim_summary(
                     owner,
                 )
             )
-            tasks = active_tasks(vault, database, *owner)
-            today = [
-                f"{line(t, local)} {open_command(t)}"
-                for t in views(tasks, local)["/today"]
-                if t.id in allowed and (t.id, t.occurrence) not in seen
-            ]
-            if today:
-                lines.extend(["Сегодня", *today])
-        if not lines:
+            lists = views(tasks, local)
+            filtered = {
+                key: [
+                    t
+                    for t in items
+                    if t.id in allowed and (t.id, t.occurrence) not in seen
+                ]
+                for key, items in lists.items()
+            }
+            lines.extend(
+                Entry(text)
+                for text in daily_lines(filtered, local, morning, recovered=True)
+            )
+        with db.transaction():
+            selected = set(ids) | tokens.keys()
+            if selected:
+                reserved = db.execute(
+                    """SELECT id,task_id,path,version,at,kind,occurrence,state FROM task_signals
+                    WHERE id=ANY(%s) ORDER BY at,id FOR UPDATE SKIP LOCKED""",
+                    (list(selected),),
+                ).fetchall()
+                if reserved != [row for row in rows if row[0] in selected]:
+                    return None
             if daily:
                 db.execute(
-                    "UPDATE daily_digests SET state='empty' WHERE bot_id=%s AND owner_id=%s AND day=%s",
-                    (*owner, local.date()),
+                    """INSERT INTO daily_digests(bot_id,owner_id,day,attempted_at,state)
+                    VALUES(%s,%s,%s,%s,%s)
+                    ON CONFLICT(bot_id,owner_id,day) DO UPDATE SET state=excluded.state,attempted_at=excluded.attempted_at""",
+                    (*day, now, "unknown" if lines else "empty"),
                 )
-            return None
-        db.execute(
-            """UPDATE task_signals SET state='missed_unknown',summary_id=%s,attempted_at=%s
-               WHERE id=ANY(%s)""",
-            (summary_id, now, ids),
-        )
-        db.execute(
-            """UPDATE task_recovery SET last_signal=coalesce(%s,last_signal),
-              last_day=coalesce(%s,last_day) WHERE bot_id=%s AND owner_id=%s""",
-            (ids[-1] if ids else None, local.date() if daily else None, *owner),
-        )
-        markup = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
-        text = "\n".join(lines)
-        if len(text) > 4000:
-            text = text[:3900] + "\nВсе активные задачи — /tasks"
-        return Summary(summary_id, text, markup, local, daily)
+            db.execute(
+                "UPDATE task_recovery SET checked=%s,interrupted=false WHERE bot_id=%s AND owner_id=%s",
+                (now, *owner),
+            )
+            if not lines:
+                return None
+            if daily:
+                db.execute(
+                    "UPDATE daily_digests SET outcomes=array_append(outcomes,'unknown') WHERE bot_id=%s AND owner_id=%s AND day=%s",
+                    day,
+                )
+            for identifier, token in tokens.items():
+                db.execute(
+                    """UPDATE task_signals SET state='reported_unknown',outcomes=array_append(outcomes,'reported_unknown'),summary_id=%s,retry_token=%s WHERE id=%s""",
+                    (summary_id, token, identifier),
+                )
+            db.execute(
+                """UPDATE task_signals SET state='missed_unknown',outcomes=array_append(outcomes,'missed_unknown'),summary_id=%s,attempted_at=%s
+                   WHERE id=ANY(%s)""",
+                (summary_id, now, ids),
+            )
+            db.execute(
+                """UPDATE task_recovery SET last_signal=coalesce(%s,last_signal),
+                  last_day=coalesce(%s,last_day) WHERE bot_id=%s AND owner_id=%s""",
+                (ids[-1] if ids else None, local.date() if daily else None, *owner),
+            )
+            page = paginate(db, owner, lines)
+            return Summary(summary_id, page.text, page.markup, local, daily)
 
 
 def finish_summary(
@@ -264,17 +310,18 @@ def finish_summary(
 ) -> None:
     with psycopg.connect(database) as db:
         db.execute(
-            """UPDATE task_signals SET state=CASE WHEN state='missed_unknown' THEN %s ELSE %s END,retry_at=%s
+            """UPDATE task_signals SET state=CASE WHEN state='missed_unknown' THEN %s ELSE %s END,retry_at=%s,outcomes[cardinality(outcomes)]=%s
             WHERE summary_id=%s AND state IN ('missed_unknown','reported_unknown')""",
-            ("missed_" + state, "reported_" + state, retry_at, summary.id),
+            ("missed_" + state, "reported_" + state, retry_at, state, summary.id),
         )
         if summary.daily:
             db.execute(
-                """UPDATE daily_digests SET state=%s,retry_at=%s
+                """UPDATE daily_digests SET state=%s,retry_at=%s,outcomes[cardinality(outcomes)]=%s
                 WHERE bot_id=%s AND owner_id=%s AND day=%s""",
                 (
                     "summary_rejected" if retry_at else state,
                     retry_at,
+                    state,
                     bot_id,
                     owner_id,
                     summary.local.date(),

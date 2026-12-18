@@ -38,8 +38,9 @@ from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
 from second_brain.privacy import privacy_command
 from second_brain.recognition import Fast
-from second_brain.reminders import send_due
+from second_brain.reminders import interrupted, send_due
 from second_brain.series import series_hint
+from second_brain.summary_pages import read_page
 from second_brain.task_actions import (
     DatePrompt,
     apply_action,
@@ -277,12 +278,21 @@ def create_dispatcher(
             or message.chat.type != "private"
             or not query.data
             or not re.fullmatch(
-                "(skip|act|exit|task|note|both|retry):[0-9a-f]{32}", query.data
+                "(skip|act|exit|task|note|both|retry|page):[0-9a-f]{32}", query.data
             )
         ):
             return
         prefix, value = query.data.split(":")
         token = UUID(hex=value)
+        if prefix == "page":
+            result = await asyncio.to_thread(
+                read_page, database, bot.id, owner_id, token
+            )
+            if result:
+                await message.answer(result.text, reply_markup=result.markup)
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            return
         if prefix == "retry":
             await asyncio.to_thread(
                 request_retry, database, bot.id, owner_id, token, clock()
@@ -533,11 +543,17 @@ async def run_bot(
     dispatcher = create_dispatcher(owner_id, vault, database, clock=clock)
 
     async def worker() -> None:
+        failed = False
         while True:
             # A transient database outage must not cancel polling in the middle
             # of registering an update or warning the owner.
-            with suppress(psycopg.OperationalError):
+            try:
+                if failed:
+                    await asyncio.to_thread(interrupted, database, bot.id, owner_id)
                 await send_due(bot, owner_id, vault, database, clock())
+                failed = False
+            except psycopg.OperationalError:
+                failed = True
             await asyncio.sleep(1)
 
     async def refresh() -> None:

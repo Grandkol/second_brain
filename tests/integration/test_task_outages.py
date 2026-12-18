@@ -296,3 +296,115 @@ def test_waits_for_stable_offline_change_before_grouping(tmp_path: Path) -> None
     assert "Архив" in summary.text and "Письмо" in summary.text
     assert "09:00" in summary.text
     assert not app.tick("2026-10-06T12:00Z")
+
+
+def test_missed_daily_after_unavailable_vault_without_restart(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    app = Scenario(vault)
+    app.message("/task Завтра Отчёт")
+    assert not app.tick("2026-10-06T06:59Z")
+    offline = vault.rename(tmp_path / "offline")
+    assert "недоступно" in app.tick("2026-10-06T07:00Z")[0].text
+    offline.rename(vault)
+    (summary,) = app.tick("2026-10-06T07:02Z", workers=2)
+    assert summary.text.count("Отчёт") == 1
+    assert not app.tick("2026-10-06T07:03Z")
+
+
+def test_recovered_digest_includes_prior_warning_only_if_created_before_morning(
+    tmp_path: Path,
+) -> None:
+    app = Scenario(tmp_path)
+    app.message("/task К пятнице отчёт")
+    app.sent = app.now = datetime.fromisoformat("2026-10-08T08:00Z")
+    app.message("/task К пятнице поздняя", 3)
+    app.restart()
+    (summary,) = app.tick("2026-10-08T08:01Z")
+    assert "Срок завтра" in summary.text and "отчёт" in summary.text
+    assert "поздняя" not in summary.text
+
+
+def test_missed_rechecks_earlier_task_and_releases_queue_during_scan(
+    tmp_path: Path,
+) -> None:
+    import os
+    from typing import Any
+    from unittest.mock import patch
+
+    app = Scenario(tmp_path)
+    app.message("/task Завтра в 08:00 Архив")
+    (first,) = tmp_path.rglob("*.md")
+    app.message("/task Завтра в 09:00 Отчёт", 3)
+    last = next(p for p in tmp_path.rglob("*.md") if p != first)
+    stat = os.stat
+    reads = 0
+    unlocked = True
+
+    def close(name: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal reads, unlocked
+        info = stat(name, *args, **kwargs)
+        if name == last.name:
+            reads += 1
+            if reads == 2:
+                with psycopg.connect(DB) as db:
+                    unlocked = (
+                        len(
+                            db.execute(
+                                "SELECT id FROM task_signals FOR UPDATE SKIP LOCKED"
+                            ).fetchall()
+                        )
+                        == 2
+                    )
+                first.write_text(
+                    first.read_text().replace("status: active", "status: completed")
+                )
+        return info
+
+    with patch("os.stat", close):
+        (summary,) = app.tick("2026-10-06T06:10Z")
+    assert reads >= 2 and unlocked
+    assert "Отчёт" in summary.text and "Архив" not in summary.text
+    assert not app.tick("2026-10-06T06:11Z")
+
+
+@pytest.mark.parametrize("kind", ["daily", "missed", "unknown"])
+def test_summary_continuation_keeps_full_membership_and_matching_actions(
+    tmp_path: Path, kind: str
+) -> None:
+    from aiogram.types import InlineKeyboardMarkup
+
+    from tests.test_capture import OWNER
+
+    app = UnreliableTelegram(tmp_path)
+    for num in range(25):
+        app.message(f"/task Завтра в 08:00 Сигнал{num:02d} " + "я" * 180, num + 2)
+    if kind == "unknown":
+        app.failure = "lost"
+        assert len(app.tick("2026-10-06T05:00Z")) == 25
+        app.failure = ""
+    if kind == "daily":
+        assert len(app.tick("2026-10-06T05:00Z")) == 25
+    tick = "2026-10-06T07:00Z" if kind == "daily" else "2026-10-06T05:10Z"
+    (first,) = app.tick(tick)
+    assert len(first.text) <= 4096
+    app.restart()
+    app.click(first, "Далее", sender=OWNER + 1)
+    assert app.messages[-1] == first
+    app.click(first, "Далее")
+    second = app.messages[-1]
+    result = first.text + second.text
+    for num in range(25):
+        assert result.count(f"Сигнал{num:02d}") == 1
+    assert result.count("/open_") == 25 and len(second.text) <= 4096
+    assert not app.tick(tick)
+    if kind == "unknown":
+        for page in [first, second]:
+            assert isinstance(page.reply_markup, InlineKeyboardMarkup)
+            for row in page.reply_markup.inline_keyboard:
+                for button in row:
+                    if "Повторить" in button.text:
+                        assert f"{button.text.split('№')[1]}. " in page.text
+        app.click(second, "Повторить №25")
+        (card,) = app.tick(tick)
+        assert "Сигнал24" in card.text

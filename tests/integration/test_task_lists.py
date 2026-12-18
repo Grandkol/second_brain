@@ -169,3 +169,21 @@ def test_foreign_digest_is_never_replaced(tmp_path: Path) -> None:
     reply = app.message("/tasks")
     assert "правк" in reply.text and "Чужой документ" not in reply.text
     assert path.read_text().endswith("Чужой документ")
+
+
+def test_daily_rechecks_after_markdown_publication(tmp_path: Path) -> None:
+    import os
+    from unittest.mock import patch
+
+    app = Scenario(tmp_path)
+    app.message("/task Завтра Отчёт")
+    (path,) = tmp_path.rglob("*.md")
+    fsync = os.fsync
+
+    def close(fd: int) -> None:
+        fsync(fd)
+        path.write_text(path.read_text().replace("status: active", "status: completed"))
+
+    with patch("os.fsync", close):
+        (digest,) = app.tick("2026-10-06T07:00Z")
+    assert "Отчёт" not in digest.text and "Нет задач" in digest.text
