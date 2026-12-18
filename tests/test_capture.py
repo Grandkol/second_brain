@@ -38,6 +38,18 @@ def incoming(event: str = "message", /, **fields: object) -> Update:
     )
 
 
+def assert_saved_note(note: Path, body: str) -> bytes:
+    data = note.read_bytes()
+    content = data.decode("utf-8")
+    note_id = UUID(content.splitlines()[1].removeprefix("id: "))
+    assert content == (
+        f"---\nid: {note_id}\ncreated: 2024-01-01T00:00:00+00:00\n"
+        f"source: telegram\n---\n{body}"
+    )
+    assert note.name == f"20240101-000000-{note_id}.md"
+    return data
+
+
 def test_plain_text_then_note_confirm_two_complete_files(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -57,14 +69,7 @@ def test_plain_text_then_note_confirm_two_complete_files(
         assert method.chat_id == OWNER
         (note,) = set((tmp_path / "Inbox").iterdir()) - confirmed.keys()
         assert method.text == f"Сохранено на сервере\n{note.name}"
-        confirmed[note] = note.read_bytes()
-        content = confirmed[note].decode("utf-8")
-        note_id = UUID(content.splitlines()[1].removeprefix("id: "))
-        assert content == (
-            f"---\nid: {note_id}\ncreated: 2024-01-01T00:00:00+00:00\n"
-            f"source: telegram\n---\n{text}"
-        )
-        assert note.name == f"20240101-000000-{note_id}.md"
+        confirmed[note] = assert_saved_note(note, text)
         return Message.model_validate(
             {
                 "message_id": 3 if len(confirmed) == 1 else 5,
@@ -131,12 +136,7 @@ def test_note_body_is_preserved(text: str, body: str, tmp_path: Path) -> None:
         connect.assert_not_called()
     (note,) = (p for p in tmp_path.rglob("*") if p.is_file())
     assert note.parent == vault / "Inbox"
-    header, saved = note.read_bytes().decode("utf-8").split("\n---\n", 1)
-    note_id = UUID(note.stem.removeprefix("20240101-000000-"))
-    assert header == (
-        f"---\nid: {note_id}\ncreated: 2024-01-01T00:00:00+00:00\nsource: telegram"
-    )
-    assert saved == body
+    assert_saved_note(note, body)
 
 
 def test_unverified_messages_leave_vault_unchanged_and_owner_can_still_write(
@@ -175,6 +175,25 @@ def test_unverified_messages_leave_vault_unchanged_and_owner_can_still_write(
 EMPTY_HINT = "Пришлите текст"
 COMMAND_HINT = "Команда пока не поддерживается"
 FORMAT_HINT = "Формат пока не поддерживается"
+
+
+def assert_rejection(
+    update: Update, vault: Path, caplog: pytest.LogCaptureFixture, *extra_markers: str
+) -> str:
+    caplog.set_level(logging.DEBUG)
+    bot = Bot(TOKEN)
+    dispatcher = create_dispatcher(OWNER, vault)
+    with patch.object(bot.session, "make_request") as api:
+        asyncio.run(dispatcher.feed_update(bot, update))
+        api.assert_awaited_once()
+        reply = api.await_args_list[0].args[1]
+    assert isinstance(reply, SendMessage)
+    assert reply.chat_id == OWNER
+    assert "Сохранено" not in reply.text
+    for marker in (TOKEN, "secret-marker", *extra_markers):
+        assert marker not in caplog.text
+        assert marker not in reply.text
+    return reply.text
 
 
 @pytest.mark.parametrize(
@@ -249,24 +268,35 @@ FORMAT_HINT = "Формат пока не поддерживается"
 def test_rejected_input_gets_hint_without_writing(
     update: Update, hint: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.DEBUG)
-    bot = Bot(TOKEN)
-    dispatcher = create_dispatcher(OWNER, tmp_path)
     existing = tmp_path / "existing.md"
     existing.write_bytes(b"untouched")
-    with patch.object(bot.session, "make_request") as api:
-        asyncio.run(dispatcher.feed_update(bot, update))
-        api.assert_awaited_once()
-        reply = api.await_args_list[0].args[1]
-    assert isinstance(reply, SendMessage)
-    assert reply.chat_id == OWNER
-    assert hint in reply.text
-    assert "Сохранено" not in reply.text
+    reply = assert_rejection(update, tmp_path, caplog)
+    assert hint in reply
     assert list(tmp_path.iterdir()) == [existing]
     assert existing.read_bytes() == b"untouched"
-    for marker in (TOKEN, "secret-marker"):
-        assert marker not in caplog.text
-        assert marker not in reply.text
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        incoming(
+            text=None,
+            pinned_message=incoming(message_id=1, date=1704067199).message,
+        ),
+        incoming(
+            text=None,
+            message_auto_delete_timer_changed={"message_auto_delete_time": 86400},
+        ),
+    ],
+    ids=["pinned-message", "auto-delete-timer"],
+)
+def test_service_messages_are_ignored(update: Update, tmp_path: Path) -> None:
+    bot = Bot(TOKEN)
+    dispatcher = create_dispatcher(OWNER, tmp_path)
+    with patch.object(bot.session, "make_request") as api:
+        asyncio.run(dispatcher.feed_update(bot, update))
+        api.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
 
 
 def test_telegram_edit_leaves_original_note_unchanged(tmp_path: Path) -> None:
@@ -290,28 +320,16 @@ def test_telegram_edit_leaves_original_note_unchanged(tmp_path: Path) -> None:
 def test_unavailable_vault_does_not_confirm_or_leak_data(
     tmp_path: Path, linked_inbox: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.DEBUG)
     vault = tmp_path / "secret-path-marker"
     external = tmp_path / "outside"
     external.mkdir()
     if linked_inbox:
         vault.mkdir()
         (vault / "Inbox").symlink_to(external, target_is_directory=True)
-    bot = Bot(TOKEN)
-    dispatcher = create_dispatcher(OWNER, vault)
-    with patch.object(bot.session, "make_request") as api:
-        asyncio.run(dispatcher.feed_update(bot, incoming()))
-        api.assert_awaited_once()
-        reply = api.await_args_list[0].args[1]
-    assert isinstance(reply, SendMessage)
-    assert reply.chat_id == OWNER
-    assert "Не удалось" in reply.text
-    assert "Сохранено" not in reply.text
+    reply = assert_rejection(incoming(), vault, caplog, vault.name)
+    assert "Не удалось" in reply
     assert vault.exists() == linked_inbox
     assert not list(external.iterdir())
-    for marker in (TOKEN, "secret-marker", vault.name):
-        assert marker not in caplog.text
-        assert marker not in reply.text
 
 
 def bot_environment(tmp_path: Path) -> dict[str, str]:

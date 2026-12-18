@@ -4,9 +4,34 @@ import re
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, loggers
+from aiogram.enums import ContentType
 from aiogram.types import Message
 
 from second_brain.vault import save_note
+
+NON_TEXT_INPUT = {
+    ContentType.ANIMATION,
+    ContentType.AUDIO,
+    ContentType.CHECKLIST,
+    ContentType.CONTACT,
+    ContentType.DICE,
+    ContentType.DOCUMENT,
+    ContentType.GAME,
+    ContentType.INVOICE,
+    ContentType.LIVE_PHOTO,
+    ContentType.LOCATION,
+    ContentType.PAID_MEDIA,
+    ContentType.PHOTO,
+    ContentType.POLL,
+    ContentType.RICH_MESSAGE,
+    ContentType.STICKER,
+    ContentType.STORY,
+    ContentType.VENUE,
+    ContentType.VIDEO,
+    ContentType.VIDEO_NOTE,
+    ContentType.VOICE,
+    ContentType.WIDGET,
+}
 
 
 def create_dispatcher(owner_id: int, vault: Path) -> Dispatcher:
@@ -21,11 +46,17 @@ def create_dispatcher(owner_id: int, vault: Path) -> Dispatcher:
             or message.sender_chat is not None
         ):
             return
-        text = message.text
-        if text is None or message.forward_origin or message.forward_date:
+        if (
+            message.forward_origin
+            or message.forward_date
+            or message.content_type in NON_TEXT_INPUT
+        ):
             await message.answer(
                 "Формат пока не поддерживается. Пришлите текст отдельным сообщением."
             )
+            return
+        text = message.text
+        if text is None:
             return
         if command := re.match(r"/note(?:\s|$)", text):
             text = text[command.end() :]
