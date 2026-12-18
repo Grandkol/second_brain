@@ -34,6 +34,7 @@ from second_brain.delivery import (
 )
 from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
+from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
 from second_brain.privacy import privacy_command
 from second_brain.recognition import Fast
@@ -182,6 +183,11 @@ def create_dispatcher(
                     update_file, database, bot.id, owner_id, vault, lists, local
                 )
                 title = f"{warning}\n{VIEWS[text]}" if warning else VIEWS[text]
+                status = await asyncio.to_thread(
+                    delivery_status, database, bot.id, owner_id
+                )
+                if status:
+                    title = f"{status}\n{title}"
                 for page in telegram_list(title, lists[text], local):
                     await message.answer(page)
             else:
@@ -265,12 +271,19 @@ def create_dispatcher(
             or message.chat.type != "private"
             or not query.data
             or not re.fullmatch(
-                "(skip|act|exit|task|note|both):[0-9a-f]{32}", query.data
+                "(skip|act|exit|task|note|both|retry):[0-9a-f]{32}", query.data
             )
         ):
             return
         prefix, value = query.data.split(":")
         token = UUID(hex=value)
+        if prefix == "retry":
+            await asyncio.to_thread(
+                request_retry, database, bot.id, owner_id, token, clock()
+            )
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            return
         if prefix in ("act", "exit"):
             await handle_action(bot, token, cancel=prefix == "exit")
             with suppress(TelegramAPIError, OSError):
@@ -349,7 +362,10 @@ def create_dispatcher(
                 await handle_action(bot, token)
             for message_id in ids:
                 await deliver(bot, message_id, None)
-            await synchronize(bot, owner_id, vault, database, clock())
+            await asyncio.to_thread(
+                record_restart, database, bot.id, owner_id, vault, clock()
+            )
+            await synchronize(bot, owner_id, vault, database, clock(), rebuild=True)
 
     def confirmation(
         kind: DocumentKind, name: str, properties: dict[str, object]

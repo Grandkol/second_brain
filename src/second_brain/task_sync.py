@@ -101,13 +101,14 @@ def outage(database: str, owner: tuple[int, int], now: datetime) -> list[str | N
 
 
 def scan(
-    database: str, vault: Path, bot_id: int, owner_id: int, now: datetime
-) -> tuple[set[UUID], list[str | Notice]]:
+    database: str, vault: Path, bot_id: int, owner_id: int, now: datetime, rebuild: bool
+) -> tuple[set[UUID], bool, list[str | Notice]]:
     from second_brain.reminders import reconcile
 
     owner = bot_id, owner_id
     warnings: list[str | Notice] = []
     allowed: set[UUID] = set()
+    settling = False
     with psycopg.connect(database, autocommit=True) as db:
         db.execute(
             "SELECT pg_advisory_lock(hashtextextended(%s,0))",
@@ -191,6 +192,7 @@ def scan(
                     warned.add(identifier)
                 continue
             if not task:
+                settling |= not ready
                 continue
             key = (*owner, task.id)
             # Keep the received bytes even if a later replacement or transaction fails.
@@ -202,6 +204,8 @@ def scan(
                     (str(task.id),),
                 )
                 current = head(db, key)
+                if not ready and (not current or current.version != task.version):
+                    settling = True
                 if current and blocked(current, task):
                     archive(db, key, task.raw)
                     if ready and (
@@ -251,7 +255,9 @@ def scan(
                             f"Запись приостановлена, {reason}. Сверьте снимки /sync {task.id}"
                         )
                     continue
-                if ready and (
+                if rebuild and current and current.version == task.version:
+                    reconcile(db, bot_id, owner_id, task, now)
+                elif ready and (
                     not current
                     or current.path != str(task.path)
                     or current.version != task.version
@@ -267,18 +273,25 @@ def scan(
             "DELETE FROM task_observations WHERE bot_id=%s AND owner_id=%s AND path=''",
             owner,
         )
-    return allowed, warnings
+    # A partial scan could split one missed summary across several ticks.
+    return allowed, settling, warnings
 
 
 async def synchronize(
-    bot: Bot, owner_id: int, vault: Path, database: str, now: datetime
-) -> set[UUID] | None:
+    bot: Bot,
+    owner_id: int,
+    vault: Path,
+    database: str,
+    now: datetime,
+    *,
+    rebuild: bool = False,
+) -> tuple[set[UUID], bool] | None:
     try:
-        allowed, warnings = await asyncio.to_thread(
-            scan, database, vault, bot.id, owner_id, now
+        allowed, settling, warnings = await asyncio.to_thread(
+            scan, database, vault, bot.id, owner_id, now, rebuild
         )
     except OSError:
-        allowed = None
+        allowed, settling = None, False
         warnings = await asyncio.to_thread(outage, database, (bot.id, owner_id), now)
     for warning in warnings:
         with suppress(TelegramAPIError, OSError):
@@ -288,4 +301,4 @@ async def synchronize(
                 )
             else:
                 await bot.send_message(owner_id, warning)
-    return allowed
+    return (allowed, settling) if allowed is not None else None

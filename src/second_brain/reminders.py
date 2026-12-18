@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID
@@ -7,19 +7,27 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
+from aiogram.types import InlineKeyboardMarkup
 
 from second_brain.digests import initialize_digests, send_digest
+from second_brain.notifications import notify
 from second_brain.occurrences import occurrences, selected
 from second_brain.task_conflicts import Notice, conflict_notice
 from second_brain.task_sync import synchronize
-from second_brain.task_versions import initialize_versions
+from second_brain.task_versions import Connection, initialize_versions
 from second_brain.tasks import InvalidTask, Task, read_task
 
 
 def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
     initialize_digests(db)
     initialize_versions(db)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS task_recovery (
+            bot_id bigint, owner_id bigint, checked timestamptz NOT NULL,
+            last_signal bigint, last_day date, unverified_through timestamptz,
+            PRIMARY KEY(bot_id,owner_id)
+        )
+    """)
     db.execute("""
         CREATE TABLE IF NOT EXISTS task_signals (
             id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -33,6 +41,9 @@ def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
     db.execute(
         "ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS deferred boolean NOT NULL DEFAULT false"
     )
+    db.execute("ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS summary_id uuid")
+    db.execute("ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS retry_token uuid")
+    db.execute("ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS retry_at timestamptz")
     db.execute("""
         CREATE TABLE IF NOT EXISTS task_calendars (
             bot_id bigint NOT NULL, owner_id bigint NOT NULL, task_id uuid NOT NULL,
@@ -138,9 +149,10 @@ def due_signals(
             for row in db.execute(
                 """
             SELECT id,task_id,path,version,at,kind,occurrence FROM task_signals
-            WHERE bot_id=%s AND owner_id=%s AND state='pending' AND at<=%s
+            WHERE bot_id=%s AND owner_id=%s AND at<=%s
+            AND ((state='pending' AND NOT deferred AND at>%s) OR (state IN ('requested','rejected') AND retry_at<=%s))
             ORDER BY at,id""",
-                (bot_id, owner_id, now),
+                (bot_id, owner_id, now, now - timedelta(minutes=1), now),
             )
         ]
 
@@ -160,6 +172,26 @@ def current_task(vault: Path, signal: Signal, now: datetime) -> Task | None:
     return task
 
 
+def reserve(
+    db: Connection, bot_id: int, owner_id: int, signal: Signal, now: datetime
+) -> bool:
+    result = db.execute(
+        """UPDATE task_signals SET state='unknown',attempted_at=%s,
+            retry_token=NULL,summary_id=NULL,retry_at=NULL
+        WHERE id=%s AND bot_id=%s AND owner_id=%s AND version=%s
+        AND ((state='pending' AND NOT deferred)
+             OR (state IN ('requested','rejected') AND retry_at<=%s))""",
+        (now, signal.id, bot_id, owner_id, signal.version, now),
+    )
+    if not result.rowcount:
+        return False
+    db.execute(
+        "UPDATE task_recovery SET last_signal=%s WHERE bot_id=%s AND owner_id=%s",
+        (signal.id, bot_id, owner_id),
+    )
+    return True
+
+
 def claim(
     database: str,
     vault: Path,
@@ -173,12 +205,7 @@ def claim(
     # Commit the attempt before the network call. A lost reply must not cause
     # another worker to repeat an uncertain delivery.
     with psycopg.connect(database) as db:
-        result = db.execute(
-            """UPDATE task_signals SET state='unknown',attempted_at=%s
-            WHERE id=%s AND bot_id=%s AND owner_id=%s AND version=%s AND state='pending' AND NOT deferred""",
-            (now, signal.id, bot_id, owner_id, signal.version),
-        )
-        if result.rowcount != 1:
+        if not reserve(db, bot_id, owner_id, signal, now):
             return None
     # The update may have waited on a lock while the file changed.
     task = current_task(vault, signal, now)
@@ -187,9 +214,14 @@ def claim(
     return task
 
 
-def finish(database: str, signal: Signal, state: str) -> None:
+def finish(
+    database: str, signal: Signal, state: str, retry_at: datetime | None = None
+) -> None:
     with psycopg.connect(database) as db:
-        db.execute("UPDATE task_signals SET state=%s WHERE id=%s", (state, signal.id))
+        db.execute(
+            "UPDATE task_signals SET state=%s, retry_at=%s WHERE id=%s",
+            (state, retry_at, signal.id),
+        )
 
 
 def claim_warning(
@@ -205,12 +237,7 @@ def claim_warning(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
             (str(signal.task_id),),
         )
-        result = db.execute(
-            """UPDATE task_signals SET state='unknown',attempted_at=%s
-        WHERE id=%s AND bot_id=%s AND owner_id=%s AND version=%s AND state='pending' AND NOT deferred""",
-            (now, signal.id, bot_id, owner_id, signal.version),
-        )
-        if result.rowcount:
+        if reserve(db, bot_id, owner_id, signal, now):
             prompt = conflict_notice(
                 db, vault, (bot_id, owner_id, signal.task_id), signal.version
             )
@@ -223,40 +250,36 @@ def claim_warning(
 async def send_due(
     bot: Bot, owner_id: int, vault: Path, database: str, now: datetime
 ) -> None:
-    allowed = await synchronize(bot, owner_id, vault, database, now)
-    if allowed is None:
+    scan = await synchronize(bot, owner_id, vault, database, now)
+    if scan is None:
         return
+    allowed, settling = scan
     await asyncio.to_thread(refresh_calendars, database, bot.id, owner_id, vault, now)
-    await send_digest(bot, owner_id, vault, database, now, allowed)
+    from second_brain.outages import send_missed
+
+    if not settling:
+        await send_missed(bot, owner_id, vault, database, now, allowed)
+        await send_digest(bot, owner_id, vault, database, now, allowed)
     for signal in await asyncio.to_thread(due_signals, database, bot.id, owner_id, now):
+        buttons: InlineKeyboardMarkup | None
         if signal.kind == "conflict":
-            if (now - signal.at).total_seconds() >= 60:
-                continue
             try:
                 warning = await asyncio.to_thread(
                     claim_warning, database, vault, bot.id, owner_id, signal, now
                 )
-                if not warning:
-                    continue
-                await bot.send_message(
-                    owner_id, warning.text, reply_markup=warning.markup
-                )
-            except (OSError, TelegramNetworkError):
+            except OSError:
                 continue
-            except TelegramAPIError:
-                state = "rejected"
-            else:
-                state = "sent"
-            await asyncio.to_thread(finish, database, signal, state)
-            continue
-        if signal.task_id not in allowed:
-            continue
-        task = await asyncio.to_thread(
-            claim, database, vault, bot.id, owner_id, signal, now
-        )
-        if task is None:
-            continue
-        try:
+            if not warning:
+                continue
+            text, buttons = warning.text, warning.markup
+        else:
+            if signal.task_id not in allowed:
+                continue
+            task = await asyncio.to_thread(
+                claim, database, vault, bot.id, owner_id, signal, now
+            )
+            if task is None:
+                continue
             from second_brain.task_actions import card_buttons
 
             buttons = await asyncio.to_thread(
@@ -265,11 +288,6 @@ async def send_due(
             if await asyncio.to_thread(current_task, vault, signal, now) != task:
                 await asyncio.to_thread(finish, database, signal, "pending")
                 continue
-            await bot.send_message(owner_id, task.card(signal.at), reply_markup=buttons)
-        except (OSError, TelegramNetworkError):
-            continue
-        except TelegramAPIError:
-            state = "rejected"
-        else:
-            state = "sent"
-        await asyncio.to_thread(finish, database, signal, state)
+            text = task.card(signal.at)
+        state, retry_at = await notify(bot, owner_id, now, text, buttons)
+        await asyncio.to_thread(finish, database, signal, state, retry_at)

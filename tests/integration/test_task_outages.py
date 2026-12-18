@@ -1,0 +1,270 @@
+from datetime import datetime
+from pathlib import Path
+
+import psycopg
+import pytest
+from aiogram import Bot
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.methods import SendMessage
+
+from tests.integration.scenario import DB, Scenario
+
+pytestmark = pytest.mark.usefixtures("database")
+
+
+def test_restart_combines_current_misses_and_day_once(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    for num, task in enumerate(
+        [
+            "в 08:00 Первый, напомни в 07:00",
+            "в 11:00 Второй",
+            "в 17:00 Будущий",
+            "БезЧасов",
+            "в 06:00 Доставлен",
+            "в 07:30 Завершен",
+            "в 08:30 Отменен",
+            "в 09:00 Перенесен",
+        ],
+        2,
+    ):
+        app.message("/task Завтра " + task, num)
+    (early,) = app.tick("2026-10-06T03:00Z")
+    assert "Доставлен" in early.text
+    for path in tmp_path.rglob("*.md"):
+        content = path.read_text()
+        if "Завершен" in content:
+            path.write_text(content.replace("status: active", "status: completed"))
+        if "Отменен" in content:
+            path.write_text(content.replace("status: active", "status: cancelled"))
+        if "Перенесен" in content:
+            path.write_text(content.replace("2026-10-06T09", "2026-10-07T09"))
+    app.now = datetime.fromisoformat("2026-10-06T10:00Z")
+    app.restart()
+    (summary,) = app.tick("2026-10-06T10:00:03Z", workers=2)
+    assert "Пропущенные" in summary.text
+    for word in ("Первый", "Второй", "Будущий", "БезЧасов"):
+        assert summary.text.count(word) == 1
+    for word in ("Доставлен", "Завершен", "Отменен", "Перенесен"):
+        assert word not in summary.text
+    for path in (tmp_path / "Inbox").glob("*.md"):
+        if "Первый" in path.read_text():
+            path.write_text(path.read_text() + "\nНовое описание")
+    app.restart()
+    assert not app.tick("2026-10-06T10:01Z")
+    app.restart()
+    assert not app.tick("2026-10-06T10:02Z")
+    (normal,) = app.tick("2026-10-06T14:00Z")
+    assert "Будущий" in normal.text
+
+
+def test_missed_daily_without_signals_after_restart(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.message("/task Завтра Отчёт")
+    assert not app.tick("2026-10-06T06:00Z")
+    app.now = datetime.fromisoformat("2026-10-06T08:00Z")
+    app.restart()
+    (summary,) = app.tick("2026-10-06T08:00Z", workers=2)
+    assert summary.text.count("Отчёт") == 1
+    app.restart()
+    assert not app.tick("2026-10-06T08:05Z")
+    app.now = datetime.fromisoformat("2026-10-07T08:00Z")
+    app.restart()
+    assert not app.tick("2026-10-07T08:00Z")
+
+
+class UnreliableTelegram(Scenario):
+    failure: str = ""
+
+    async def exchange(self, bot: Bot, method: object, **kwargs: object) -> object:
+        result = await super().exchange(bot, method, **kwargs)
+        if isinstance(method, SendMessage):
+            if self.failure == "rejected":
+                raise TelegramRetryAfter(method, "Busy", retry_after=90)
+            if self.failure == "lost":
+                raise TelegramNetworkError(method, "Lost response")
+            if self.failure == "crash":
+                raise RuntimeError("Interrupted")
+        return result
+
+
+def test_rejection_waits_and_rechecks(tmp_path: Path) -> None:
+    app = UnreliableTelegram(tmp_path)
+    app.message("/task Завтра в 08:00 Архив")
+    closed = app.message("/task Завтра в 08:00 Офис", 3)
+    app.failure = "rejected"
+    assert len(app.tick("2026-10-06T05:00Z")) == 2
+    app.failure = ""
+    app.click(closed, "Выполнено")
+    app.restart()
+    assert not app.tick("2026-10-06T05:01Z")
+    (retry,) = app.tick("2026-10-06T05:01:30Z", workers=2)
+    assert "Архив" in retry.text and "Офис" not in retry.text
+    assert "Задача активна" in retry.text
+    assert not app.tick("2026-10-06T05:05Z")
+
+
+@pytest.mark.parametrize("failure", ["lost", "crash"])
+def test_unconfirmed_signal_needs_explicit_retry(tmp_path: Path, failure: str) -> None:
+    app = UnreliableTelegram(tmp_path)
+    app.message("/task Завтра в 08:00 Архив")
+    app.failure = failure
+    if failure == "crash":
+        with pytest.raises(RuntimeError, match="Interrupted"):
+            app.tick("2026-10-06T05:00Z")
+    else:
+        assert len(app.tick("2026-10-06T05:00Z")) == 1
+    app.failure = ""
+    app.restart()
+    (summary,) = app.tick("2026-10-06T05:02Z", workers=2)
+    assert "Доставка не подтверждена" in summary.text
+    assert summary.text.count("Архив") == 1
+    app.restart()
+    assert not app.tick("2026-10-06T05:03Z")
+    app.click(summary, "Повторить")
+    app.click(summary, "Повторить", query="duplicate")
+    (retry,) = app.tick("2026-10-06T05:04Z", workers=2)
+    assert "Задача активна" in retry.text and "Архив" in retry.text
+    app.restart()
+    assert not app.tick("2026-10-06T05:05Z")
+
+
+@pytest.mark.parametrize("at", ["05:20", "07:00"])
+def test_summary_loss_visible_without_another_summary(tmp_path: Path, at: str) -> None:
+    app = UnreliableTelegram(tmp_path)
+    hour = "08:00" if at == "05:20" else "15:00"
+    app.message(f"/task Завтра в {hour} Архив")
+    app.failure = "lost"
+    assert len(app.tick(f"2026-10-06T{at}Z")) == 1
+    app.failure = ""
+    for _ in range(2):
+        app.restart()
+        assert not app.tick("2026-10-06T08:30Z")
+    assert "Доставка сводки не подтверждена" in app.message("/today").text
+
+
+def test_rejected_summary_rechecks_current_tasks(tmp_path: Path) -> None:
+    app = UnreliableTelegram(tmp_path)
+    app.message("/task Завтра в 08:00 Архив")
+    closed = app.message("/task Завтра в 09:00 Офис", 3)
+    app.failure = "rejected"
+    assert len(app.tick("2026-10-06T07:20Z")) == 1
+    app.failure = ""
+    app.click(closed, "Выполнено")
+    app.restart()
+    assert not app.tick("2026-10-06T07:21Z")
+    (retry,) = app.tick("2026-10-06T07:21:30Z", workers=2)
+    assert "Архив" in retry.text and "Офис" not in retry.text
+
+
+def test_rebuild_series_and_exception_with_journal(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.now = app.sent = datetime.fromisoformat("2026-10-05T08:00+03:00")
+    card = app.message("/task Каждый понедельник в 09:00 Архив")
+    app.click(card, "Накопить все")
+    app.click(app.messages[-1], "На завтра")
+    (normal,) = app.tick("2026-10-06T06:00Z")
+    app.click(normal, "Отложить на час")
+    app.message("/settings 10:00 UTC", 3)
+    app.click(app.message("/task Завтра в 10:00 Закрыт", 4), "Выполнено")
+    with psycopg.connect(DB) as db:
+        db.execute(
+            "TRUNCATE task_heads, task_observations, task_versions, task_calendars"
+        )
+        db.execute("DELETE FROM task_signals WHERE state='pending'")
+    app.restart()
+    assert not app.tick("2026-10-06T06:02Z")
+    today = app.message("/today").text
+    assert today.count("Архив") == 1 and "Закрыт" not in today
+    (repeat,) = app.tick("2026-10-06T07:00Z", workers=2)
+    assert "Архив" in repeat.text and "06.10.2026" in repeat.text
+    app.click(repeat, "Выполнено")
+    app.restart()
+    (next_item,) = app.tick("2026-10-12T06:00Z")
+    assert "Архив" in next_item.text and "12.10.2026" in next_item.text
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["database", "journal"])
+def test_missing_journal_requires_backup_check(tmp_path: Path, fresh: bool) -> None:
+    app = Scenario(tmp_path)
+    app.message("/task Завтра в 08:00 Архив")
+    app.message("/task Завтра в 09:00 Новый", 3)
+    assert len(app.tick("2026-10-06T05:00Z")) == 1
+    with psycopg.connect(DB) as db:
+        if fresh:
+            db.execute("DROP SCHEMA public CASCADE")
+            db.execute("CREATE SCHEMA public")
+        else:
+            db.execute("TRUNCATE task_signals,daily_digests")
+    app.now = datetime.fromisoformat("2026-10-06T05:10Z")
+    app.restart()
+    assert not app.tick("2026-10-06T05:11Z")
+    app.restart()
+    assert not app.tick("2026-10-06T05:12Z")
+    listing = app.message("/today").text
+    assert "резервной копией" in listing and "Архив" in listing
+    (future,) = app.tick("2026-10-06T06:00Z")
+    assert "Новый" in future.text
+
+
+def test_rebuild_keeps_link_and_manual_digest(tmp_path: Path) -> None:
+    from tests.integration.test_task_intent import MATERIAL, pair, properties
+
+    app = Scenario(tmp_path)
+    app.click(app.message(MATERIAL), "Создать оба")
+    source, task = pair(tmp_path)
+    original = source.read_bytes()
+    app.message("/today")
+    digest = tmp_path / "Сводки" / "Задачи.md"
+    manual = digest.read_text() + "\nМоя запись"
+    digest.write_text(manual)
+    with psycopg.connect(DB) as db:
+        db.execute(
+            "TRUNCATE task_heads, task_observations, task_versions, task_calendars"
+        )
+        db.execute("DELETE FROM task_signals WHERE state='pending'")
+    app.restart()
+    assert not app.tick("2026-10-06T01:00Z")
+    listing = app.message("/today").text
+    assert listing.count("Прочитать") == 1 and "Моя запись" not in listing
+    (normal,) = app.tick("2026-10-06T12:00Z")
+    app.click(normal, "Выполнено")
+    assert source.read_bytes() == original
+    assert properties(task)["source_id"] == properties(source)["id"]
+    assert properties(task)["source_link"] == f"[[Inbox/{source.stem}]]"
+    assert digest.read_text() == manual
+
+
+def test_recovery_honors_each_series_policy(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.now = app.sent = datetime.fromisoformat("2026-10-05T08:00+03:00")
+    for num, (name, policy) in enumerate(
+        [
+            ("Копия", "Накопить все"),
+            ("Почта", "Оставить один"),
+            ("Урок", "Продолжить расписание"),
+        ],
+        2,
+    ):
+        app.click(app.message(f"/task Каждый понедельник в 09:00 {name}", num), policy)
+    app.now = datetime.fromisoformat("2026-10-20T08:00+03:00")
+    app.restart()
+    (summary,) = app.tick("2026-10-20T05:01Z", workers=2)
+    assert summary.text.count("Копия") == 3 and summary.text.count("Почта") == 1
+    assert "Урок" not in summary.text
+    app.restart()
+    assert not app.tick("2026-10-20T05:02Z")
+
+
+def test_waits_for_stable_offline_change_before_grouping(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.message("/task Завтра в 08:00 Архив")
+    app.message("/task Завтра в 15:00 Письмо", 3)
+    path = next(p for p in tmp_path.rglob("*.md") if "Письмо" in p.read_text())
+    path.write_text(path.read_text().replace("T15:00", "T09:00"))
+    app.now = datetime.fromisoformat("2026-10-06T08:00Z")
+    app.restart()
+    assert not app.tick("2026-10-06T08:00Z")
+    (summary,) = app.tick("2026-10-06T08:00:02Z", workers=2)
+    assert "Архив" in summary.text and "Письмо" in summary.text
+    assert "09:00" in summary.text
+    assert not app.tick("2026-10-06T12:00Z")

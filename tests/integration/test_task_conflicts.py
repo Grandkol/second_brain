@@ -1,13 +1,11 @@
-from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from shutil import copyfile
 
 import pytest
 
-from second_brain.reminders import due_signals
 from tests.disk import fail_directory_sync
-from tests.integration.scenario import DB, Scenario
+from tests.integration.scenario import Scenario
 from tests.integration.test_task_obsidian import copies, proof
 from tests.test_capture import OWNER, incoming
 
@@ -240,13 +238,15 @@ def test_date_without_hour_warns_at_owner_digest_time(tmp_path: Path) -> None:
 
 def test_late_conflict_remains_for_missed_summary(tmp_path: Path) -> None:
     app, _, _, _ = dispute(tmp_path)
-    assert not app.tick("2026-10-06T11:00:20Z")
-    app.restart()
-    assert not app.tick("2026-10-06T13:00Z")
-    (missed,) = due_signals(DB, app.bot.id, OWNER, app.now)
-    assert missed.kind == "conflict" and missed.at == datetime.fromisoformat(
-        "2026-10-06T11:00Z"
+    (missed,) = app.tick("2026-10-06T11:00:20Z", workers=2)
+    assert all(
+        value in missed.text for value in ("Пропущенные", "Конфликт", "14:00", "16:00")
     )
+    app.restart()
+    assert not app.tick("2026-10-06T11:01Z")
+    app.click(missed, "Оставить Telegram")
+    (normal,) = app.tick("2026-10-06T13:00Z")
+    assert "16:00" in normal.text and "Конфликт" not in normal.text
 
 
 def test_delayed_server_copy_cannot_undo_merged_offline_change(tmp_path: Path) -> None:

@@ -6,9 +6,9 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 
 from second_brain.digest_file import initialize_file, update_file
+from second_brain.notifications import notify
 from second_brain.preferences import preferences, read_preferences
 from second_brain.task_lists import (
     active_tasks,
@@ -30,6 +30,9 @@ def initialize_digests(db: psycopg.Connection[tuple[object, ...]]) -> None:
             PRIMARY KEY(bot_id,owner_id,day)
         )
     """)
+    db.execute(
+        "ALTER TABLE daily_digests ADD COLUMN IF NOT EXISTS retry_at timestamptz"
+    )
 
 
 def daily_text(lists: dict[str, list[Task]], local: datetime) -> str:
@@ -70,6 +73,13 @@ def claim_digest(
     with psycopg.connect(database) as db:
         prefs = read_preferences(db, bot_id, owner_id)
         local = now.astimezone(ZoneInfo(prefs.zone))
+        retried = db.execute(
+            """UPDATE daily_digests SET state='unknown',attempted_at=%s
+            WHERE bot_id=%s AND owner_id=%s AND day=%s AND state='rejected' AND retry_at<=%s""",
+            (now, bot_id, owner_id, local.date(), now),
+        )
+        if retried.rowcount:
+            return local
         if local.time().replace(second=0, microsecond=0) != prefs.digest_time:
             return None
         inserted = db.execute(
@@ -77,17 +87,28 @@ def claim_digest(
             VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
             (bot_id, owner_id, local.date(), now),
         )
-        return local if inserted.rowcount else None
+        if not inserted.rowcount:
+            return None
+        db.execute(
+            """UPDATE task_recovery SET last_day=%s WHERE bot_id=%s AND owner_id=%s""",
+            (local.date(), bot_id, owner_id),
+        )
+        return local
 
 
 def finish_digest(
-    database: str, bot_id: int, owner_id: int, local: datetime, state: str
+    database: str,
+    bot_id: int,
+    owner_id: int,
+    local: datetime,
+    state: str,
+    retry_at: datetime | None,
 ) -> None:
     with psycopg.connect(database) as db:
         db.execute(
-            """UPDATE daily_digests SET state=%s
+            """UPDATE daily_digests SET state=%s,retry_at=%s
         WHERE bot_id=%s AND owner_id=%s AND day=%s""",
-            (state, bot_id, owner_id, local.date()),
+            (state, retry_at, bot_id, owner_id, local.date()),
         )
 
 
@@ -110,15 +131,11 @@ async def send_digest(
     text = daily_text(lists, local)
     if warning:
         text = f"{warning}\n{text}"
-    try:
-        await bot.send_message(owner_id, text)
-    except (OSError, TelegramNetworkError):
-        return
-    except TelegramAPIError:
-        state = "rejected"
-    else:
-        state = "sent"
-    await asyncio.to_thread(finish_digest, database, bot.id, owner_id, local, state)
+    state, retry_at = await notify(bot, owner_id, now, text)
+    if state != "unknown":
+        await asyncio.to_thread(
+            finish_digest, database, bot.id, owner_id, local, state, retry_at
+        )
 
 
 def refresh_digest_file(
