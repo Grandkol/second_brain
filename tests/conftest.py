@@ -1,16 +1,16 @@
 import pytest
 
-test_executed = False
+any_test_passed = False
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
-    global test_executed
+    global any_test_passed
     if report.when == "call" and report.passed:
-        test_executed = True
+        any_test_passed = True
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
-    if exitstatus == pytest.ExitCode.OK and not test_executed:
+    if exitstatus == pytest.ExitCode.OK and not any_test_passed:
         pytest.exit(
             "No tests passed (all tests skipped or xfailed). Restore required tests.",
             returncode=pytest.ExitCode.TESTS_FAILED,

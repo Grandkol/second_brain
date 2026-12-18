@@ -53,6 +53,7 @@ check "Lint" "Fix the listed Ruff violations." .venv/bin/ruff check --no-fix src
 check "Types" "Fix the listed mypy errors." .venv/bin/mypy src tests
 check "Tests" "Restore and run the package tests." .venv/bin/pytest tests --ignore=tests/integration
 
+blocked_by=
 image_built=no
 project="sb-check-$(cat /proc/sys/kernel/random/uuid)" || exit 1
 check "Database setup" "Start Docker with Compose. Check image downloads and the PostgreSQL healthcheck (60s limit)." prepare_db
