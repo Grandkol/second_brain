@@ -5,10 +5,14 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
-from second_brain.occurrences import occurrences
-from second_brain.tasks import InvalidTask, Task, read_task
+import psycopg
 
-DIGEST_PATH = Path("Сводки/Задачи.md")
+from second_brain import task_files
+from second_brain.occurrences import occurrences
+from second_brain.tasks import Task
+
+DIGEST_PATH = task_files.DIGEST_PATH
+
 VIEWS = {
     "/today": "Сегодня",
     "/week": "Семь дней",
@@ -27,18 +31,25 @@ def open_command(task: Task) -> str:
     return "/open_" + b32encode(key).decode().lower().rstrip("=")
 
 
-def active_tasks(vault: Path) -> list[Task]:
-    found: dict[UUID, Task] = {}
-    for path in sorted(vault.rglob("*.[mM][dD]")):
-        if path.relative_to(vault) == DIGEST_PATH:
-            continue
-        try:
-            task = read_task(vault, path.relative_to(vault))
-        except (InvalidTask, OSError):
-            continue
-        if task.status == "active":
-            found.setdefault(task.id, task)
-    return list(found.values())
+def active_tasks(vault: Path, database: str, bot_id: int, owner_id: int) -> list[Task]:
+    with psycopg.connect(database) as db:
+        versions: dict[UUID, str] = dict(
+            db.execute(
+                """SELECT task_id,version FROM task_heads
+            WHERE bot_id=%s AND owner_id=%s AND conflict IS NULL""",
+                (bot_id, owner_id),
+            ).fetchall()
+        )
+    try:
+        return [
+            task
+            for doc in task_files.documents(vault)
+            if (task := doc.task)
+            and task.status == "active"
+            and versions.get(task.id) == task.version
+        ]
+    except OSError:
+        return []
 
 
 def local_due(task: Task, now: datetime) -> date | None:

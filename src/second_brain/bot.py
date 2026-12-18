@@ -54,6 +54,8 @@ from second_brain.task_lists import (
     telegram_list,
     views,
 )
+from second_brain.task_sync import synchronize
+from second_brain.task_versions import confirm_common
 from second_brain.tasks import (
     DEFAULT_ZONE,
     Clock,
@@ -146,6 +148,13 @@ def create_dispatcher(
                 await registration_failed(bot)
             await message.answer(status)
             return
+        if database and re.match(r"/sync(?:\s|$)", text):
+            await message.answer(
+                await asyncio.to_thread(
+                    confirm_common, database, vault, bot.id, owner_id, text, clock()
+                )
+            )
+            return
         if database and re.match(r"/settings(?:\s|$)", text):
             answer = await asyncio.to_thread(
                 settings,
@@ -164,7 +173,9 @@ def create_dispatcher(
                 preferences, database, bot.id, owner_id, zone
             )
             local = clock().astimezone(ZoneInfo(current.zone))
-            tasks = await asyncio.to_thread(active_tasks, vault)
+            tasks = await asyncio.to_thread(
+                active_tasks, vault, database, bot.id, owner_id
+            )
             if text in VIEWS:
                 lists = views(tasks, local)
                 warning = await asyncio.to_thread(
@@ -338,6 +349,7 @@ def create_dispatcher(
                 await handle_action(bot, token)
             for message_id in ids:
                 await deliver(bot, message_id, None)
+            await synchronize(bot, owner_id, vault, database, clock())
 
     def confirmation(
         kind: DocumentKind, name: str, properties: dict[str, object]

@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -91,13 +92,18 @@ def finish_digest(
 
 
 async def send_digest(
-    bot: Bot, owner_id: int, vault: Path, database: str, now: datetime
+    bot: Bot,
+    owner_id: int,
+    vault: Path,
+    database: str,
+    now: datetime,
+    allowed: set[UUID],
 ) -> None:
     local = await asyncio.to_thread(claim_digest, database, bot.id, owner_id, now)
     if local is None:
         return
-    tasks = await asyncio.to_thread(active_tasks, vault)
-    lists = views(tasks, local)
+    tasks = await asyncio.to_thread(active_tasks, vault, database, bot.id, owner_id)
+    lists = views([task for task in tasks if task.id in allowed], local)
     warning = await asyncio.to_thread(
         update_file, database, bot.id, owner_id, vault, lists, local, background=True
     )
@@ -119,5 +125,5 @@ def refresh_digest_file(
     database: str, bot_id: int, owner_id: int, vault: Path, now: datetime
 ) -> str:
     local = now.astimezone(ZoneInfo(preferences(database, bot_id, owner_id).zone))
-    lists = views(active_tasks(vault), local)
+    lists = views(active_tasks(vault, database, bot_id, owner_id), local)
     return update_file(database, bot_id, owner_id, vault, lists, local, background=True)

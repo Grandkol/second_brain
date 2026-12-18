@@ -14,6 +14,8 @@ from second_brain.occurrences import change_occurrence, occurrence_key, selected
 from second_brain.preferences import read_preferences
 from second_brain.reminders import Signal, reconcile
 from second_brain.series import POLICIES, edit_series, series_choices
+from second_brain.task_files import documents
+from second_brain.task_versions import blocked, head, remember
 from second_brain.task_write import changed, replace_document
 from second_brain.tasks import Task, read_task, schedule
 from second_brain.vault import document_directory
@@ -184,6 +186,7 @@ def finish_action(
     now: datetime,
 ) -> Task:
     with db.transaction():
+        remember(db, (bot_id, owner_id, saved.id), saved, local_edit=True)
         reconcile(db, bot_id, owner_id, saved, now)
         db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
     return saved
@@ -248,6 +251,8 @@ def apply_action(
                 occurrence,
                 now,
             )
+        if blocked(head(db, (bot_id, owner_id, task.id)), task):
+            raise OSError("Unresolved task versions")
         pending_policy = (
             occurrence
             and action in POLICIES
@@ -327,6 +332,11 @@ def apply_action(
                 changes["completed_at"] = now.astimezone(UTC).isoformat()
         if not series_edit and action != "snooze" and task.schedule.snoozed_until:
             changes["snoozed_until"] = None
+        if not any(
+            doc.task and doc.path == task.path and doc.raw == task.raw
+            for doc in documents(vault)
+        ):
+            raise OSError("Ambiguous task")
         if occurrence and not series_edit:
             changes = change_occurrence(task, action, changes, now)
         updated = changed(task, changes)

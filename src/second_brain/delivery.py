@@ -14,6 +14,7 @@ from second_brain.recognition import Fast, recognize
 from second_brain.reminders import initialize_queue, reconcile
 from second_brain.series import parse_task_schedule
 from second_brain.task_actions import initialize_actions
+from second_brain.task_versions import remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import (
     AmbiguousNote,
@@ -360,6 +361,7 @@ def capture_message(
                 verify_source(vault, source_name, source_id, created, pending, private)
             with db.transaction():
                 if task:
+                    remember(db, (key.bot_id, key.chat_id, task.id), task)
                     reconcile(db, key.bot_id, key.chat_id, task, now)
                 db.execute(
                     "UPDATE telegram_captures SET pending_text = NULL WHERE note_id = %s",
