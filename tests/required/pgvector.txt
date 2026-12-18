@@ -1,0 +1,1 @@
+tests/integration/test_pgvector.py::test_pgvector_ranks_by_euclidean_distance

@@ -358,6 +358,20 @@ def bot_environment(tmp_path: Path) -> dict[str, str]:
         ("TEST_DATABASE_URL", None),
         ("TEST_DATABASE_URL", " "),
     ],
+    ids=[
+        "missing-token",
+        "invalid-token",
+        "missing-owner",
+        "invalid-owner",
+        "zero-owner",
+        "negative-owner",
+        "missing-vault",
+        "relative-vault",
+        "current-directory",
+        "filesystem-root",
+        "missing-database",
+        "blank-database",
+    ],
 )
 def test_invalid_settings_stop_before_telegram(
     key: str, value: str | None, tmp_path: Path, caplog: pytest.LogCaptureFixture

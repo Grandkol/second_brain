@@ -2,7 +2,7 @@
 
 Персональная база знаний и задач. Владелец записывает мысли в Telegram, редактирует заметки в Obsidian и задаёт вопросы по своим материалам. Долговременные знания остаются в Markdown вместе с вложениями.
 
-**Статус проекта** — [этап 0 прошёл приёмку в WSL и GitHub Actions](docs/operations/acceptance.md). На [этапе 1](docs/specs/01-knowledge-capture.md) бот сохраняет в тестовый Vault обычный текст владельца и текст после `/note`. Остальные команды бота и процессы пока описывают целевое поведение.
+**Статус проекта** — [этап 0 прошёл приёмку в WSL и GitHub Actions](docs/operations/acceptance.md). На [этапе 1](docs/specs/01-knowledge-capture.md) бот сохраняет в тестовый Vault обычный текст владельца и текст после `/note`, распознаёт повторную доставку и завершает прерванную запись после перезапуска. [Приёмка этапа 1](docs/operations/capture-acceptance.md) ещё идёт.
 
 ## С чего начать
 
@@ -12,7 +12,7 @@
 | Проверить значение термина | [Словарь](GLOSSARY.md) |
 | Найти согласованное поведение или команду бота | [Требования](docs/requirements.md) |
 | Выбрать следующую задачу и проверить границы MVP | [Дорожная карта](docs/roadmap.md) |
-| Запустить `make check` для Python-пакета и PostgreSQL с pgvector | [Проверка проекта в WSL и GitHub Actions](docs/operations/check.md) |
+| Проверить пакет, pgvector и сохранение заметок командой `make check` | [Проверка проекта в WSL и GitHub Actions](docs/operations/check.md) |
 | Проверить сохранение заметки или запустить тестового бота | [Приём текста из Telegram](docs/operations/check.md#приём-текста-из-telegram) |
 | Проверить состав Git и контекста Docker | [Проверка репозитория](docs/operations/repository.md) |
 | Подготовить изменение | [Правила для агентов](AGENTS.md) |
