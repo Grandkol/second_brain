@@ -283,7 +283,7 @@ def capture_message(
                     properties = parse_task_schedule(
                         pending, created, zone, now, correction
                     )
-                    if proposal and proposal.when == "unclear":
+                    if not properties and proposal and proposal.when == "unclear":
                         raise Clarify()
                     if not properties and proposal and proposal.when:
                         properties = parse_task_schedule(

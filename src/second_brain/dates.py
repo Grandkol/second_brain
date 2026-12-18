@@ -18,7 +18,7 @@ class Clarify(ValueError):
 
 
 def local_time(value: datetime, zone: ZoneInfo) -> datetime:
-    local = value.replace(tzinfo=zone)
+    local = value.replace(tzinfo=zone, fold=0)
     if value.tzinfo or local.utcoffset() != local.replace(fold=1).utcoffset():
         # Both gaps and folds have different offsets for the two choices.
         raise Clarify(value.date())

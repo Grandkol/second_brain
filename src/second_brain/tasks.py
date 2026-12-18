@@ -187,5 +187,11 @@ def parse_task(path: Path, raw: bytes) -> Task:
         raise ValueError("Invalid task")
     validate_series(props)
     return Task(
-        path, raw, props, text, UUID(str(props["id"])), props["status"], schedule(props)
+        path,
+        raw,
+        props,
+        text,
+        UUID(str(props["id"])),
+        str(props["status"]),
+        schedule(props),
     )

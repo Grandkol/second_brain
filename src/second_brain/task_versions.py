@@ -43,6 +43,10 @@ def initialize_versions(db: Connection) -> None:
         )
     """)
 
+    db.execute(
+        "ALTER TABLE task_heads ADD COLUMN IF NOT EXISTS prompt_retry timestamptz"
+    )
+
 
 def head(db: Connection, key: Key) -> Head | None:
     row = db.execute(

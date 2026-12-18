@@ -323,3 +323,11 @@ def test_unresolved_source_stays_local(tmp_path: Path) -> None:
     reply(app, "Производная", 4, 2)
     assert fast.calls == []
     assert "🔒" in app.messages[-1].text
+
+
+def test_local_deadline_precedes_uncertain_proposal(tmp_path: Path) -> None:
+    fast = Recognizer()
+    fast.response = {"kind": "task", "when": "unclear"}
+    app = Scenario(tmp_path, fast=fast)
+    app.message("/task Завтра в 15:00 отчёт")
+    assert app.read()["due"] == "2026-10-06T15:00"

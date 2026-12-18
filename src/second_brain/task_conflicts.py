@@ -2,20 +2,26 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import psycopg
 from aiogram.types import InlineKeyboardMarkup
 
+from second_brain.occurrences import OccurrenceKey
 from second_brain.preferences import read_preferences
+from second_brain.series import exception_map
 from second_brain.task_files import documents
 from second_brain.task_versions import Connection, Head, Key, head, snapshot
-from second_brain.task_write import combine, replace_document
-from second_brain.tasks import InvalidTask, Task, parse_task, read_task
+from second_brain.task_write import changed, combine, replace_document
+from second_brain.tasks import InvalidTask, Task, parse_task, read_task, schedule
 
 
 class Notice(NamedTuple):
     text: str
     markup: InlineKeyboardMarkup
+    key: Key
+    fingerprint: str
 
 
 LINKED = {
@@ -31,11 +37,10 @@ LINKED = {
     "weekdays",
     "series_history",
     "missed_policy",
-    "exceptions",
 }
 
 
-def plan(task: Task) -> tuple[object, ...]:
+def schedule_fields(task: Task) -> tuple[object, ...]:
     return task.schedule, {
         k: v
         for k, v in task.properties.items()
@@ -58,6 +63,22 @@ class Versions(NamedTuple):
         )
         return "choice:" + sha256(data.encode()).hexdigest()
 
+    def exception_changes(
+        self,
+    ) -> dict[str, tuple[dict[str, str], dict[str, str], dict[str, str]]]:
+        before, left, right = (exception_map(task.properties) for task in self)
+        return {
+            key: (before.get(key, {}), left.get(key, {}), right.get(key, {}))
+            for key in sorted(before.keys() | left.keys() | right.keys())
+        }
+
+    def disputed_dates(self) -> list[str]:
+        return [
+            key
+            for key, (before, left, right) in self.exception_changes().items()
+            if left != before and right != before and left != right
+        ]
+
     def merge(self, choice: str | None = None) -> Task | None:
         base, local, incoming = self
         disputed = False
@@ -71,12 +92,23 @@ class Versions(NamedTuple):
             disputed = True
             return choice == "telegram"
 
-        take_plan = use_local(plan(base), plan(local), plan(incoming))
+        take_plan = use_local(
+            schedule_fields(base), schedule_fields(local), schedule_fields(incoming)
+        )
         take_body = use_local(base.text, local.text, incoming.text)
         missing = object()
         names = local.properties.keys() | incoming.properties.keys()
         fields = set()
-        for name in names:
+        entries: list[str] = []
+        patch = False
+        for key, (before, server, remote) in self.exception_changes().items():
+            use_server = use_local(before, server, remote)
+            patch |= use_server
+            selected = server if use_server else remote
+            entries.extend(
+                f"{key} {kind} {value}".rstrip() for kind, value in selected.items()
+            )
+        for name in names - {"exceptions"}:
             left = local.properties.get(name, missing)
             right = incoming.properties.get(name, missing)
             if left == right:
@@ -89,9 +121,10 @@ class Versions(NamedTuple):
                 fields.add(name)
         if disputed and not choice:
             return None
-        return combine(
+        result = combine(
             incoming, local, fields, local.text if take_body else incoming.text
         )
+        return changed(result, {"exceptions": entries}) if patch else result
 
 
 def versions(
@@ -145,7 +178,7 @@ def notice(db: Connection, key: Key, pair: Versions) -> Notice:
         f"Obsidian — {summary(pair.incoming)}\n"
         f"Снимки /sync {key[2]}"
     )
-    return Notice(text, buttons)
+    return Notice(text, buttons, key, pair.fingerprint)
 
 
 def conflict_notice(
@@ -161,39 +194,88 @@ def conflict_notice(
     return None
 
 
+def record_prompt_rejection(database: str, prompt: Notice, retry_at: datetime) -> None:
+    with psycopg.connect(database) as db:
+        db.execute(
+            """UPDATE task_heads SET prompt_retry=%s WHERE bot_id=%s AND owner_id=%s AND task_id=%s AND conflict=%s""",
+            (retry_at, *prompt.key, prompt.fingerprint),
+        )
+
+
+def repeat_choice(
+    database: str, vault: Path, bot_id: int, owner_id: int, text: str
+) -> Notice | None:
+    parts = text.split()
+    if len(parts) != 2:
+        return None
+    try:
+        key = (bot_id, owner_id, UUID(parts[1]))
+    except ValueError:
+        return None
+    with psycopg.connect(database) as db:
+        current = head(db, key)
+        if current and current.conflict and current.conflict.startswith("choice:"):
+            return conflict_notice(db, vault, key, current.conflict)
+    return None
+
+
 def dispute(db: Connection, key: Key, pair: Versions, now: datetime) -> Notice | None:
     db.execute(
-        """UPDATE task_heads SET conflict=%s
+        """UPDATE task_heads SET conflict=%s,prompt_retry=NULL
         WHERE bot_id=%s AND owner_id=%s AND task_id=%s""",
         (pair.fingerprint, *key),
     )
+    prefs = read_preferences(db, *key[:2], at=now)
+    disputed = pair.disputed_dates()
+    deadlines: dict[str, list[datetime]] = {}
+    for task in (pair.server, pair.incoming):
+        for original in disputed or [""]:
+            occurrence = ""
+            due = task.schedule.due
+            if original:
+                occurrence = str(
+                    OccurrenceKey(
+                        UUID(str(task.properties["series_id"])),
+                        task.schedule.zone,
+                        original,
+                    )
+                )
+                move = (
+                    exception_map(task.properties)
+                    .get(original, {})
+                    .get("moved", original)
+                )
+                due = schedule({"due": move, "timezone": task.schedule.zone}).due
+            if due is not None:
+                deadlines.setdefault(occurrence, []).append(
+                    due
+                    if isinstance(due, datetime)
+                    else datetime.combine(due, prefs.digest_time, ZoneInfo(prefs.zone))
+                )
     db.execute(
         """DELETE FROM task_signals WHERE bot_id=%s AND owner_id=%s
-        AND task_id=%s AND state='pending'""",
-        key,
+        AND task_id=%s AND state='pending' AND (kind='conflict' OR %s OR occurrence=ANY(%s))""",
+        (*key, not disputed, list(deadlines)),
     )
     db.execute(
         """DELETE FROM task_calendars WHERE bot_id=%s AND owner_id=%s
         AND task_id=%s""",
         key,
     )
-    prefs = read_preferences(db, *key[:2], at=now)
-    dates = []
-    for task in (pair.server, pair.incoming):
-        due = task.schedule.due
-        if due is not None:
-            dates.append(
-                due
-                if isinstance(due, datetime)
-                else datetime.combine(due, prefs.digest_time, ZoneInfo(prefs.zone))
-            )
-    if dates:
+    late = False
+    for occurrence, dates in deadlines.items():
         earliest = min(dates)
         db.execute(
-            """INSERT INTO task_signals(bot_id,owner_id,task_id,kind,at,path,version,deferred)
-        VALUES (%s,%s,%s,'conflict',%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-            (*key, earliest, str(pair.incoming.path), pair.fingerprint, earliest < now),
+            """INSERT INTO task_signals(bot_id,owner_id,task_id,kind,at,path,version,deferred,occurrence)
+        VALUES (%s,%s,%s,'conflict',%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+            (
+                *key,
+                earliest,
+                str(pair.incoming.path),
+                pair.fingerprint,
+                earliest < now,
+                occurrence,
+            ),
         )
-        if earliest <= now:
-            return None
-    return notice(db, key, pair)
+        late |= earliest <= now
+    return None if late else notice(db, key, pair)

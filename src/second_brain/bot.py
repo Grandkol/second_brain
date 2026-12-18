@@ -47,6 +47,7 @@ from second_brain.task_actions import (
     pending_actions,
     remember_prompt,
 )
+from second_brain.task_conflicts import repeat_choice
 from second_brain.task_lists import (
     OPEN,
     VIEWS,
@@ -155,6 +156,11 @@ def create_dispatcher(
                     confirm_common, database, vault, bot.id, owner_id, text, clock()
                 )
             )
+            repeated = await asyncio.to_thread(
+                repeat_choice, database, vault, bot.id, owner_id, text
+            )
+            if repeated:
+                await message.answer(repeated.text, reply_markup=repeated.markup)
             return
         if database and re.match(r"/settings(?:\s|$)", text):
             answer = await asyncio.to_thread(

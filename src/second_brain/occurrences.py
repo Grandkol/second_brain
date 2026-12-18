@@ -1,9 +1,11 @@
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from typing import NamedTuple
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from second_brain.dates import Clarify, local_time
-from second_brain.series import DAYS, exception_map, periods, strings
+from second_brain.series import DAYS, exception_map, normalized, periods, strings
 from second_brain.tasks import Task, schedule
 
 
@@ -15,8 +17,26 @@ def stamp(due: date) -> str:
     return due.isoformat()
 
 
+class OccurrenceKey(NamedTuple):
+    series: UUID
+    zone: str
+    original: str
+
+    def __str__(self) -> str:
+        return f"{self.series} {self.zone} {self.original}"
+
+    @classmethod
+    def parse(cls, key: str) -> "OccurrenceKey":
+        identifier, zone, original = key.split()
+        return cls(UUID(identifier), zone, normalized(original))
+
+
 def identity(task: Task, due: date) -> str:
-    return f"{task.properties['series_id']} {task.schedule.zone} {stamp(due)}"
+    return str(
+        OccurrenceKey(
+            UUID(str(task.properties["series_id"])), task.schedule.zone, stamp(due)
+        )
+    )
 
 
 def occurrence_key(task: Task) -> str:
@@ -25,7 +45,9 @@ def occurrence_key(task: Task) -> str:
     return task.occurrence
 
 
-def occurrences(task: Task, now: datetime) -> list[Task]:
+def occurrences(
+    task: Task, now: datetime, unclear: list[date] | None = None
+) -> list[Task]:
     props = task.properties
     start = task.schedule.due
     if "series_id" not in props or not start or task.occurrence:
@@ -43,15 +65,17 @@ def occurrences(task: Task, now: datetime) -> list[Task]:
         )
 
     candidates = []
-    for ordinal in range(first.toordinal(), end.toordinal() + 1):
-        day = date.fromordinal(ordinal)
+    dates = {date.fromordinal(n) for n in range(first.toordinal(), end.toordinal() + 1)}
+    dates.update(
+        date.fromisoformat(key[:10])
+        for key, entry in exceptions.items()
+        if "moved" in entry and date.fromisoformat(entry["moved"][:10]) <= end
+    )
+    for day in sorted(dates):
         policy, days = rule(day)
         due: date = day
         if isinstance(start, datetime):
-            try:
-                due = local_time(datetime.combine(day, start.time()), zone)
-            except Clarify:
-                continue
+            due = datetime.combine(day, start.time())
         if (
             day != first
             and days
@@ -71,6 +95,13 @@ def occurrences(task: Task, now: datetime) -> list[Task]:
             rules = [rule for rule in rules if rule != "due"]
             if "T" in actual:
                 rules.insert(0, "due")
+        elif isinstance(due, datetime):
+            try:
+                local_time(due, zone)
+            except Clarify:
+                if unclear is not None:
+                    unclear.append(day)
+                continue
         plan = schedule(
             {
                 "due": actual,
@@ -123,17 +154,18 @@ def selected(task: Task, key: str, now: datetime) -> Task:
 def change_occurrence(
     task: Task, action: str, changes: dict[str, object], now: datetime
 ) -> dict[str, object]:
-    original = task.occurrence.split()[-1]
+    original = OccurrenceKey.parse(task.occurrence).original
     kind = action
     value = now.astimezone(UTC).isoformat()
-    if action in ("tomorrow", "apply"):
+    if "due" in changes:
         kind, value = "moved", str(changes["due"])
-    if action == "snooze":
+    elif changes.get("snoozed_until"):
         kind, value = "snoozed", str(changes["snoozed_until"])
     entries = [
         line
         for line in strings(task.properties, "exceptions")
-        if not line.startswith((f"{original} snoozed ", f"{original} {kind} "))
+        if normalized(line.split()[0]) != original
+        or line.split()[1] not in ("snoozed", kind)
     ]
     entries.append(f"{original} {kind} {value}")
     return {"exceptions": entries}

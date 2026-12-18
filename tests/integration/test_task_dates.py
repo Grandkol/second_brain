@@ -224,3 +224,13 @@ def test_markdown_snooze_replaces_due_but_keeps_independent_signal(
     assert not app.tick("2026-10-06T12:00:05Z")
     assert len(app.tick("2026-10-06T13:00Z")) == 1
     assert len(app.tick("2026-10-06T14:00Z")) == 1
+
+
+def test_relative_interval_second_fold_asks_before_publication(tmp_path: Path) -> None:
+    from datetime import datetime
+
+    app = Scenario(tmp_path, "Europe/Berlin")
+    app.sent = app.now = datetime.fromisoformat("2026-10-25T00:30Z")
+    answer = app.message("/task Через час проверить отчёт")
+    assert not list(tmp_path.rglob("*.md"))
+    assert "Уточните" in answer.text and "25.10.2026" in answer.text

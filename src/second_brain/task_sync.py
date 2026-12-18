@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import suppress
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -9,7 +9,16 @@ import psycopg
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 
-from second_brain.task_conflicts import Notice, dispute, publish, versions
+from second_brain.notifications import notify
+from second_brain.occurrences import occurrences
+from second_brain.task_conflicts import (
+    Notice,
+    dispute,
+    notice,
+    publish,
+    record_prompt_rejection,
+    versions,
+)
 from second_brain.task_files import documents, with_id
 from second_brain.task_versions import (
     Connection,
@@ -212,7 +221,14 @@ def scan(
                         not current.conflict or current.conflict.startswith("choice:")
                     ):
                         pair = versions(db, key, current, task)
+                        if pair and pair.disputed_dates():
+                            allowed.add(task.id)
                         if pair and pair.fingerprint == current.conflict:
+                            if db.execute(
+                                """UPDATE task_heads SET prompt_retry=NULL WHERE bot_id=%s AND owner_id=%s AND task_id=%s AND prompt_retry<=%s""",
+                                (*key, now),
+                            ).rowcount:
+                                warnings.append(notice(db, key, pair))
                             continue
                         if pair:
                             try:
@@ -221,9 +237,12 @@ def scan(
                                     if prompt := dispute(db, key, pair, now):
                                         warnings.append(prompt)
                                     continue
-                                if current.conflict:
-                                    continue
                                 publish(vault, task, merged)
+                                if current.conflict:
+                                    db.execute(
+                                        "UPDATE task_heads SET conflict=NULL WHERE bot_id=%s AND owner_id=%s AND task_id=%s",
+                                        key,
+                                    )
                             except (OSError, InvalidTask):
                                 if db.execute(
                                     """UPDATE task_observations SET warning='merge'
@@ -268,6 +287,20 @@ def scan(
                         db, key, task, local_edit=bool(current and current.local_edit)
                     )
                     reconcile(db, bot_id, owner_id, task, now)
+                if "series_id" in task.properties and task.status == "active":
+                    unclear: list[date] = []
+                    occurrences(task, now, unclear)
+                    if (
+                        unclear
+                        and db.execute(
+                            """UPDATE task_observations SET warning=%s WHERE bot_id=%s AND owner_id=%s AND path=%s AND warning IS DISTINCT FROM %s""",
+                            (str(unclear), *owner, str(task.path), str(unclear)),
+                        ).rowcount
+                    ):
+                        warnings.append(
+                            f"Уточните время серии {task.id} в {task.schedule.zone} из-за перевода часов. Добавьте перенос moved в exceptions для дат "
+                            + ", ".join(f"{d:%d.%m.%Y}" for d in unclear)[:3500]
+                        )
                 allowed.add(task.id)
         db.execute(
             "DELETE FROM task_observations WHERE bot_id=%s AND owner_id=%s AND path=''",
@@ -296,9 +329,13 @@ async def synchronize(
     for warning in warnings:
         with suppress(TelegramAPIError, OSError):
             if isinstance(warning, Notice):
-                await bot.send_message(
-                    owner_id, warning.text, reply_markup=warning.markup
+                _, retry = await notify(
+                    bot, owner_id, now, warning.text, warning.markup
                 )
+                if retry:
+                    await asyncio.to_thread(
+                        record_prompt_rejection, database, warning, retry
+                    )
             else:
                 await bot.send_message(owner_id, warning)
     return (allowed, settling) if allowed is not None else None

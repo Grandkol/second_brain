@@ -274,3 +274,91 @@ def test_delayed_server_copy_cannot_undo_merged_offline_change(tmp_path: Path) -
     inode = path.stat().st_ino
     assert not app.tick("2026-10-06T01:03Z")
     assert path.stat().st_ino == inode
+
+
+def test_matching_edit_after_dispute_restores_schedule(tmp_path: Path) -> None:
+    app, path, _, _ = dispute(tmp_path)
+    (prompt,) = app.tick("2026-10-06T01:00Z")
+    path.write_text(path.read_text().replace("T14:00", "T16:00"))
+    app.tick("2026-10-06T01:01Z")
+    assert not app.tick("2026-10-06T01:02Z")
+    app.click(prompt, "Оставить Obsidian")
+    assert "16:00" in app.message("/today").text
+    assert not app.tick("2026-10-06T11:00Z")
+    assert len(app.tick("2026-10-06T13:00Z")) == 1
+
+
+@pytest.mark.parametrize("same", [True, False], ids=["dispute", "independent"])
+def test_series_moves_merge_by_original_date(tmp_path: Path, same: bool) -> None:
+    from tests.integration.test_task_series import monday
+
+    vault = tmp_path / "server"
+    vault.mkdir()
+    app = monday(vault)
+    app.click(app.message("/task Каждый понедельник в 09:00 отчёт"), "Накопить все")
+    app.click(app.messages[-1], "Выполнено")
+    (path,) = vault.rglob("*.md")
+    peer = copyfile(path, tmp_path / "peer.md")
+    app.message(proof(peer), 3)
+    app.tick("2026-10-10T01:00Z")
+    next_command = app.message("/week", 4).text.split()[-1]
+    app.click(app.message(next_command, 5), "Выбрать дату")
+    app.feed(
+        incoming(
+            text="2026-10-12 16:00",
+            message_id=6,
+            reply_to_message=incoming(message_id=100 + len(app.messages)).message,
+        )
+    )
+    app.click(app.messages[-1], "Применить")
+    assert "2026-10-12T09:00 moved" in path.read_text()
+    day = 12 if same else 19
+    peer.write_text(
+        peer.read_text().replace(
+            "]",
+            ' , "2026-10-' + str(day) + "T09:00 moved 2026-10-" + str(day) + 'T14:00"]',
+            1,
+        )
+    )
+    copyfile(peer, path)
+    app.restart()
+    messages = app.tick("2026-10-10T01:02Z")
+    if same:
+        assert "Конфликт" in messages[0].text and "Пропущенные" not in messages[0].text
+        assert not app.tick("2026-10-12T06:00Z")
+        (warn,) = app.tick("2026-10-12T11:00Z")
+        assert "Конфликт" in warn.text
+        app.click(warn, "Оставить Telegram")
+    else:
+        assert not messages
+        assert "2026-10-19T14:00" in path.read_text()
+    assert "2026-10-12T16:00" in path.read_text()
+    assert len(app.tick("2026-10-12T13:00Z")) == 1
+
+
+def test_rejected_choice_prompt_survives_restart_without_deadline(
+    tmp_path: Path,
+) -> None:
+    from tests.integration.test_task_outages import UnreliableTelegram
+
+    app = UnreliableTelegram(tmp_path)
+    old = app.message("/task Архив")
+    (path,) = tmp_path.rglob("*.md")
+    app.message(proof(path), 3)
+    initial = path.read_text()
+    path.write_text(initial + " Работа")
+    app.tick("2026-10-06T01:00Z")
+    app.tick("2026-10-06T01:01Z")
+    app.click(old, "Выполнено")
+    app.click(app.messages[-1], "Выполнено")
+    path.write_text(initial + " Дом")
+    app.restart()
+    app.failure = "rejected"
+    assert "Конфликт" in app.tick("2026-10-06T01:02Z")[0].text
+    app.failure = ""
+    app.restart()
+    assert not app.tick("2026-10-06T01:03Z")
+    (retry,) = app.tick("2026-10-06T01:03:30Z", workers=2)
+    assert "Работа" in retry.text and "Дом" in retry.text
+    app.click(retry, "Оставить Telegram")
+    assert path.read_text().endswith(" Работа")

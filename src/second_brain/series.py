@@ -30,9 +30,11 @@ def parse_task_schedule(
     correction: str | None = None,
 ) -> dict[str, object]:
     phrase = (correction or text).lower()
-    if not re.search(
-        r"\b(?:кажд\w+|еже\w+|раз в \w+|по (?:" + "|".join(WEEKDAY) + r"))\b", phrase
-    ):
+    repeat = r"\b(?:кажд\w+|еже\w+|раз в \w+|по (?:" + "|".join(WEEKDAY) + r"))\b"
+    if correction and not re.search(repeat, phrase) and re.search(repeat, text.lower()):
+        original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
+        phrase = re.sub(HOUR, "", re.sub(DAY, "", original)) + " " + phrase
+    if not re.search(repeat, phrase):
         return parse_schedule(phrase, created, zone, now)
     if correction:
         original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
@@ -89,12 +91,27 @@ def validate_local(value: str, zone: ZoneInfo) -> None:
         raise ValueError("Invalid local time")
 
 
+def normalized(value: str) -> str:
+    if len(value) == 10:
+        return date.fromisoformat(value).isoformat()
+    moment = datetime.fromisoformat(value)
+    return moment.isoformat(timespec="seconds" if moment.second else "minutes")
+
+
 def exception_map(props: dict[str, object]) -> dict[str, dict[str, str]]:
     result: dict[str, dict[str, str]] = {}
     for value in strings(props, "exceptions"):
         original, kind, *args = value.split()
         zone = ZoneInfo(str(props["timezone"]))
-        validate_local(original, zone)
+        try:
+            validate_local(original, zone)
+        except Clarify:
+            if kind != "moved":
+                raise
+        original = normalized(original)
+        start = normalized(str(props["due"]))
+        if original < start or original[10:] != start[10:]:
+            raise ValueError("Inconsistent original occurrence")
         entry = result.setdefault(original, {})
         if (
             kind in entry
@@ -106,6 +123,7 @@ def exception_map(props: dict[str, object]) -> dict[str, dict[str, str]]:
             if not args:
                 raise ValueError("Invalid move")
             validate_local(args[0], zone)
+            args[0] = normalized(args[0])
         elif (
             args
             and not datetime.fromisoformat(args[0]).tzinfo

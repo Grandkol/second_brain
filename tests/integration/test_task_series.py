@@ -188,3 +188,72 @@ def test_repeat_reply_keeps_explicit_first_deadline(tmp_path: Path) -> None:
         )
     )
     assert app.read()["due"] == "2026-10-12T15:00"
+
+
+def test_clarify_past_first_deadline_preserves_repeat(tmp_path: Path) -> None:
+    app = monday(tmp_path)
+    assert "прош" in app.message("/task Каждый день в 07:00 отчёт").text
+    app.restart()
+    app.feed(
+        incoming(
+            text="2026-10-06 07:00",
+            message_id=4,
+            reply_to_message=incoming(message_id=101).message,
+        )
+    )
+    assert app.read()["repeat"] == "daily"
+    app.click(app.messages[-1], "Накопить все")
+    assert app.message("/week").text.count("отчёт") == 6
+
+
+@pytest.mark.parametrize(
+    ("day", "label"),
+    [("2026-10-24", "25.10.2026"), ("2027-03-27", "28.03.2027")],
+    ids=["fold", "gap"],
+)
+def test_transition_in_series_requests_correction(
+    tmp_path: Path, day: str, label: str
+) -> None:
+    app = Scenario(tmp_path, "Europe/Berlin")
+    app.now = app.sent = datetime.fromisoformat(day + "T00:00Z")
+    app.click(app.message("/task Ежедневно в 02:30 отчёт"), "Накопить все")
+    (prompt,) = app.tick(day + "T00:01Z")
+    assert (
+        "Уточните" in prompt.text
+        and label in prompt.text
+        and "Europe/Berlin" in prompt.text
+    )
+    app.restart()
+    assert not app.tick(day + "T00:02Z")
+
+
+@pytest.mark.parametrize("event", ["seconds", "hour", "duplicate", "future"])
+def test_series_exception_identity_and_effective_window(
+    tmp_path: Path, event: str
+) -> None:
+    app = monday(tmp_path)
+    app.message("/task Каждый понедельник в 09:00 отчёт")
+    (path,) = tmp_path.rglob("*.md")
+    key = "2026-10-05T09:00"
+    entries = [f"{key}:00 completed"]
+    if event == "duplicate":
+        entries.append(f"{key} completed")
+    if event == "future":
+        entries.append("2026-11-02T09:00 moved 2026-10-06T09:00")
+    content = path.read_text().replace(
+        "status: active", f"status: active\nmissed_policy: all\nexceptions: {entries}"
+    )
+    if event == "hour":
+        content = content.replace(key, "2026-10-05T10:00", 1)
+    path.write_text(content)
+    app.tick("2026-10-05T05:10Z")
+    messages = app.tick("2026-10-05T05:11Z")
+    if event in ("hour", "duplicate"):
+        assert "Проверьте" in messages[0].text
+    assert "отчёт" not in app.message("/today").text
+    assert not app.tick("2026-10-05T06:00Z")
+    if event == "future":
+        assert "06.10.2026" in app.message("/week").text
+        (signal,) = app.tick("2026-10-06T06:00Z")
+        app.click(signal, "Выполнено")
+        assert "2026-11-02T09:00 completed" in path.read_text()
