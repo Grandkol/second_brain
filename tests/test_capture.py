@@ -15,6 +15,11 @@ from second_brain.bot import create_dispatcher, main
 TOKEN = "123456:synthetic-token"
 OWNER = 7845123456
 TEXT = "  Синтетическая запись 🔑\n\n- secret-marker  "
+MARKDOWN = (
+    "---\nid: fake\nsource: other\n---\n\n"
+    "## Список 🔑\n- **English**\n- [Пример](https://example.invalid/page)\n"
+    "- ../../outside.md\n\n  \n"
+)
 
 
 def incoming(event: str = "message", /, **fields: object) -> Update:
@@ -33,24 +38,27 @@ def incoming(event: str = "message", /, **fields: object) -> Update:
     )
 
 
-@pytest.mark.parametrize(
-    "text",
-    [TEXT, "/ — знак деления", "  // текст комментария", "/home/user/projects"],
-    ids=["multiline", "division", "comment", "path"],
-)
-def test_owner_receives_filename_after_complete_write(
-    text: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+def test_plain_text_then_note_confirm_two_complete_files(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
     bot = Bot(TOKEN)
     dispatcher = create_dispatcher(OWNER, tmp_path)
+    confirmed: dict[Path, bytes] = {}
+    first = "Завтра позвонить"
+    second = incoming(
+        message_id=4,
+        text=f"/note {TEXT}",
+        entities=[{"type": "bot_command", "offset": 0, "length": 5}],
+    ).model_copy(update={"update_id": 2})
 
     async def intercept(bot: Bot, method: SendMessage, **kwargs: object) -> Message:
         assert isinstance(method, SendMessage)
         assert method.chat_id == OWNER
-        (note,) = (tmp_path / "Inbox").iterdir()
+        (note,) = set((tmp_path / "Inbox").iterdir()) - confirmed.keys()
         assert method.text == f"Сохранено на сервере\n{note.name}"
-        content = note.read_bytes().decode("utf-8")
+        confirmed[note] = note.read_bytes()
+        content = confirmed[note].decode("utf-8")
         note_id = UUID(content.splitlines()[1].removeprefix("id: "))
         assert content == (
             f"---\nid: {note_id}\ncreated: 2024-01-01T00:00:00+00:00\n"
@@ -59,7 +67,7 @@ def test_owner_receives_filename_after_complete_write(
         assert note.name == f"20240101-000000-{note_id}.md"
         return Message.model_validate(
             {
-                "message_id": 3,
+                "message_id": 3 if len(confirmed) == 1 else 5,
                 "date": 1704067201,
                 "text": method.text,
                 "chat": {"id": OWNER, "type": "private"},
@@ -67,11 +75,68 @@ def test_owner_receives_filename_after_complete_write(
         )
 
     with patch.object(bot.session, "make_request", side_effect=intercept) as api:
-        asyncio.run(dispatcher.feed_update(bot, incoming(text=text)))
-        api.assert_awaited_once()
-    assert len(list(tmp_path.rglob("*.md"))) == 1
+        for update, text in [(incoming(text=first), first), (second, TEXT)]:
+            asyncio.run(dispatcher.feed_update(bot, update))
+            api.assert_awaited_once()
+            api.reset_mock()
+    assert len(confirmed) == 2
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.md")} == confirmed
+    assert first not in caplog.text
     assert "secret-marker" not in caplog.text
     assert TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("text", "body"),
+    [
+        (TEXT, TEXT),
+        ("/ — знак деления", "/ — знак деления"),
+        ("  // текст комментария", "  // текст комментария"),
+        ("/home/user/projects", "/home/user/projects"),
+        ("/note/path", "/note/path"),
+        (MARKDOWN, MARKDOWN),
+        ("/note\n" + MARKDOWN, MARKDOWN),
+        ("/note\n\n  text  \n", "\n  text  \n"),
+        ("/note\t\ttext", "\ttext"),
+        ("/note /note example", "/note example"),
+        ("/note /task example", "/task example"),
+    ],
+    ids=[
+        "multiline",
+        "division",
+        "comment",
+        "path",
+        "note-path",
+        "markdown",
+        "note-markdown",
+        "blank-line",
+        "indentation",
+        "nested-note",
+        "nested-task",
+    ],
+)
+def test_note_body_is_preserved(text: str, body: str, tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    bot = Bot(TOKEN)
+    dispatcher = create_dispatcher(OWNER, vault)
+    with (
+        patch.object(bot.session, "make_request") as api,
+        patch("socket.getaddrinfo", side_effect=AssertionError) as resolve,
+        patch("socket.socket.connect", side_effect=AssertionError) as connect,
+    ):
+        asyncio.run(dispatcher.feed_update(bot, incoming(text=text)))
+        api.assert_awaited_once()
+        resolve.assert_not_called()
+        connect.assert_not_called()
+    (note,) = (p for p in tmp_path.rglob("*") if p.is_file())
+    assert note.parent == vault / "Inbox"
+    header, saved = note.read_bytes().decode("utf-8").split("\n---\n", 1)
+    note_id = UUID(note.stem.removeprefix("20240101-000000-"))
+    assert header == (
+        f"---\nid: {note_id}\ncreated: 2024-01-01T00:00:00+00:00\nsource: telegram"
+    )
+    assert saved == body
 
 
 def test_unverified_messages_leave_vault_unchanged_and_owner_can_still_write(
@@ -84,6 +149,8 @@ def test_unverified_messages_leave_vault_unchanged_and_owner_can_still_write(
     other = {"id": OWNER + 1, "is_bot": False, "first_name": "Test"}
     rejected = [
         incoming(**{"from": other}),
+        incoming(text="/task secret-marker", **{"from": other}),
+        incoming(text="/note", chat={"id": -1, "type": "group"}),
         incoming(**{"from": None}),
         incoming(chat={"id": -1, "type": "group"}),
         incoming(chat={"id": -2, "type": "supergroup"}),
@@ -105,19 +172,34 @@ def test_unverified_messages_leave_vault_unchanged_and_owner_can_still_write(
         assert len(list((tmp_path / "Inbox").glob("*.md"))) == 1
 
 
-def test_only_new_plain_text_is_captured(tmp_path: Path) -> None:
-    bot = Bot(TOKEN)
-    dispatcher = create_dispatcher(OWNER, tmp_path)
-    with patch.object(bot.session, "make_request") as api:
-        for update in (
-            incoming(text="  \n "),
-            incoming(text="/note example"),
-            incoming(text="/private_on"),
-            incoming(text="/help@test_bot example"),
+EMPTY_HINT = "Пришлите текст"
+COMMAND_HINT = "Команда пока не поддерживается"
+FORMAT_HINT = "Формат пока не поддерживается"
+
+
+@pytest.mark.parametrize(
+    ("update", "hint"),
+    [
+        (incoming(text="  \n "), EMPTY_HINT),
+        (incoming(text=""), EMPTY_HINT),
+        (incoming(text="/note"), EMPTY_HINT),
+        (incoming(text="/note \n  "), EMPTY_HINT),
+        (incoming(text="/task secret-marker"), COMMAND_HINT),
+        (incoming(text="/private_on"), COMMAND_HINT),
+        (incoming(text="/private_on\u00a0secret-marker"), COMMAND_HINT),
+        (incoming(text="/private_off"), COMMAND_HINT),
+        (incoming(text="/save_private"), COMMAND_HINT),
+        (incoming(text="/private secret-marker"), COMMAND_HINT),
+        (incoming(text="/help@test_bot example"), COMMAND_HINT),
+        (incoming(text="/notebook"), COMMAND_HINT),
+        (
             incoming(
                 text="/help!",
                 entities=[{"type": "bot_command", "offset": 0, "length": 5}],
             ),
+            COMMAND_HINT,
+        ),
+        (
             incoming(
                 forward_origin={
                     "type": "hidden_user",
@@ -125,16 +207,83 @@ def test_only_new_plain_text_is_captured(tmp_path: Path) -> None:
                     "date": 1704067199,
                 }
             ),
+            FORMAT_HINT,
+        ),
+        (incoming(text="/note secret-marker", forward_date=1704067199), FORMAT_HINT),
+        (
             incoming(
                 text=None,
                 document={"file_id": "1", "file_unique_id": "2"},
-                caption=TEXT,
+                caption="/note secret-marker",
             ),
-            incoming("edited_message", edit_date=1704067300),
-        ):
-            asyncio.run(dispatcher.feed_update(bot, update))
+            FORMAT_HINT,
+        ),
+        (
+            incoming(
+                text=None,
+                voice={"file_id": "1", "file_unique_id": "2", "duration": 12},
+            ),
+            FORMAT_HINT,
+        ),
+    ],
+    ids=[
+        "whitespace",
+        "empty",
+        "no-body",
+        "blank-body",
+        "task",
+        "private-on",
+        "nonbreaking-space",
+        "private-off",
+        "save-private",
+        "private",
+        "mention",
+        "unknown",
+        "command-entity",
+        "forward",
+        "legacy-forward",
+        "caption",
+        "voice",
+    ],
+)
+def test_rejected_input_gets_hint_without_writing(
+    update: Update, hint: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    bot = Bot(TOKEN)
+    dispatcher = create_dispatcher(OWNER, tmp_path)
+    existing = tmp_path / "existing.md"
+    existing.write_bytes(b"untouched")
+    with patch.object(bot.session, "make_request") as api:
+        asyncio.run(dispatcher.feed_update(bot, update))
+        api.assert_awaited_once()
+        reply = api.await_args_list[0].args[1]
+    assert isinstance(reply, SendMessage)
+    assert reply.chat_id == OWNER
+    assert hint in reply.text
+    assert "Сохранено" not in reply.text
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"untouched"
+    for marker in (TOKEN, "secret-marker"):
+        assert marker not in caplog.text
+        assert marker not in reply.text
+
+
+def test_telegram_edit_leaves_original_note_unchanged(tmp_path: Path) -> None:
+    bot = Bot(TOKEN)
+    dispatcher = create_dispatcher(OWNER, tmp_path)
+    edit = incoming("edited_message", edit_date=1704067300, text="/note changed")
+    with patch.object(bot.session, "make_request") as api:
+        asyncio.run(dispatcher.feed_update(bot, incoming()))
+        (note,) = (tmp_path / "Inbox").iterdir()
+        original = note.read_bytes()
+        api.reset_mock()
+        asyncio.run(
+            dispatcher.feed_update(bot, edit.model_copy(update={"update_id": 2}))
+        )
         api.assert_not_awaited()
-    assert not list(tmp_path.iterdir())
+    assert list(tmp_path.rglob("*.md")) == [note]
+    assert note.read_bytes() == original
 
 
 @pytest.mark.parametrize("linked_inbox", [False, True])

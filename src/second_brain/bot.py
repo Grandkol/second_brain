@@ -22,19 +22,23 @@ def create_dispatcher(owner_id: int, vault: Path) -> Dispatcher:
         ):
             return
         text = message.text
-        if (
-            not text
-            or not text.strip()
-            or message.forward_origin
-            or message.forward_date
-        ):
+        if text is None or message.forward_origin or message.forward_date:
+            await message.answer(
+                "Формат пока не поддерживается. Пришлите текст отдельным сообщением."
+            )
             return
-        if any(
+        if command := re.match(r"/note(?:\s|$)", text):
+            text = text[command.end() :]
+        elif any(
             entity.type == "bot_command" and entity.offset == 0
             for entity in message.entities or ()
-        ) or re.fullmatch(
-            r"/\w{1,32}(?:@\w{1,32})?", text.split(maxsplit=1)[0], re.ASCII
-        ):
+        ) or re.match(r"\s*/[A-Za-z0-9_]{1,32}(?:@[A-Za-z0-9_]{1,32})?(?:\s|$)", text):
+            await message.answer(
+                "Команда пока не поддерживается. Для заметки используйте /note с текстом."
+            )
+            return
+        if not text.strip():
+            await message.answer("Пришлите текст заметки отдельно или после /note.")
             return
         try:
             name = save_note(vault, message.date, text)
