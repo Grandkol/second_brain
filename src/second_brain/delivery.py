@@ -9,6 +9,8 @@ from psycopg.types.json import Jsonb
 from second_brain.dates import Clarify
 from second_brain.intent import local_intent
 from second_brain.preferences import initialize_preferences, read_preferences
+from second_brain.privacy import initialize_privacy, privacy_mode, shareable
+from second_brain.recognition import Fast, recognize
 from second_brain.reminders import initialize_queue, reconcile
 from second_brain.series import parse_task_schedule
 from second_brain.task_actions import initialize_actions
@@ -36,6 +38,7 @@ class Capture(NamedTuple):
     kind: DocumentKind
     zone: str = DEFAULT_ZONE
     classify: bool = False
+    reply_to: int | None = None
 
 
 def initialize(database: str) -> None:
@@ -43,6 +46,7 @@ def initialize(database: str) -> None:
         initialize_queue(db)
         initialize_actions(db)
         initialize_preferences(db)
+        initialize_privacy(db)
         db.execute("""
             CREATE TABLE IF NOT EXISTS telegram_captures (
                 bot_id bigint NOT NULL,
@@ -69,7 +73,9 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS chosen_at timestamptz,
             ADD COLUMN IF NOT EXISTS classify boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS source_id uuid,
-            ADD COLUMN IF NOT EXISTS source_name text
+            ADD COLUMN IF NOT EXISTS source_name text,
+            ADD COLUMN IF NOT EXISTS reply_to bigint,
+            ADD COLUMN IF NOT EXISTS private boolean NOT NULL DEFAULT false
         """)
 
 
@@ -131,12 +137,12 @@ class PartialPublication(Exception):
 
 
 def verify_source(
-    vault: Path, name: str, source_id: UUID, created: datetime, text: str
+    vault: Path, name: str, source_id: UUID, created: datetime, text: str, private: bool
 ) -> None:
     try:
         if (
             read_document(vault, Path("Inbox") / name)
-            == note_markdown(source_id, created, text).encode()
+            == note_markdown(source_id, created, text, private).encode()
         ):
             return
     except OSError:
@@ -151,6 +157,7 @@ class Publication(NamedTuple):
     properties: dict[str, object]
     source_id: UUID | None
     source_name: str | None
+    notice: str = ""
 
 
 def capture_message(
@@ -162,6 +169,7 @@ def capture_message(
     token: UUID | None = None,
     correction: str | None = None,
     choice: str | None = None,
+    fast: Fast | None = None,
 ) -> Publication | Question | None:
     with psycopg.connect(database, autocommit=True) as db:
         # Session close releases the lock, including on failure. Hash collisions
@@ -177,19 +185,26 @@ def capture_message(
             )
             payload = payload._replace(zone=current.zone)
             # Commit the original payload before any file operation.
-            inserted = db.execute(
-                """
-                INSERT INTO telegram_captures
-                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
-                """,
-                (*key, uuid4(), *payload),
-            )
-            resume = inserted.rowcount == 0
+            with db.transaction():
+                enabled, once = privacy_mode(db, key.bot_id, key.chat_id)
+                inserted = db.execute(
+                    """
+                    INSERT INTO telegram_captures
+                        (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
+                    """,
+                    (*key, uuid4(), *payload, enabled or once),
+                )
+                resume = inserted.rowcount == 0
+                if once and not resume:
+                    db.execute(
+                        "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s",
+                        (key.bot_id, key.chat_id),
+                    )
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -208,15 +223,38 @@ def capture_message(
             classify,
             source_id,
             source_name,
+            private,
+            reply_to,
         ) = row
         if token and (
             token != prompt or plan is not None or classify != (choice is not None)
         ):
             return None
         if pending is None:
-            return Publication(note_id, kind, None, {}, source_id, source_name)
+            return Publication(
+                note_id, kind, None, {"private": private}, source_id, source_name
+            )
+
+        def allowed() -> bool:
+            return shareable(db, vault, key.bot_id, key.chat_id, reply_to)
+
+        notice = ""
+        proposal = None
+        if not private:
+            if fast and not resume and (classify or kind == "task"):
+                proposal, notice = recognize(fast, pending, created, zone, now, allowed)
+            if not allowed():
+                proposal = None
+                private = True
+                db.execute(
+                    "UPDATE telegram_captures SET private=true WHERE note_id=%s",
+                    (note_id,),
+                )
+        lock = "🔒 " if private else ""
         if classify:
             kind = choice or (None if prompt else local_intent(pending))
+            if proposal:
+                kind = None if proposal.kind == "unclear" else proposal.kind
             if kind is None:
                 if not prompt:
                     prompt = uuid4()
@@ -224,7 +262,9 @@ def capture_message(
                         "UPDATE telegram_captures SET prompt=%s WHERE note_id=%s",
                         (prompt, note_id),
                     )
-                return Question(prompt, "Что сделать с сообщением?", intent=True)
+                return Question(
+                    prompt, lock + notice + "Что сделать с сообщением?", intent=True
+                )
             if kind == "both":
                 kind = "task"
                 source_id = uuid4()
@@ -243,12 +283,20 @@ def capture_message(
                     properties = parse_task_schedule(
                         pending, created, zone, now, correction
                     )
+                    if proposal and proposal.when == "unclear":
+                        raise Clarify()
+                    if not properties and proposal and proposal.when:
+                        properties = parse_task_schedule(
+                            proposal.when, created, zone, now
+                        )
+                    if proposal and "series_id" in properties:
+                        notice += proposal.suggestion()
                     if correction and not properties:
                         raise Clarify()
                 except Clarify as error:
                     question = Question(
                         prompt or uuid4(),
-                        f"{error}, пояс {zone}. Ответьте на это сообщение датой в формате ГГГГ-ММ-ДД и при необходимости укажите ЧЧ:ММ.",
+                        f"{lock}{notice}{error}, пояс {zone}. Ответьте на это сообщение датой в формате ГГГГ-ММ-ДД и при необходимости укажите ЧЧ:ММ.",
                     )
                     db.execute(
                         """UPDATE telegram_captures SET prompt=%s,prompt_text=%s WHERE note_id=%s""",
@@ -260,10 +308,17 @@ def capture_message(
                 """UPDATE telegram_captures SET plan=%s,chosen_at=%s WHERE note_id=%s""",
                 (Jsonb(properties), now, note_id),
             )
+        if private:
+            properties["private"] = True
         if source_id:
             if source_name is None:
                 source_name = save_document(
-                    vault, created, pending, source_id, resume=resume
+                    vault,
+                    created,
+                    pending,
+                    source_id,
+                    resume=resume,
+                    properties=properties,
                 )
                 try:
                     db.execute(
@@ -273,7 +328,7 @@ def capture_message(
                 except psycopg.Error as error:
                     raise PartialPublication(source_id, note_id) from error
             else:
-                verify_source(vault, source_name, source_id, created, pending)
+                verify_source(vault, source_name, source_id, created, pending, private)
             properties["source_id"] = str(source_id)
             properties["source_link"] = f"[[Inbox/{Path(source_name).stem}]]"
         try:
@@ -295,6 +350,7 @@ def capture_message(
             if task and (
                 task.id != note_id
                 or task.status != "active"
+                or task.properties.get("private", False) is not private
                 or task.text != pending.replace("\r\n", "\n")
                 or task.schedule != schedule(properties)
                 or task.properties.get("source_id") != properties.get("source_id")
@@ -302,7 +358,7 @@ def capture_message(
             ):
                 raise AmbiguousNote(note_id)
             if source_id:
-                verify_source(vault, source_name, source_id, created, pending)
+                verify_source(vault, source_name, source_id, created, pending, private)
             with db.transaction():
                 if task:
                     remember(db, (key.bot_id, key.chat_id, task.id), task)
@@ -317,7 +373,9 @@ def capture_message(
             ):
                 raise PartialPublication(source_id, note_id) from error
             raise
-        return Publication(note_id, kind, name, properties, source_id, source_name)
+        return Publication(
+            note_id, kind, name, properties, source_id, source_name, notice
+        )
 
 
 def mark_answered(database: str, note_id: UUID) -> None:
