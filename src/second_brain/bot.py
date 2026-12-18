@@ -73,9 +73,21 @@ def create_dispatcher(owner_id: int, vault: Path) -> Dispatcher:
             return
         try:
             name = save_note(vault, message.date, text)
+        except FileExistsError:
+            await message.answer(
+                "Конфликт имён в Inbox. Сравните версии на сервере, включая скрытый "
+                "файл .conflict. Не переходите по символическим ссылкам."
+            )
+            return
+        except PermissionError:
+            await message.answer(
+                "Доступ запрещён. Проверьте права бота на хранилище и папку Inbox."
+            )
+            return
         except OSError:
             await message.answer(
-                "Не удалось записать заметку. Проверьте доступ к хранилищу и папку Inbox."
+                "Не удалось подтвердить запись. Проверьте доступность хранилища, "
+                "свободное место и содержимое Inbox перед повтором."
             )
             return
         await message.answer(f"Сохранено на сервере\n{name}")
