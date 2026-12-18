@@ -1,0 +1,82 @@
+import logging
+import os
+import re
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, loggers
+from aiogram.types import Message
+
+from second_brain.vault import save_note
+
+
+def create_dispatcher(owner_id: int, vault: Path) -> Dispatcher:
+    dispatcher = Dispatcher(disable_fsm=True)
+
+    @dispatcher.message()
+    async def capture(message: Message) -> None:
+        if (
+            message.chat.type != "private"
+            or message.from_user is None
+            or message.from_user.id != owner_id
+            or message.sender_chat is not None
+        ):
+            return
+        text = message.text
+        if (
+            not text
+            or not text.strip()
+            or text.lstrip().startswith("/")
+            or message.forward_origin
+            or message.forward_date
+        ):
+            return
+        try:
+            name = save_note(vault, message.date, text)
+        except OSError:
+            await message.answer(
+                "Не удалось записать заметку. Проверьте доступ к хранилищу и папку Inbox."
+            )
+            return
+        await message.answer(f"Сохранено на сервере\n{name}")
+
+    return dispatcher
+
+
+def _safe_diagnostic(record: logging.LogRecord) -> bool:
+    # aiogram may include the bot URL, an update or a traceback in its logs.
+    if record.levelno < logging.WARNING:
+        return False
+    record.msg = '{"operation":"%s","level":"%s"}'
+    record.args = (record.name, record.levelname)
+    record.exc_info = record.exc_text = None
+    return True
+
+
+def main() -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    owner = os.getenv("TELEGRAM_OWNER_ID", "")
+    vault = Path(os.getenv("TEST_VAULT_PATH", ""))
+    if not re.fullmatch(r"[1-9][0-9]*:[A-Za-z0-9_-]+", token):
+        raise SystemExit("Проверьте TELEGRAM_BOT_TOKEN.")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", owner):
+        raise SystemExit("Проверьте TELEGRAM_OWNER_ID.")
+    if (
+        not vault.is_absolute()
+        or vault.is_relative_to(Path.cwd())
+        or Path.cwd().is_relative_to(vault)
+        or vault.resolve() != vault
+    ):
+        raise SystemExit("Укажите отдельный TEST_VAULT_PATH вне проекта.")
+    for logger in (loggers.dispatcher, loggers.event):
+        logger.addFilter(_safe_diagnostic)
+    dispatcher = create_dispatcher(int(owner), vault)
+    try:
+        dispatcher.run_polling(Bot(token), handle_as_tasks=False)
+    except Exception:  # noqa: BLE001 - prevent third-party exceptions leaking credentials
+        raise SystemExit(
+            "Не удалось запустить бота. Проверьте токен и связь с Telegram."
+        ) from None
+
+
+if __name__ == "__main__":
+    main()
