@@ -2,7 +2,7 @@
 
 Персональная база знаний и задач. Владелец записывает мысли в Telegram, редактирует заметки в Obsidian и задаёт вопросы по своим материалам. Долговременные знания остаются в Markdown вместе с вложениями.
 
-**Статус проекта** — [этап 0 прошёл приёмку в WSL и GitHub Actions](docs/operations/acceptance.md). На [этапе 1](docs/specs/01-knowledge-capture.md) [автоматическая приёмка заметок](docs/operations/capture-acceptance.md) прошла в WSL и GitHub Actions. Проверки на устройствах ещё предстоят. На [этапе 2](docs/specs/02-tasks-and-reminders.md) бот распознаёт поручения, ведёт списки и [серии задач](docs/architecture/data-model.md#задачи-и-серии), сверяет правки Markdown и присылает [напоминания](docs/operations/check.md#сроки-и-напоминания). [Приёмка задач и напоминаний](docs/operations/tasks-acceptance.md) продолжается.
+**Статус проекта** — [этап 0 прошёл приёмку в WSL и GitHub Actions](docs/operations/acceptance.md). На [этапе 1](docs/specs/01-knowledge-capture.md) [автоматическая приёмка заметок](docs/operations/capture-acceptance.md) прошла в WSL и GitHub Actions. Проверки на устройствах ещё предстоят. На [этапе 2](docs/specs/02-tasks-and-reminders.md) бот распознаёт поручения, ведёт списки и [серии задач](docs/architecture/data-model.md#задачи-и-серии), сверяет правки Markdown и присылает [напоминания](docs/operations/check.md#сроки-и-напоминания). [Автоматические проверки задач и напоминаний](docs/operations/tasks-acceptance.md) прошли по AC-01–AC-20. Проверки AC-21–AC-24 ожидают VPS и завершения испытаний этапа 1 на устройствах.
 
 ## С чего начать
 
