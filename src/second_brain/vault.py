@@ -41,6 +41,7 @@ def save_document(
     *,
     kind: DocumentKind = "note",
     resume: bool = False,
+    properties: dict[str, object] | None = None,
 ) -> str:
     created = date.astimezone(UTC)
     note_id = note_id or uuid4()
@@ -53,6 +54,7 @@ def save_document(
                 "source": "telegram",
                 "type": "task",
                 "status": "active",
+                **(properties or {}),
             },
             text,
         )
@@ -199,3 +201,41 @@ def _directory(path: str, parent: int | None = None) -> Iterator[int]:
         yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def document_directory(vault: Path, relative: Path) -> Iterator[int]:
+    if (
+        not vault.is_absolute()
+        or len(vault.parts) < 2
+        or ".." in vault.parts
+        or relative.is_absolute()
+        or ".." in relative.parts
+        or relative.suffix.lower() != ".md"
+    ):
+        raise OSError("Unsafe document path")
+    with ExitStack() as stack:
+        directory = stack.enter_context(_directory(vault.anchor))
+        for component in (vault / relative.parent).parts[1:]:
+            directory = stack.enter_context(_directory(component, directory))
+        yield directory
+
+
+def read_document(vault: Path, relative: Path) -> bytes:
+    with document_directory(vault, relative) as directory:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(relative.name, flags, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("Invalid document")
+            data = stream.read()
+            with document_directory(vault, relative) as current:
+                after = os.stat(relative.name, dir_fd=current, follow_symlinks=False)
+                if (
+                    not os.path.samestat(info, after)
+                    or info.st_ctime_ns != after.st_ctime_ns
+                    or info.st_size != len(data)
+                ):
+                    raise OSError("Document changed")
+            return data

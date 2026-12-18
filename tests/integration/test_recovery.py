@@ -1,6 +1,6 @@
 import asyncio
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,16 +24,6 @@ from tests.test_capture import (
     bot_environment,
     incoming,
 )
-
-
-@pytest.fixture
-def database() -> Iterator[psycopg.Connection[tuple[object, ...]]]:
-    with psycopg.connect(DATABASE, autocommit=True) as db:
-        db.execute("CREATE DATABASE recovery")
-        try:
-            yield db
-        finally:
-            db.execute("DROP DATABASE recovery")
 
 
 @pytest.mark.usefixtures("database")

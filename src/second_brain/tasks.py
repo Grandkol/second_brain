@@ -1,0 +1,149 @@
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+
+from second_brain.dates import local_time
+from second_brain.vault import read_document
+
+type Clock = Callable[[], datetime]
+DEFAULT_ZONE = "Europe/Moscow"
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class Schedule:
+    due: date | None
+    zone: str
+    reminders: tuple[str, ...]
+    snoozed_until: datetime | None
+
+    @property
+    def version(self) -> str:
+        fields = (self.due, self.zone, self.reminders, self.snoozed_until)
+        return sha256(json.dumps(fields, default=str).encode()).hexdigest()
+
+    def signals(self) -> list[tuple[datetime, str]]:
+        if self.snoozed_until:
+            return [(self.snoozed_until, "snooze")]
+        signals: dict[datetime, str] = {}
+        for rule in self.reminders:
+            if rule not in ("due", "prior_digest", "digest"):
+                signals[datetime.fromisoformat(rule)] = "separate"
+        if isinstance(self.due, datetime) and "due" in self.reminders:
+            signals[self.due.astimezone(UTC)] = "due"
+        return sorted(signals.items())
+
+    def describe(self, at: datetime | None = None) -> str:
+        if self.due is None:
+            return "без срока и напоминаний"
+        if isinstance(self.due, datetime):
+            label = f"Срок {self.due:%d.%m.%Y %H:%M} {self.zone}"
+        else:
+            label = f"Срок {self.due:%d.%m.%Y}"
+        if signals := [t for t, _ in self.signals() if at is None or t >= at]:
+            first = min(signals).astimezone(ZoneInfo(self.zone))
+            return f"{label}. Напоминание {first:%d.%m.%Y %H:%M} {self.zone}"
+        return f"{label}. Без отдельного напоминания"
+
+
+def utc_moment(value: object) -> datetime:
+    moment = datetime.fromisoformat(str(value))
+    if moment.tzinfo is None:
+        raise ValueError("Missing UTC offset")
+    return moment.astimezone(UTC)
+
+
+def schedule(properties: dict[str, object]) -> Schedule:
+    zone = str(properties.get("timezone", DEFAULT_ZONE))
+    value = str(properties.get("due", ""))
+    due: date | None = None
+    if value:
+        if len(value) == 10:
+            due = date.fromisoformat(value)
+        else:
+            due = local_time(datetime.fromisoformat(value), ZoneInfo(zone))
+    reminders = properties.get("reminders", [])
+    if not isinstance(reminders, list):
+        raise TypeError("Invalid reminders")
+    snooze = properties.get("snoozed_until")
+    return Schedule(
+        due,
+        zone,
+        tuple(
+            str(item)
+            if item in ("due", "prior_digest", "digest")
+            else utc_moment(item).isoformat()
+            for item in reminders
+        ),
+        utc_moment(snooze) if snooze else None,
+    )
+
+
+@dataclass(frozen=True)
+class Task:
+    path: Path
+    raw: bytes
+    properties: dict[str, object]
+    text: str
+    id: UUID
+    status: str
+    schedule: Schedule
+
+    @property
+    def version(self) -> str:
+        return sha256(self.raw).hexdigest()
+
+    def card(self, at: datetime | None = None) -> str:
+        state = {
+            "active": "активна",
+            "completed": "выполнена",
+            "cancelled": "отменена",
+        }[self.status]
+        return f"Задача {state}. {self.schedule.describe(at)}\n{self.text[:3500]}"
+
+
+class InvalidTask(ValueError):
+    pass
+
+
+def read_task(vault: Path, path: Path) -> Task:
+    raw = read_document(vault, path)
+    try:
+        return parse_task(path, raw)
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        OverflowError,
+        YAMLError,
+        RecursionError,
+    ) as error:
+        raise InvalidTask("Invalid task") from error
+
+
+def parse_task(path: Path, raw: bytes) -> Task:
+    document = raw.decode("utf-8-sig").replace("\r\n", "\n")
+    if not document.startswith("---\n"):
+        raise ValueError("Missing header")
+    header, text = document[4:].split("\n---\n", 1)
+    props = YAML(typ="safe").load(header)
+    if (
+        not isinstance(props, dict)
+        or props.get("type") != "task"
+        or props.get("status") not in ("active", "completed", "cancelled")
+    ):
+        raise ValueError("Invalid task")
+    return Task(
+        path, raw, props, text, UUID(str(props["id"])), props["status"], schedule(props)
+    )
