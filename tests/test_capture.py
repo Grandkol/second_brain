@@ -66,10 +66,11 @@ def assert_plain_text_then_note(
     bot = Bot(TOKEN)
     dispatcher = create_dispatcher(OWNER, tmp_path, database)
     confirmed: dict[Path, bytes] = {}
-    first = "Завтра позвонить"
+    first = TEXT
+    literal = "Завтра позвонить"
     second = incoming(
         message_id=4,
-        text=f"/note {TEXT}",
+        text=f"/note {literal}",
         entities=[{"type": "bot_command", "offset": 0, "length": 5}],
     ).model_copy(update={"update_id": 2})
 
@@ -77,7 +78,7 @@ def assert_plain_text_then_note(
         assert isinstance(method, SendMessage)
         assert method.chat_id == OWNER
         (note,) = set((tmp_path / "Inbox").iterdir()) - confirmed.keys()
-        assert method.text == f"Сохранено на сервере\n{note.name}"
+        assert method.text == f"Заметка сохранена на сервере\n{note.name}"
         confirmed[note] = assert_saved_note(note, text)
         return Message.model_validate(
             {
@@ -89,13 +90,13 @@ def assert_plain_text_then_note(
         )
 
     with patch.object(bot.session, "make_request", side_effect=intercept) as api:
-        for update, text in [(incoming(text=first), first), (second, TEXT)]:
+        for update, text in [(incoming(text=first), first), (second, literal)]:
             asyncio.run(dispatcher.feed_update(bot, update))
             api.assert_awaited_once()
             api.reset_mock()
     assert len(confirmed) == 2
     assert {p: p.read_bytes() for p in tmp_path.rglob("*.md")} == confirmed
-    assert first not in caplog.text
+    assert literal not in caplog.text
     assert "secret-marker" not in caplog.text
     assert TOKEN not in caplog.text
 
@@ -200,7 +201,7 @@ def assert_rejection(
         reply = api.await_args_list[0].args[1]
     assert isinstance(reply, SendMessage)
     assert reply.chat_id == OWNER
-    assert "Сохранено" not in reply.text
+    assert "сохранена на сервере" not in reply.text
     for marker in (TOKEN, "secret-marker", *extra_markers):
         assert marker not in caplog.text
         assert marker not in reply.text
@@ -443,7 +444,7 @@ def assert_task_and_note(tmp_path: Path, database: str | None) -> None:
             assert "напоминан" in method.text and path.name in method.text
         else:
             assert_saved_note(path, body)
-            assert method.text == f"Сохранено на сервере\n{path.name}"
+            assert method.text == f"Заметка сохранена на сервере\n{path.name}"
         confirmed.add(path)
         return Message(
             message_id=100 + len(confirmed),

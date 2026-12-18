@@ -56,7 +56,7 @@ async def deliver(
 def test_redelivery_keeps_one_original_file(tmp_path: Path) -> None:
     first = asyncio.run(deliver(tmp_path, 101))
     (note,) = tmp_path.rglob("*.md")
-    assert first == f"Сохранено на сервере\n{note.name}"
+    assert first == f"Заметка сохранена на сервере\n{note.name}"
     original = assert_saved_note(note, TEXT)
     repeat = asyncio.run(deliver(tmp_path, 101, update_id=2))
     assert list(tmp_path.rglob("*.md")) == [note]
@@ -73,7 +73,7 @@ def test_two_handlers_create_one_note(tmp_path: Path) -> None:
     replies = asyncio.run(concurrent_delivery())
     (note,) = tmp_path.rglob("*.md")
     assert_saved_note(note, TEXT)
-    assert f"Сохранено на сервере\n{note.name}" in replies
+    assert f"Заметка сохранена на сервере\n{note.name}" in replies
     assert all(note.stem[-36:] in reply for reply in replies)
 
 
@@ -195,4 +195,4 @@ def test_concurrent_retry_completes_interrupted_publication(tmp_path: Path) -> N
     assert os.path.samestat(note.stat(), published[0])
     assert_saved_note(note, TEXT)
     assert sum(isinstance(item, asyncio.CancelledError) for item in results) == 1
-    assert f"Сохранено на сервере\n{note.name}" in results
+    assert f"Заметка сохранена на сервере\n{note.name}" in results

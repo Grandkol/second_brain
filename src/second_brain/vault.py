@@ -33,6 +33,11 @@ def task_markdown(properties: dict[str, object], text: str) -> str:
     return f"---\n{header.getvalue()}---\n{text}"
 
 
+def note_markdown(note_id: UUID, created: datetime, text: str) -> str:
+    created = created.astimezone(UTC)
+    return f"---\nid: {note_id}\ncreated: {created.isoformat()}\nsource: telegram\n---\n{text}"
+
+
 def save_document(
     vault: Path,
     date: datetime,
@@ -59,7 +64,7 @@ def save_document(
             text,
         )
     else:
-        content = f"---\nid: {note_id}\ncreated: {created.isoformat()}\nsource: telegram\n---\n{text}"
+        content = note_markdown(note_id, created, text)
     try:
         _write(vault, name, note_id, content, resume)
     except OSError as error:

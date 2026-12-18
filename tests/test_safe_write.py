@@ -72,7 +72,8 @@ def test_interrupted_write_stays_invisible_and_retry_publishes_once(
         api.assert_awaited_once()
         (note,) = set(inbox.iterdir()) - {existing}
         assert (
-            api.await_args_list[0].args[1].text == f"Сохранено на сервере\n{note.name}"
+            api.await_args_list[0].args[1].text
+            == f"Заметка сохранена на сервере\n{note.name}"
         )
     assert_saved_note(note, TEXT)
     assert existing.read_bytes() == b"untouched"
