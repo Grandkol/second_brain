@@ -12,7 +12,7 @@ from second_brain.occurrences import OccurrenceKey
 from second_brain.preferences import read_preferences
 from second_brain.series import exception_map
 from second_brain.task_files import documents
-from second_brain.task_versions import Connection, Head, Key, head, snapshot
+from second_brain.task_versions import Connection, Head, TaskKey, head, snapshot
 from second_brain.task_write import changed, combine, replace_document
 from second_brain.tasks import InvalidTask, Task, parse_task, read_task, schedule
 
@@ -20,7 +20,7 @@ from second_brain.tasks import InvalidTask, Task, parse_task, read_task, schedul
 class Notice(NamedTuple):
     text: str
     markup: InlineKeyboardMarkup
-    key: Key
+    key: TaskKey
     fingerprint: str
 
 
@@ -128,7 +128,7 @@ class Versions(NamedTuple):
 
 
 def versions(
-    db: Connection, key: Key, current: Head, incoming: Task
+    db: Connection, key: TaskKey, current: Head, incoming: Task
 ) -> Versions | None:
     base = snapshot(db, key, current.common)
     local = snapshot(db, key, current.version)
@@ -150,7 +150,7 @@ def publish(
         raise InvalidTask("Task changed")
 
 
-def notice(db: Connection, key: Key, pair: Versions) -> Notice:
+def notice(db: Connection, key: TaskKey, pair: Versions) -> Notice:
     from second_brain.task_actions import action_buttons
 
     buttons = action_buttons(
@@ -182,7 +182,7 @@ def notice(db: Connection, key: Key, pair: Versions) -> Notice:
 
 
 def conflict_notice(
-    db: Connection, vault: Path, key: Key, version: str
+    db: Connection, vault: Path, key: TaskKey, version: str
 ) -> Notice | None:
     current = head(db, key)
     if current and current.conflict == version:
@@ -219,7 +219,9 @@ def repeat_choice(
     return None
 
 
-def dispute(db: Connection, key: Key, pair: Versions, now: datetime) -> Notice | None:
+def dispute(
+    db: Connection, key: TaskKey, pair: Versions, now: datetime
+) -> Notice | None:
     db.execute(
         """UPDATE task_heads SET conflict=%s,prompt_retry=NULL
         WHERE bot_id=%s AND owner_id=%s AND task_id=%s""",

@@ -100,14 +100,14 @@ def normalized(value: str) -> str:
 
 def exception_map(props: dict[str, object]) -> dict[str, dict[str, str]]:
     result: dict[str, dict[str, str]] = {}
+    unclear: set[str] = set()
     for value in strings(props, "exceptions"):
         original, kind, *args = value.split()
         zone = ZoneInfo(str(props["timezone"]))
         try:
             validate_local(original, zone)
         except Clarify:
-            if kind != "moved":
-                raise
+            unclear.add(normalized(original))
         original = normalized(original)
         start = normalized(str(props["due"]))
         if original < start or original[10:] != start[10:]:
@@ -116,7 +116,8 @@ def exception_map(props: dict[str, object]) -> dict[str, dict[str, str]]:
         if (
             kind in entry
             or len(args) > 1
-            or kind not in ("completed", "cancelled", "snoozed", "moved")
+            or kind
+            not in ("completed", "cancelled", "snoozed", "snoozed_from", "moved")
         ):
             raise ValueError("Invalid exception")
         if kind == "moved":
@@ -127,11 +128,13 @@ def exception_map(props: dict[str, object]) -> dict[str, dict[str, str]]:
         elif (
             args
             and not datetime.fromisoformat(args[0]).tzinfo
-            or kind == "snoozed"
+            or kind in ("snoozed", "snoozed_from")
             and not args
         ):
             raise ValueError("Invalid timestamp")
         entry[kind] = args[0] if args else ""
+    if any("moved" not in result[key] for key in unclear):
+        raise ValueError("Missing move for clock transition")
     return result
 
 

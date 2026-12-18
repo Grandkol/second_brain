@@ -10,7 +10,14 @@ from second_brain.task_files import documents
 from second_brain.tasks import InvalidTask, Task, read_task
 
 type Connection = psycopg.Connection[tuple[Any, ...]]
-type Key = tuple[int, int, UUID]
+type TaskKey = tuple[int, int, UUID]
+
+
+class TaskSession(NamedTuple):
+    database: str
+    vault: Path
+    bot_id: int
+    owner_id: int
 
 
 class Head(NamedTuple):
@@ -48,7 +55,7 @@ def initialize_versions(db: Connection) -> None:
     )
 
 
-def head(db: Connection, key: Key) -> Head | None:
+def head(db: Connection, key: TaskKey) -> Head | None:
     row = db.execute(
         """SELECT path,version,common,local_edit,conflict FROM task_heads
         WHERE bot_id=%s AND owner_id=%s AND task_id=%s""",
@@ -57,14 +64,14 @@ def head(db: Connection, key: Key) -> Head | None:
     return Head(*row) if row else None
 
 
-def archive(db: Connection, key: Key, raw: bytes) -> None:
+def archive(db: Connection, key: TaskKey, raw: bytes) -> None:
     db.execute(
         """INSERT INTO task_versions VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
         (*key, sha256(raw).hexdigest(), raw),
     )
 
 
-def snapshot(db: Connection, key: Key, version: str | None) -> bytes | None:
+def snapshot(db: Connection, key: TaskKey, version: str | None) -> bytes | None:
     if version:
         row = db.execute(
             """SELECT raw FROM task_versions
@@ -76,7 +83,9 @@ def snapshot(db: Connection, key: Key, version: str | None) -> bytes | None:
     return None
 
 
-def remember(db: Connection, key: Key, task: Task, *, local_edit: bool = False) -> None:
+def remember(
+    db: Connection, key: TaskKey, task: Task, *, local_edit: bool = False
+) -> None:
     archive(db, key, task.raw)
     db.execute(
         """INSERT INTO task_heads(bot_id,owner_id,task_id,path,version,local_edit)
@@ -94,9 +103,8 @@ def blocked(current: Head | None, task: Task) -> bool:
     )
 
 
-def confirm_common(
-    database: str, vault: Path, bot_id: int, owner_id: int, command: str, now: datetime
-) -> str:
+def confirm_common(session: TaskSession, command: str, now: datetime) -> str:
+    database, vault, bot_id, owner_id = session
     try:
         _, identifier, *hashes = command.split()
         task_id = UUID(identifier)

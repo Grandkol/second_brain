@@ -14,7 +14,7 @@ from second_brain.notifications import notify
 from second_brain.occurrences import occurrences, selected
 from second_brain.task_conflicts import Notice, conflict_notice
 from second_brain.task_sync import synchronize
-from second_brain.task_versions import Connection, initialize_versions
+from second_brain.task_versions import Connection, TaskSession, initialize_versions
 from second_brain.tasks import InvalidTask, Task, read_task
 
 
@@ -204,13 +204,11 @@ def reserve(
 
 
 def claim(
-    database: str,
-    vault: Path,
-    bot_id: int,
-    owner_id: int,
+    session: TaskSession,
     signal: Signal,
     now: datetime,
 ) -> Task | None:
+    database, vault, bot_id, owner_id = session
     if current_task(vault, signal, now) is None:
         return None
     # Commit the attempt before the network call. A lost reply must not cause
@@ -236,13 +234,11 @@ def finish(
 
 
 def claim_warning(
-    database: str,
-    vault: Path,
-    bot_id: int,
-    owner_id: int,
+    session: TaskSession,
     signal: Signal,
     now: datetime,
 ) -> Notice | None:
+    database, vault, bot_id, owner_id = session
     with psycopg.connect(database, autocommit=True) as db:
         db.execute(
             "SELECT pg_advisory_lock(hashtextextended(%s,0))",
@@ -286,7 +282,10 @@ async def send_due(
         if signal.kind == "conflict":
             try:
                 warning = await asyncio.to_thread(
-                    claim_warning, database, vault, bot.id, owner_id, signal, now
+                    claim_warning,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    signal,
+                    now,
                 )
             except OSError:
                 continue
@@ -297,7 +296,7 @@ async def send_due(
             if signal.task_id not in allowed:
                 continue
             task = await asyncio.to_thread(
-                claim, database, vault, bot.id, owner_id, signal, now
+                claim, TaskSession(database, vault, bot.id, owner_id), signal, now
             )
             if task is None:
                 continue

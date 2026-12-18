@@ -58,7 +58,7 @@ from second_brain.task_lists import (
     views,
 )
 from second_brain.task_sync import synchronize
-from second_brain.task_versions import confirm_common
+from second_brain.task_versions import TaskSession, confirm_common
 from second_brain.tasks import (
     DEFAULT_ZONE,
     Clock,
@@ -154,7 +154,10 @@ def create_dispatcher(
         if database and re.match(r"/sync(?:\s|$)", text):
             await message.answer(
                 await asyncio.to_thread(
-                    confirm_common, database, vault, bot.id, owner_id, text, clock()
+                    confirm_common,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    text,
+                    clock(),
                 )
             )
             repeated = await asyncio.to_thread(
@@ -328,10 +331,7 @@ def create_dispatcher(
         try:
             result = await asyncio.to_thread(
                 apply_action,
-                database,
-                vault,
-                bot.id,
-                owner_id,
+                TaskSession(database, vault, bot.id, owner_id),
                 token,
                 now,
                 text=text,
@@ -453,9 +453,15 @@ def create_dispatcher(
                         mark_prompt, database, outcome, reply.message_id
                     )
                     return
-                note_id, kind, result, properties, source_id, source_name, notice = (
-                    outcome
-                )
+                (
+                    document_id,
+                    kind,
+                    result,
+                    properties,
+                    source_id,
+                    source_name,
+                    notice,
+                ) = outcome
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
         except PartialPublication as partial:
@@ -494,7 +500,7 @@ def create_dispatcher(
         lock = "🔒 " if properties.get("private") else ""
         if result is None:
             label = "Задача" if kind == "task" else "Заметка"
-            answer = f"{label} уже была сохранена на сервере. UUID {note_id}"
+            answer = f"{label} уже была сохранена на сервере. UUID {document_id}"
             if source_id:
                 answer += f"\nЗаметка уже была сохранена на сервере. UUID {source_id}"
             await bot.send_message(owner_id, lock + notice + answer)
@@ -502,7 +508,7 @@ def create_dispatcher(
             markup = None
             if kind == "task":
                 task = await asyncio.to_thread(read_task, vault, Path("Inbox") / result)
-                if task.id != note_id:
+                if task.id != document_id:
                     raise RegistrationError
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, task
@@ -513,7 +519,7 @@ def create_dispatcher(
             await bot.send_message(
                 owner_id, lock + notice + answer, reply_markup=markup
             )
-        await asyncio.to_thread(mark_answered, database, note_id)
+        await asyncio.to_thread(mark_answered, database, document_id)
 
     async def registration_failed(bot: Bot) -> Never:
         with suppress(TelegramAPIError, OSError):

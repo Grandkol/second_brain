@@ -108,6 +108,7 @@ def occurrences(
                 "timezone": task.schedule.zone,
                 "reminders": rules,
                 "snoozed_until": change.get("snoozed"),
+                "snoozed_from": change.get("snoozed_from"),
             }
         )
         effective = date.fromisoformat(actual[:10])
@@ -165,7 +166,13 @@ def change_occurrence(
         line
         for line in strings(task.properties, "exceptions")
         if normalized(line.split()[0]) != original
-        or line.split()[1] not in ("snoozed", kind)
+        or line.split()[1] not in ("snoozed", "snoozed_from", kind)
     ]
     entries.append(f"{original} {kind} {value}")
+    if kind == "snoozed":
+        source = changes.get("snoozed_from", task.schedule.snoozed_from)
+        if isinstance(source, datetime):
+            source = source.isoformat()
+        if source:
+            entries.append(f"{original} snoozed_from {source}")
     return {"exceptions": entries}

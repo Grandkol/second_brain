@@ -213,6 +213,8 @@ def test_markdown_snooze_replaces_due_but_keeps_independent_signal(
     app = Scenario(tmp_path)
     app.message("/task Завтра в 15:00 проверить сервер, напомни в 16:00")
     (path,) = tmp_path.rglob("*.md")
+    (digest,) = app.tick("2026-10-06T07:00Z")
+    assert "Сводка" in digest.text
     path.write_text(
         path.read_text().replace(
             "status: active", "status: active\nsnoozed_until: 2026-10-06T14:00:00Z"

@@ -257,3 +257,34 @@ def test_series_exception_identity_and_effective_window(
         (signal,) = app.tick("2026-10-06T06:00Z")
         app.click(signal, "Выполнено")
         assert "2026-11-02T09:00 completed" in path.read_text()
+
+
+def test_snoozing_independent_series_signal_preserves_first_deadline(
+    tmp_path: Path,
+) -> None:
+    app = monday(tmp_path)
+    card = app.message("/task Ежедневно в 09:00 отчёт, напомни в 08:30")
+    app.click(card, "Накопить все")
+    (early,) = app.tick("2026-10-05T05:30Z")
+    app.click(early, "Отложить на час")
+    app.restart()
+    assert len(app.tick("2026-10-05T06:00Z")) == 1
+    assert len(app.tick("2026-10-05T06:30Z")) == 1
+
+
+def test_corrected_fold_can_be_completed(tmp_path: Path) -> None:
+    app = Scenario(tmp_path, "Europe/Berlin")
+    app.sent = app.now = datetime.fromisoformat("2026-10-24T00:00Z")
+    app.message("/task Ежедневно в 02:30 отчёт")
+    (path,) = tmp_path.rglob("*.md")
+    path.write_text(
+        path.read_text().replace(
+            "status: active",
+            'status: active\nmissed_policy: skip\nexceptions: ["2026-10-25T02:30 moved 2026-10-25T03:30"]',
+        )
+    )
+    app.tick("2026-10-24T00:01Z")
+    app.tick("2026-10-24T00:02Z")
+    (moved,) = app.tick("2026-10-25T02:30Z")
+    app.click(moved, "Выполнено")
+    assert "2026-10-25T02:30 completed" in path.read_text()

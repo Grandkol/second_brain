@@ -17,6 +17,7 @@ from second_brain.summary_pages import Entry, paginate
 from second_brain.task_conflicts import conflict_notice
 from second_brain.task_files import documents
 from second_brain.task_lists import active_tasks, line, open_command, views
+from second_brain.task_versions import TaskSession
 
 
 def record_restart(
@@ -114,13 +115,11 @@ class Summary(NamedTuple):
 
 
 def claim_summary(
-    database: str,
-    vault: Path,
-    bot_id: int,
-    owner_id: int,
+    session: TaskSession,
     now: datetime,
     allowed: set[UUID],
 ) -> Summary | None:
+    database, vault, bot_id, owner_id = session
     owner = bot_id, owner_id
     with psycopg.connect(database, autocommit=True) as db:
         # A session lock releases on disconnect, including a crash during the scan.
@@ -338,7 +337,7 @@ async def send_missed(
     allowed: set[UUID],
 ) -> None:
     summary = await asyncio.to_thread(
-        claim_summary, database, vault, bot.id, owner_id, now, allowed
+        claim_summary, TaskSession(database, vault, bot.id, owner_id), now, allowed
     )
     if not summary:
         return

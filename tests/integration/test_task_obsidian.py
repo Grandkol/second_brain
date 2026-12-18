@@ -218,8 +218,17 @@ def test_outage_pauses_delivery_without_forgetting_tasks(
     app.restart()
     assert not app.tick("2026-10-06T11:59Z")
     away.rename(root)
-    assert not app.tick("2026-10-06T11:59:40Z")
-    assert len(app.tick("2026-10-06T12:00Z")) == 2
+    (recovered,) = app.tick("2026-10-06T11:59:40Z")
+    assert (
+        recovered.text.count("проверить сервер") == 1
+        and recovered.text.count("позвонить") == 1
+    )
+    assert not app.tick("2026-10-06T11:59:41Z")
+    cards = app.tick("2026-10-06T12:00Z")
+    assert len(cards) == 2 and all("активна" in card.text for card in cards)
+    assert sum("позвонить" in card.text for card in cards) == 1
+    assert sum("проверить сервер" in card.text for card in cards) == 1
+    assert not app.tick("2026-10-06T12:00:20Z")
 
 
 def test_deletion_wins_over_stale_button_and_late_copy(tmp_path: Path) -> None:
