@@ -7,6 +7,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from second_brain.dates import Clarify, parse_schedule
+from second_brain.preferences import initialize_preferences, read_preferences
 from second_brain.reminders import initialize_queue, reconcile
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import AmbiguousNote, DocumentKind, save_document
@@ -28,6 +29,7 @@ class Capture(NamedTuple):
 def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
         initialize_queue(db)
+        initialize_preferences(db)
         db.execute("""
             CREATE TABLE IF NOT EXISTS telegram_captures (
                 bot_id bigint NOT NULL,
@@ -123,6 +125,10 @@ def capture_message(
         )
         resume = True
         if payload is not None:
+            current = read_preferences(
+                db, key.bot_id, key.chat_id, payload.zone, payload.created
+            )
+            payload = payload._replace(zone=current.zone)
             # Commit the original payload before any file operation.
             inserted = db.execute(
                 """

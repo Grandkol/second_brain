@@ -18,7 +18,7 @@ def local_time(value: datetime, zone: ZoneInfo) -> datetime:
     return local
 
 
-DAY = r"\b(?:послезавтра|завтра|сегодня|вчера|\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b"
+DAY = r"\b(?:к пятнице|послезавтра|завтра|сегодня|вчера|\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b"
 HOUR = r"\b\d{1,2}:\d{2}\b"
 INTERVAL = r"\bчерез\s+(?:(\d{1,5}|два|две|один|одну)\s+)?(час(?:а|ов)?|минут[уы]?)\b"
 VAGUE = r"\b(?:вечером|утром|днём|днем|ночью|позже|через|скоро|на днях|в \d{1,2}(?!:)|\d{1,2}[./]\d{1,2})\b"
@@ -45,7 +45,9 @@ def parse_when(
     if days:
         value = days[0]
         offsets = {"вчера": -1, "сегодня": 0, "завтра": 1, "послезавтра": 2}
-        if value in offsets:
+        if value == "к пятнице":
+            day = today + timedelta(days=(4 - today.weekday()) % 7)
+        elif value in offsets:
             day = today + timedelta(days=offsets[value])
         elif "." in value:
             day = datetime.strptime(value, "%d.%m.%Y").date()
@@ -88,6 +90,8 @@ def parse_schedule(
             if due < now.astimezone(tz).date():
                 raise Clarify(day, past=True)
             value = due.isoformat()
+            if "к пятнице" in re.findall(DAY, main):
+                rules.extend(("prior_digest", "digest"))
         for item in extra:
             reminder = parse_when(item, created, tz, day)
             if not isinstance(reminder, datetime):
