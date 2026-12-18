@@ -6,7 +6,7 @@ import psycopg
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
-from second_brain.vault import document_directory, read_document
+from second_brain.vault import WriteFailure, document_directory, read_document
 
 
 def initialize_privacy(db: psycopg.Connection[tuple[object, ...]]) -> None:
@@ -151,7 +151,11 @@ def shareable(
         try:
             inbox_open = open_folder(vault, Path("Inbox"))
         except FileNotFoundError:
-            inbox_open = open_folder(vault, Path("."))
+            try:
+                inbox_open = open_folder(vault, Path("."))
+            except OSError as error:
+                # A missing Vault delays publication until its policy can be read.
+                raise WriteFailure(error) from error
         return inbox_open and (not sources or open_sources(vault, sources))
     except (
         OSError,

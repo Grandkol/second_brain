@@ -20,7 +20,7 @@ class Recognizer:
         self.percent = 0
         self.response: object = {"kind": "task", "when": "через два часа"}
         self.on_usage: Callable[[], None] | None = None
-        self.on_retry: Callable[[], None] | None = None
+        self.on_retry: Callable[[], object] | None = None
 
     def used_percent(self) -> int:
         value = self.percent
@@ -256,3 +256,28 @@ def test_invalid_or_unavailable_provider_has_no_write_authority(
         TOKEN,
     ):
         assert secret not in caplog.text
+
+
+def test_private_mode_between_attempts_blocks_retry(tmp_path: Path) -> None:
+    fast = Recognizer()
+    app = Scenario(tmp_path, fast=fast)
+    other = Scenario(tmp_path)
+    fast.on_retry = lambda: other.message("/private_on", 3)
+    assert "🔒" in app.message("Материал", 2).text
+    assert fast.calls == ["Материал"]
+    assert app.read()["private"] is True
+
+
+def test_recheck_folder_after_preflight(tmp_path: Path) -> None:
+    fast = Recognizer()
+    app = Scenario(tmp_path, fast=fast)
+    marker = tmp_path / ".private"
+
+    def change_permission() -> None:
+        if fast.percent:
+            marker.touch()
+        fast.percent = 10
+
+    fast.on_usage = change_permission
+    assert "🔒" in app.message("Материал").text
+    assert fast.calls == []

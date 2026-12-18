@@ -240,8 +240,8 @@ def capture_message(
 
         notice = ""
         proposal = None
-        if not private and not resume:
-            if fast and (classify or kind == "task"):
+        if not private:
+            if fast and not resume and (classify or kind == "task"):
                 proposal, notice = recognize(fast, pending, created, zone, now, allowed)
             if not allowed():
                 proposal = None
