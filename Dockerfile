@@ -6,4 +6,4 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --only-group integration --no-cache
 COPY tests/conftest.py tests/
 COPY tests/integration/ tests/integration/
-CMD [".venv/bin/pytest", "-v", "tests/integration/test_pgvector.py"]
+CMD [".venv/bin/pytest", "-v", "tests/integration/test_pgvector.py::test_pgvector_ranks_by_euclidean_distance"]

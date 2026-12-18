@@ -1,36 +1,70 @@
 #!/bin/sh
 set -u
 
-unset UV_PROJECT_ENVIRONMENT UV_PYTHON
-if uv sync --locked --no-editable; then
-    setup=PASS
-    result=0
-else
-    setup=FAIL
-    result=1
-fi
-summary="Setup: $setup"
+result=0
+blocked_by=
+summary=
 
 check() {
     label=$1
-    shift
-    if [ "$setup" = FAIL ]; then
-        status="BLOCKED (setup failed)"
+    hint=$2
+    shift 2
+    if [ -n "$blocked_by" ]; then
+        status="BLOCKED ($blocked_by failed)"
     elif "$@"; then
         status=PASS
     else
         status=FAIL
         result=1
+        printf '%s: %s\n' "$label" "$hint" >&2
     fi
     summary="${summary}
 $label: $status"
 }
 
-check "Format" .venv/bin/ruff format --check src tests
-check "Lint" .venv/bin/ruff check --no-fix src tests
-check "Types" .venv/bin/mypy src tests
-check "Tests" .venv/bin/pytest tests --ignore=tests/integration
-check "PostgreSQL + pgvector" sh scripts/check-db.sh
+compose() {
+    docker compose --env-file /dev/null -p "$project" -f compose.yaml "$@"
+}
 
-printf '\n%s\n' "$summary"
+cleanup() {
+    code=0
+    compose down -v || code=1
+    docker image rm --no-prune "$project:local" >/dev/null || code=1
+    return "$code"
+}
+
+prepare_db() {
+    printf 'Compose project: %s\n' "$project"
+    docker compose version || return 1
+    docker build --force-rm -t "$project:local" . || return 1
+    image_built=yes
+    trap cleanup EXIT
+    compose up --no-build --wait --wait-timeout 60 db
+}
+
+unset UV_PROJECT_ENVIRONMENT UV_PYTHON
+check "Setup" "Check uv, downloads and uv.lock against pyproject.toml." uv sync --locked --no-editable
+if [ "$status" = FAIL ]; then
+    blocked_by=setup
+fi
+
+check "Format" "Run ruff format on the listed files." .venv/bin/ruff format --check src tests
+check "Lint" "Fix the listed Ruff violations." .venv/bin/ruff check --no-fix src tests
+check "Types" "Fix the listed mypy errors." .venv/bin/mypy src tests
+check "Tests" "Restore and run the package tests." .venv/bin/pytest tests --ignore=tests/integration
+
+image_built=no
+project="sb-check-$(cat /proc/sys/kernel/random/uuid)" || exit 1
+check "Database setup" "Start Docker with Compose. Check image downloads and the PostgreSQL healthcheck (60s limit)." prepare_db
+if [ "$status" = FAIL ]; then
+    blocked_by="database setup"
+fi
+check "PostgreSQL + pgvector" "Check the pinned pgvector image and the required ranking test." compose run --rm --no-deps -T client
+
+if [ "$image_built" = yes ]; then
+    blocked_by=
+    check "Cleanup" "Follow docs/operations/check.md for $project." cleanup
+    trap - EXIT
+fi
+printf '%s\n' "$summary"
 exit "$result"
