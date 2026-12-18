@@ -22,6 +22,7 @@ from aiogram.types import (
 from second_brain.delivery import (
     Capture,
     MessageKey,
+    PartialPublication,
     Question,
     capture_message,
     initialize,
@@ -206,7 +207,11 @@ def create_dispatcher(
                 else "Пришлите текст заметки отдельно или после /note."
             )
             return
-        await deliver(bot, message.message_id, Capture(message.date, text, kind, zone))
+        await deliver(
+            bot,
+            message.message_id,
+            Capture(message.date, text, kind, zone, command is None),
+        )
 
     @dispatcher.callback_query()
     async def choose(query: CallbackQuery, bot: Bot) -> None:
@@ -218,7 +223,9 @@ def create_dispatcher(
             or message.chat.id != owner_id
             or message.chat.type != "private"
             or not query.data
-            or not re.fullmatch("(skip|act|exit):[0-9a-f]{32}", query.data)
+            or not re.fullmatch(
+                "(skip|act|exit|task|note|both):[0-9a-f]{32}", query.data
+            )
         ):
             return
         prefix, value = query.data.split(":")
@@ -233,7 +240,13 @@ def create_dispatcher(
         except (psycopg.Error, OSError):
             await registration_failed(bot)
         if key:
-            await deliver(bot, key.message_id, None, token)
+            await deliver(
+                bot,
+                key.message_id,
+                None,
+                token,
+                choice=None if prefix == "skip" else prefix,
+            )
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
 
@@ -303,7 +316,7 @@ def create_dispatcher(
             if not properties:
                 return f"Задача сохранена на сервере без срока и напоминаний.\n{name}"
             return f"Задача сохранена на сервере. {schedule(properties).describe()}.{series_hint(properties)}\n{name}"
-        return f"Сохранено на сервере\n{name}"
+        return f"Заметка сохранена на сервере\n{name}"
 
     async def deliver(
         bot: Bot,
@@ -311,6 +324,7 @@ def create_dispatcher(
         payload: Capture | None,
         token: UUID | None = None,
         correction: str | None = None,
+        choice: str | None = None,
     ) -> None:
         try:
             if database is None:
@@ -332,25 +346,49 @@ def create_dispatcher(
                     clock(),
                     token,
                     correction,
+                    choice,
                 )
                 if outcome is None:
                     return
                 if isinstance(outcome, Question):
-                    button = InlineKeyboardButton(
-                        text="Без срока", callback_data=f"skip:{outcome.token.hex}"
+                    options = (
+                        [
+                            ("task", "Создать задачу"),
+                            ("note", "Сохранить заметку"),
+                            ("both", "Создать оба"),
+                        ]
+                        if outcome.intent
+                        else [("skip", "Без срока")]
                     )
+                    rows = [
+                        [
+                            InlineKeyboardButton(
+                                text=label,
+                                callback_data=f"{action}:{outcome.token.hex}",
+                            )
+                        ]
+                        for action, label in options
+                    ]
                     reply = await bot.send_message(
                         owner_id,
                         outcome.text,
-                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                     )
                     await asyncio.to_thread(
                         mark_prompt, database, outcome, reply.message_id
                     )
                     return
-                note_id, kind, result, properties = outcome
+                note_id, kind, result, properties, source_id, source_name = outcome
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
+        except PartialPublication as partial:
+            await bot.send_message(
+                owner_id,
+                f"Заметка сохранена на сервере. UUID {partial.source_id}\n"
+                f"Задача и расписание не подтверждены. UUID задачи {partial.task_id}\n"
+                "Проверьте хранилище и базу данных. Сохраните все версии и перезапустите бота.",
+            )
+            return
         except AmbiguousNote as error:
             await bot.send_message(
                 owner_id,
@@ -378,9 +416,10 @@ def create_dispatcher(
             return
         if result is None:
             label = "Задача" if kind == "task" else "Заметка"
-            await bot.send_message(
-                owner_id, f"{label} уже была сохранена на сервере. UUID {note_id}"
-            )
+            answer = f"{label} уже была сохранена на сервере. UUID {note_id}"
+            if source_id:
+                answer += f"\nЗаметка уже была сохранена на сервере. UUID {source_id}"
+            await bot.send_message(owner_id, answer)
         else:
             markup = None
             if kind == "task":
@@ -390,9 +429,10 @@ def create_dispatcher(
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, task
                 )
-            await bot.send_message(
-                owner_id, confirmation(kind, result, properties), reply_markup=markup
-            )
+            answer = confirmation(kind, result, properties)
+            if source_name:
+                answer += "\n" + confirmation("note", source_name, {})
+            await bot.send_message(owner_id, answer, reply_markup=markup)
         await asyncio.to_thread(mark_answered, database, note_id)
 
     async def registration_failed(bot: Bot) -> Never:
