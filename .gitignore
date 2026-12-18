@@ -1,7 +1,4 @@
-# Vault and Telegram Desktop exports
-[Vv][Aa][Uu][Ll][Tt]/
-!src/second_brain/vault/
-.obsidian/
+# Telegram Desktop exports
 Telegram Desktop/
 [Tt]elegram?[Ee]xport/
 [Tt]elegram?[Ee]xports/
@@ -15,6 +12,8 @@ DataExport_*/
 .env.*
 !.env.example
 *.env
+.pgpass
+pgpass.conf
 .secret
 .secrets
 .secrets.*
@@ -32,6 +31,14 @@ id_ed25519
 *.pem
 *.p12
 *.key
+
+# Vault and the Python source directory
+.obsidian/
+[Vv][Aa][Uu][Ll][Tt]/
+!src/second_brain/vault/
+src/second_brain/vault/*
+!src/second_brain/vault/[A-Za-z_]*.py
+src/second_brain/vault/*/
 
 # Databases, dumps and backups
 pgdata/
