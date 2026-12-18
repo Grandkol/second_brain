@@ -1,0 +1,24 @@
+import re
+
+from second_brain.dates import DAY, HOUR, INTERVAL
+from second_brain.vault import DocumentKind
+
+ACTION = r"\b[а-яё]{2,}(?:ать|ять|еть|ить|ыть|уть|сти|зти)(?:ся)?\b"
+WHEN = rf"(?:{DAY}|{INTERVAL}|{HOUR}|\bкажд(?:ый|ую|ое|ые)\b)"
+
+
+def local_intent(text: str) -> DocumentKind | None:
+    words = text.strip().lower()
+    if re.match(r"(?:идея|мысль|заметка)\b", words):
+        return "note"
+    if re.search(r"https?://", words) and re.search(ACTION, words):
+        return None
+    if words.endswith("?") or re.match(
+        r"(?:может|возможно|стоит|хорошо бы|неплохо бы)\b", words
+    ):
+        return None
+    if re.match(r"(?:нужно|надо|напомни|задача)\b", words) or re.match(ACTION, words):
+        return "task"
+    if re.search(WHEN, words):
+        return "task" if re.search(ACTION, words) else None
+    return "note"
