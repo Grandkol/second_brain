@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import SendMessage
 
 from tests.integration.scenario import DB, Scenario
+from tests.test_capture import TOKEN
 
 pytestmark = pytest.mark.usefixtures("database")
 
@@ -81,10 +83,27 @@ class UnreliableTelegram(Scenario):
             if self.failure == "rejected":
                 raise TelegramRetryAfter(method, "Busy", retry_after=90)
             if self.failure == "lost":
-                raise TelegramNetworkError(method, "Lost response")
+                raise TelegramNetworkError(method, f"Lost response for {TOKEN}")
             if self.failure == "crash":
                 raise RuntimeError("Interrupted")
         return result
+
+
+def test_private_reminder_failure_keeps_diagnostics_safe(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    app = UnreliableTelegram(tmp_path)
+    app.message("/save_private", 1)
+    app.message("/task Завтра в 08:00 reminder-marker")
+    assert app.read()["private"] is True
+    (card,) = app.tick("2026-10-06T05:00Z")
+    app.click(card, "Отложить на час")
+    app.failure = "lost"
+    (attempt,) = app.tick("2026-10-06T06:00Z")
+    assert "reminder-marker" in attempt.text
+    for secret in ("reminder-marker", TOKEN, "callback_query", "chat_instance"):
+        assert secret not in caplog.text
 
 
 def test_rejection_waits_and_rechecks(tmp_path: Path) -> None:

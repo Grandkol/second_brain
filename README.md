@@ -2,7 +2,7 @@
 
 Персональная база знаний и задач. Владелец записывает мысли в Telegram, редактирует заметки в Obsidian и задаёт вопросы по своим материалам. Долговременные знания остаются в Markdown вместе с вложениями.
 
-**Статус проекта** — [этап 0 прошёл приёмку в WSL и GitHub Actions](docs/operations/acceptance.md). На [этапе 1](docs/specs/01-knowledge-capture.md) бот сохраняет в тестовый Vault обычный текст владельца и текст после `/note`, распознаёт повторную доставку и завершает прерванную запись после перезапуска. [Автоматические проверки AC-01–AC-11](docs/operations/capture-acceptance.md) прошли в WSL и GitHub Actions. Проверки AC-12–AC-15 на устройствах ещё предстоят. На [этапе 2](docs/specs/02-tasks-and-reminders.md) команда `/task` сохраняет [задачу](docs/architecture/data-model.md#задачи-и-серии) со сроком или без него. Для точного срока бот присылает [напоминание](docs/operations/check.md#сроки-и-напоминания).
+**Статус проекта** — [этап 0 прошёл приёмку в WSL и GitHub Actions](docs/operations/acceptance.md). На [этапе 1](docs/specs/01-knowledge-capture.md) [автоматическая приёмка заметок](docs/operations/capture-acceptance.md) прошла в WSL и GitHub Actions. Проверки на устройствах ещё предстоят. На [этапе 2](docs/specs/02-tasks-and-reminders.md) бот распознаёт поручения, ведёт списки и [серии задач](docs/architecture/data-model.md#задачи-и-серии), сверяет правки Markdown и присылает [напоминания](docs/operations/check.md#сроки-и-напоминания). [Приёмка задач и напоминаний](docs/operations/tasks-acceptance.md) продолжается.
 
 ## С чего начать
 

@@ -263,3 +263,27 @@ def test_uuid_requires_write_access_and_keeps_previous_version(tmp_path: Path) -
     app.tick("2026-10-06T11:59Z")
     task_id = app.read()["id"]
     assert sha256(raw).hexdigest() in app.message(f"/sync {task_id}", 3).text
+
+
+def test_offline_deletion_conflicts_with_unshared_move(tmp_path: Path) -> None:
+    app, server, peer = copies(tmp_path)
+    task_id = app.read()["id"]
+    common = sha256(peer.read_bytes()).hexdigest()
+    app.message(proof(peer), 3)
+    peer.unlink()
+    app.click(app.messages[0], "На завтра")
+    card = app.messages[-1]
+    assert app.read()["due"] == "2026-10-07T15:00"
+    moved = sha256(server.read_bytes()).hexdigest()
+    server.unlink()
+    app.restart()
+    (warning,) = app.tick("2026-10-06T11:59Z")
+    assert "удаление и правку" in warning.text and f"/sync {task_id}" in warning.text
+    app.click(card, "Выполнено")
+    app.restart()
+    report = app.message(f"/sync {task_id}", 4).text
+    assert common in report and moved in report
+    assert "Нет задач" in app.message("/tasks", 5).text
+    assert not app.tick("2026-10-06T12:00Z")
+    assert not app.tick("2026-10-07T12:00Z")
+    assert not server.exists() and not peer.exists()

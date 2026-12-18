@@ -9,7 +9,7 @@ import pytest
 from ruamel.yaml import YAML
 
 from tests.integration.scenario import Scenario
-from tests.test_capture import OWNER
+from tests.test_capture import COMMAND_HINT, OWNER
 
 pytestmark = pytest.mark.usefixtures("database")
 
@@ -32,6 +32,19 @@ def test_plain_request_is_a_task(tmp_path: Path, text: str, due: str | None) -> 
     result = app.read()
     assert result["type"] == "task" and result["body"] == text
     assert result.get("due") == due
+
+
+def test_literal_note_and_invalid_commands_never_schedule(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    text = "Завтра в 15:00 позвонить"
+    assert "Заметка" in app.message(f"/note {text}", 2).text
+    assert "Пришлите текст задачи после /task" in app.message("/task", 3).text
+    assert COMMAND_HINT in app.message(f"/unknown {text}", 4).text
+    app.restart()
+    note = app.read()
+    assert note["body"] == text and "type" not in note
+    assert "Нет задач" in app.message("/tasks", 5).text
+    assert not app.tick("2026-10-06T12:00Z")
 
 
 def test_thought_is_a_note(tmp_path: Path) -> None:
@@ -161,7 +174,13 @@ def test_restart_completes_only_missing_publications(
     app.message(MATERIAL)
     app.click(question, "Создать оба", query="again")
     assert pair(tmp_path) == (source, task)
-    assert len(app.tick("2026-10-06T12:00Z")) == 1
+    original = source.read_bytes()
+    (reminder,) = app.tick("2026-10-06T12:00Z")
+    app.click(reminder, "Выполнено")
+    assert properties(task)["status"] == "completed"
+    assert properties(task)["source_id"] == properties(source)["id"]
+    assert source.read_bytes() == original
+    assert "Нет задач" in app.message("/tasks", 3).text
 
 
 def test_source_changed_before_confirmation_stops_schedule(tmp_path: Path) -> None:
