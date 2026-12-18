@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 
 from second_brain.digests import initialize_digests, send_digest
 from second_brain.occurrences import occurrences, selected
+from second_brain.task_conflicts import Notice, conflict_notice
 from second_brain.task_sync import synchronize
 from second_brain.task_versions import initialize_versions
 from second_brain.tasks import InvalidTask, Task, read_task
@@ -29,6 +30,9 @@ def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
             UNIQUE(bot_id,owner_id,task_id,occurrence,kind,at)
         )
     """)
+    db.execute(
+        "ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS deferred boolean NOT NULL DEFAULT false"
+    )
     db.execute("""
         CREATE TABLE IF NOT EXISTS task_calendars (
             bot_id bigint NOT NULL, owner_id bigint NOT NULL, task_id uuid NOT NULL,
@@ -171,7 +175,7 @@ def claim(
     with psycopg.connect(database) as db:
         result = db.execute(
             """UPDATE task_signals SET state='unknown',attempted_at=%s
-            WHERE id=%s AND bot_id=%s AND owner_id=%s AND version=%s AND state='pending'""",
+            WHERE id=%s AND bot_id=%s AND owner_id=%s AND version=%s AND state='pending' AND NOT deferred""",
             (now, signal.id, bot_id, owner_id, signal.version),
         )
         if result.rowcount != 1:
@@ -188,6 +192,34 @@ def finish(database: str, signal: Signal, state: str) -> None:
         db.execute("UPDATE task_signals SET state=%s WHERE id=%s", (state, signal.id))
 
 
+def claim_warning(
+    database: str,
+    vault: Path,
+    bot_id: int,
+    owner_id: int,
+    signal: Signal,
+    now: datetime,
+) -> Notice | None:
+    with psycopg.connect(database) as db:
+        db.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+            (str(signal.task_id),),
+        )
+        result = db.execute(
+            """UPDATE task_signals SET state='unknown',attempted_at=%s
+        WHERE id=%s AND bot_id=%s AND owner_id=%s AND version=%s AND state='pending' AND NOT deferred""",
+            (now, signal.id, bot_id, owner_id, signal.version),
+        )
+        if result.rowcount:
+            prompt = conflict_notice(
+                db, vault, (bot_id, owner_id, signal.task_id), signal.version
+            )
+            if not prompt:
+                db.rollback()
+            return prompt
+    return None
+
+
 async def send_due(
     bot: Bot, owner_id: int, vault: Path, database: str, now: datetime
 ) -> None:
@@ -197,6 +229,26 @@ async def send_due(
     await asyncio.to_thread(refresh_calendars, database, bot.id, owner_id, vault, now)
     await send_digest(bot, owner_id, vault, database, now, allowed)
     for signal in await asyncio.to_thread(due_signals, database, bot.id, owner_id, now):
+        if signal.kind == "conflict":
+            if (now - signal.at).total_seconds() >= 60:
+                continue
+            try:
+                warning = await asyncio.to_thread(
+                    claim_warning, database, vault, bot.id, owner_id, signal, now
+                )
+                if not warning:
+                    continue
+                await bot.send_message(
+                    owner_id, warning.text, reply_markup=warning.markup
+                )
+            except (OSError, TelegramNetworkError):
+                continue
+            except TelegramAPIError:
+                state = "rejected"
+            else:
+                state = "sent"
+            await asyncio.to_thread(finish, database, signal, state)
+            continue
         if signal.task_id not in allowed:
             continue
         task = await asyncio.to_thread(

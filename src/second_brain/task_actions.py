@@ -14,10 +14,11 @@ from second_brain.occurrences import change_occurrence, occurrence_key, selected
 from second_brain.preferences import read_preferences
 from second_brain.reminders import Signal, reconcile
 from second_brain.series import POLICIES, edit_series, series_choices
+from second_brain.task_conflicts import publish, versions
 from second_brain.task_files import documents
-from second_brain.task_versions import blocked, head, remember
+from second_brain.task_versions import blocked, head, remember, snapshot
 from second_brain.task_write import changed, replace_document
-from second_brain.tasks import Task, read_task, schedule
+from second_brain.tasks import Task, parse_task, read_task, schedule
 from second_brain.vault import document_directory
 
 
@@ -234,6 +235,43 @@ def apply_action(
         task = read_task(vault, Path(path))
         if task.id != task_id:
             raise OSError("Wrong task")
+        if ":choice:" in action:
+            if finished or text or cancel:
+                return None
+            key_task = (bot_id, owner_id, task.id)
+            current = head(db, key_task)
+            choice, _, fingerprint = action.partition(":")
+            if not current or current.conflict != fingerprint:
+                raise OSError("Stale conflict")
+            previous = snapshot(db, key_task, version)
+            if not previous:
+                raise OSError("Missing variant")
+            pair = versions(db, key_task, current, parse_task(task.path, previous))
+            if not pair or pair.fingerprint != fingerprint:
+                raise OSError("Changed versions")
+            merged = pair.merge(choice)
+            if not merged or (target and target != merged.version):
+                raise OSError("Unresolved choice")
+            if task.version == version:
+                if not clicked:
+                    db.execute(
+                        """UPDATE task_actions SET previous=%s,clicked=%s,target=%s WHERE token=%s""",
+                        (task.raw, now, merged.version, token),
+                    )
+                publish(vault, task, merged, explicit=True)
+            elif clicked and task.version == target:
+                with document_directory(vault, task.path) as directory:
+                    os.fsync(directory)
+                publish(vault, task, merged)
+            else:
+                raise OSError("Changed versions")
+            with db.transaction():
+                db.execute(
+                    """UPDATE task_heads SET conflict=NULL
+                WHERE bot_id=%s AND owner_id=%s AND task_id=%s""",
+                    key_task,
+                )
+                return finish_action(db, bot_id, owner_id, token, merged, now)
         if finished:
             return selected(task, occurrence, now)
         now = clicked or now

@@ -74,10 +74,17 @@ def test_divergent_versions_survive_restart_and_reordered_delivery(
     copyfile(peer, server)
     app.restart()
     app.tick("2026-10-06T01:00Z")
+    if base == "common":
+        assert server.read_bytes() == local.replace("сервер".encode(), "отчёт".encode())
+        copyfile(server, peer)
+        assert not app.tick("2026-10-06T01:01Z")
+        assert server.read_bytes() == peer.read_bytes()
+        report = app.message(f"/sync {task_id}", 4).text
+        for raw in (local, remote):
+            assert sha256(raw).hexdigest() in report
+        return
     assert "приостановлена" in app.messages[-1].text
-    assert ("нет общей версии" if base != "common" else "расходятся") in app.messages[
-        -1
-    ].text
+    assert "нет общей версии" in app.messages[-1].text
     assert server.read_bytes() == remote
     server.write_bytes(local)
     app.restart()

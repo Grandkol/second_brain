@@ -93,3 +93,54 @@ def replace_document(
                 os.unlink(temporary, dir_fd=directory)
                 raise
             os.fsync(directory)
+
+
+def property_blocks(task: Task) -> tuple[str, dict[str, str]]:
+    """Keep the original YAML of each property, including inline comments."""
+    prefix, header = task.raw.decode().replace("\r\n", "\n").split("\n", 1)
+    header = header.split("\n---\n", 1)[0] + "\n"
+    tree = YAML(typ="safe").compose(header)
+    if tree.flow_style or any(
+        key.start_mark.column or value.anchor for key, value in tree.value
+    ):
+        raise InvalidTask("Ambiguous header")
+    starts = [key.start_mark.index for key, _ in tree.value] + [len(header)]
+    blocks = {
+        key.value: header[starts[i] : starts[i + 1]]
+        for i, (key, _) in enumerate(tree.value)
+    }
+    if blocks.keys() != task.properties.keys():
+        raise InvalidTask("Unsupported keys")
+    return prefix + "\n" + header[: starts[0]], blocks
+
+
+def combine(incoming: Task, server: Task, fields: set[str], text: str) -> Task:
+    if not fields and text == incoming.text:
+        return incoming
+    try:
+        prefix, blocks = property_blocks(incoming)
+        _, source = property_blocks(server)
+        expected = incoming.properties.copy()
+        for name in sorted(fields):
+            if name in source:
+                blocks[name] = source[name]
+                expected[name] = server.properties[name]
+            else:
+                blocks.pop(name, None)
+                expected.pop(name, None)
+        document = prefix + "".join(blocks.values()) + "---\n" + text
+        if incoming.raw.split(b"\n", 1)[0].endswith(b"\r"):
+            document = document.replace("\n", "\r\n")
+        result = parse_task(incoming.path, document.encode())
+        if result.properties != expected or result.text != text:
+            raise InvalidTask("Unexpected changes")
+        return result
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        YAMLError,
+        OverflowError,
+        RecursionError,
+    ) as error:
+        raise InvalidTask("Invalid merge") from error

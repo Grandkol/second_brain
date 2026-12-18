@@ -9,6 +9,7 @@ import psycopg
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 
+from second_brain.task_conflicts import Notice, dispute, publish, versions
 from second_brain.task_files import documents, with_id
 from second_brain.task_versions import (
     Connection,
@@ -19,6 +20,7 @@ from second_brain.task_versions import (
     snapshot,
 )
 from second_brain.task_write import replace_document
+from second_brain.tasks import InvalidTask
 from second_brain.vault import read_document
 
 
@@ -48,7 +50,7 @@ def absent(
     path: Path,
     vault: Path,
     now: datetime,
-    warnings: list[str],
+    warnings: list[str | Notice],
 ) -> None:
     if not stable(db, owner, path, "missing", now):
         return
@@ -80,7 +82,7 @@ def absent(
         )
 
 
-def outage(database: str, owner: tuple[int, int], now: datetime) -> list[str]:
+def outage(database: str, owner: tuple[int, int], now: datetime) -> list[str | Notice]:
     with psycopg.connect(database) as db:
         result = db.execute(
             """INSERT INTO task_observations(bot_id,owner_id,path,version,since)
@@ -100,11 +102,11 @@ def outage(database: str, owner: tuple[int, int], now: datetime) -> list[str]:
 
 def scan(
     database: str, vault: Path, bot_id: int, owner_id: int, now: datetime
-) -> tuple[set[UUID], list[str]]:
+) -> tuple[set[UUID], list[str | Notice]]:
     from second_brain.reminders import reconcile
 
     owner = bot_id, owner_id
-    warnings: list[str] = []
+    warnings: list[str | Notice] = []
     allowed: set[UUID] = set()
     with psycopg.connect(database, autocommit=True) as db:
         db.execute(
@@ -191,6 +193,9 @@ def scan(
             if not task:
                 continue
             key = (*owner, task.id)
+            # Keep the received bytes even if a later replacement or transaction fails.
+            if not ready:
+                archive(db, key, task.raw)
             with db.transaction():
                 db.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
@@ -199,6 +204,36 @@ def scan(
                 current = head(db, key)
                 if current and blocked(current, task):
                     archive(db, key, task.raw)
+                    if ready and (
+                        not current.conflict or current.conflict.startswith("choice:")
+                    ):
+                        pair = versions(db, key, current, task)
+                        if pair and pair.fingerprint == current.conflict:
+                            continue
+                        if pair:
+                            try:
+                                merged = pair.merge()
+                                if merged is None:
+                                    if prompt := dispute(db, key, pair, now):
+                                        warnings.append(prompt)
+                                    continue
+                                if current.conflict:
+                                    continue
+                                publish(vault, task, merged)
+                            except (OSError, InvalidTask):
+                                if db.execute(
+                                    """UPDATE task_observations SET warning='merge'
+                                    WHERE bot_id=%s AND owner_id=%s AND path=%s AND warning IS NULL""",
+                                    (*owner, str(task.path)),
+                                ).rowcount:
+                                    warnings.append(
+                                        f"Не удалось объединить версии. Проверьте файл и права. /sync {task.id}"
+                                    )
+                                continue
+                            remember(db, key, merged, local_edit=True)
+                            reconcile(db, bot_id, owner_id, merged, now)
+                            allowed.add(task.id)
+                            continue
                     if current.conflict in (None, "deleted") and ready:
                         reason = (
                             "версии расходятся"
@@ -247,5 +282,10 @@ async def synchronize(
         warnings = await asyncio.to_thread(outage, database, (bot.id, owner_id), now)
     for warning in warnings:
         with suppress(TelegramAPIError, OSError):
-            await bot.send_message(owner_id, warning)
+            if isinstance(warning, Notice):
+                await bot.send_message(
+                    owner_id, warning.text, reply_markup=warning.markup
+                )
+            else:
+                await bot.send_message(owner_id, warning)
     return allowed
