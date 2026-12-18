@@ -62,6 +62,8 @@ if [ "$status" = FAIL ]; then
 fi
 check "PostgreSQL + pgvector" "Check the pinned pgvector image and the required ranking test." compose run --rm --no-deps -T client
 
+check "PostgreSQL + capture" "Check delivery and restart tests." compose run --rm --no-deps -T client .venv/bin/python -m pytest -v tests/integration/test_delivery.py
+
 if [ "$image_built" = yes ]; then
     blocked_by=
     check "Cleanup" "Follow docs/operations/check.md for $project." cleanup

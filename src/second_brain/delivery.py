@@ -1,0 +1,72 @@
+from datetime import datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import psycopg
+
+from second_brain.vault import save_note
+
+
+def initialize(database: str) -> None:
+    with psycopg.connect(database) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS telegram_captures (
+                bot_id bigint NOT NULL,
+                chat_id bigint NOT NULL,
+                message_id bigint NOT NULL,
+                note_id uuid NOT NULL UNIQUE,
+                created timestamptz NOT NULL,
+                pending_text text,
+                answered boolean NOT NULL DEFAULT false,
+                PRIMARY KEY (bot_id, chat_id, message_id),
+                CHECK (NOT answered OR pending_text IS NULL)
+            )
+        """)
+
+
+def capture_note(
+    database: str,
+    vault: Path,
+    key: tuple[int, int, int],
+    date: datetime,
+    text: str,
+) -> tuple[UUID, str | None]:
+    with psycopg.connect(database, autocommit=True) as db:
+        # Commit the original payload before any file operation.
+        db.execute(
+            """
+            INSERT INTO telegram_captures
+                (bot_id, chat_id, message_id, note_id, created, pending_text)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
+            """,
+            (*key, uuid4(), date, text),
+        )
+        with db.transaction():
+            row = db.execute(
+                """
+                SELECT note_id, created, pending_text FROM telegram_captures
+                WHERE bot_id = %s AND chat_id = %s AND message_id = %s
+                FOR UPDATE
+                """,
+                key,
+            ).fetchone()
+            if row is None:
+                raise psycopg.DatabaseError("Missing capture")
+            note_id, created, pending = row
+            if pending is None:
+                return note_id, None
+            name = save_note(vault, created, pending, note_id)
+            db.execute(
+                "UPDATE telegram_captures SET pending_text = NULL WHERE note_id = %s",
+                (note_id,),
+            )
+            return note_id, name
+
+
+def mark_answered(database: str, note_id: UUID) -> None:
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE telegram_captures SET answered = true WHERE note_id = %s",
+            (note_id,),
+        )

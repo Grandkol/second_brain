@@ -1,0 +1,161 @@
+import asyncio
+import logging
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.methods import SendMessage
+from aiogram.types import User
+
+from second_brain.bot import create_dispatcher, main
+from tests.test_capture import (
+    DATABASE,
+    OWNER,
+    TEXT,
+    TOKEN,
+    assert_saved_note,
+    bot_environment,
+    incoming,
+)
+
+
+async def deliver(
+    vault: Path,
+    message_id: int,
+    start: asyncio.Barrier | None = None,
+    *,
+    token: str = TOKEN,
+    owner: int = OWNER,
+    update_id: int = 1,
+) -> str:
+    bot = Bot(token)
+    dispatcher = create_dispatcher(owner, vault, DATABASE)
+    with patch.object(bot.session, "make_request") as api:
+        update = incoming(
+            message_id=message_id,
+            chat={"id": owner, "type": "private"},
+            **{"from": {"id": owner, "is_bot": False, "first_name": "Test"}},
+        ).model_copy(update={"update_id": update_id})
+        if start is not None:
+            await start.wait()
+        await dispatcher.feed_update(bot, update)
+        api.assert_awaited_once()
+        reply = api.await_args_list[0].args[1]
+    assert isinstance(reply, SendMessage)
+    assert reply.chat_id == owner
+    assert "secret-marker" not in reply.text
+    return reply.text
+
+
+def test_redelivery_keeps_one_original_file(tmp_path: Path) -> None:
+    first = asyncio.run(deliver(tmp_path, 101))
+    (note,) = tmp_path.rglob("*.md")
+    assert first == f"Сохранено на сервере\n{note.name}"
+    original = assert_saved_note(note, TEXT)
+    repeat = asyncio.run(deliver(tmp_path, 101, update_id=2))
+    assert list(tmp_path.rglob("*.md")) == [note]
+    assert note.read_bytes() == original
+    assert note.stem[-36:] in repeat
+
+
+def test_two_handlers_create_one_note(tmp_path: Path) -> None:
+    async def concurrent_delivery() -> list[str]:
+        start = asyncio.Barrier(2)
+        handlers = [deliver(tmp_path, 102, start) for _ in range(2)]
+        return await asyncio.gather(*handlers)
+
+    replies = asyncio.run(concurrent_delivery())
+    (note,) = tmp_path.rglob("*.md")
+    assert_saved_note(note, TEXT)
+    assert f"Сохранено на сервере\n{note.name}" in replies
+    assert all(note.stem[-36:] in reply for reply in replies)
+
+
+def redeliver(vault: Path, message_id: int) -> str:
+    return asyncio.run(deliver(vault, message_id))
+
+
+def test_equal_messages_survive_process_restart(tmp_path: Path) -> None:
+    ids = (103, 104)
+    for message_id in ids:
+        redeliver(tmp_path, message_id)
+    notes = {note: assert_saved_note(note, TEXT) for note in tmp_path.rglob("*.md")}
+    assert len(notes) == len(set(notes.values())) == 2
+    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
+        replies = [process.submit(redeliver, tmp_path, mid).result() for mid in ids]
+    assert {note: note.read_bytes() for note in tmp_path.rglob("*.md")} == notes
+    assert all(any(note.stem[-36:] in reply for reply in replies) for note in notes)
+
+
+def test_same_message_id_is_scoped_to_bot_and_chat(tmp_path: Path) -> None:
+    asyncio.run(deliver(tmp_path, 105))
+    asyncio.run(deliver(tmp_path, 105, token="987654:synthetic-token"))
+    asyncio.run(deliver(tmp_path, 105, owner=OWNER + 1))
+    assert len({assert_saved_note(note, TEXT) for note in tmp_path.rglob("*.md")}) == 3
+
+
+def test_repeats_respect_owner_changes(tmp_path: Path) -> None:
+    redeliver(tmp_path, 106)
+    (note,) = tmp_path.rglob("*.md")
+    original_name = note.name
+    note_id = note.stem[-36:]
+    edited = note.read_bytes().replace(TEXT.encode(), b"Edited")
+
+    def verify(expected: dict[Path, bytes]) -> None:
+        reply = redeliver(tmp_path, 106)
+        assert note_id in reply
+        assert original_name not in reply
+        assert {file: file.read_bytes() for file in tmp_path.rglob("*.md")} == expected
+
+    note.write_bytes(edited)
+    verify({note: edited})
+    note = note.rename(note.with_name("renamed.md"))
+    verify({note: edited})
+    note = note.rename(tmp_path / note.name)
+    verify({note: edited})
+    note.unlink()
+    verify({})
+
+
+def test_telegram_failure_at_startup_has_safe_diagnostics(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    env = bot_environment(tmp_path)
+    with (
+        patch.dict("os.environ", env, clear=True),
+        patch.object(AiohttpSession, "make_request", side_effect=OSError(TOKEN)) as api,
+    ):
+        with pytest.raises(SystemExit) as stopped:
+            main()
+        api.assert_awaited_once()
+    assert stopped.value.code
+    assert TOKEN not in str(stopped.value)
+    assert TOKEN not in caplog.text
+
+
+def test_polling_and_reply_failures_keep_secrets_out_of_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    env = bot_environment(tmp_path)
+    exchange = [
+        User(id=123456, is_bot=True, first_name="Test"),
+        OSError(f"getUpdates {TOKEN}"),
+        [incoming()],
+        OSError(f"sendMessage {TEXT}"),
+        asyncio.CancelledError(),
+    ]
+    with (
+        patch.dict("os.environ", env, clear=True),
+        patch.object(AiohttpSession, "make_request", side_effect=exchange) as api,
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            main()
+        assert isinstance(api.await_args_list[3].args[1], SendMessage)
+    assert len(list((tmp_path / "Inbox").glob("*.md"))) == 1
+    assert TOKEN not in caplog.text
+    assert "secret-marker" not in caplog.text

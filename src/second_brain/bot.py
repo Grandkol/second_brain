@@ -1,12 +1,15 @@
+import asyncio
 import logging
 import os
 import re
 from pathlib import Path
 
+import psycopg
 from aiogram import Bot, Dispatcher, loggers
 from aiogram.enums import ContentType
 from aiogram.types import Message
 
+from second_brain.delivery import capture_note, initialize, mark_answered
 from second_brain.vault import save_note
 
 NON_TEXT_INPUT = {
@@ -34,11 +37,15 @@ NON_TEXT_INPUT = {
 }
 
 
-def create_dispatcher(owner_id: int, vault: Path) -> Dispatcher:
+def create_dispatcher(
+    owner_id: int, vault: Path, database: str | None = None
+) -> Dispatcher:
+    if database is not None:
+        initialize(database)
     dispatcher = Dispatcher(disable_fsm=True)
 
     @dispatcher.message()
-    async def capture(message: Message) -> None:
+    async def capture(message: Message, bot: Bot) -> None:
         if (
             message.chat.type != "private"
             or message.from_user is None
@@ -72,13 +79,32 @@ def create_dispatcher(owner_id: int, vault: Path) -> Dispatcher:
             await message.answer("Пришлите текст заметки отдельно или после /note.")
             return
         try:
-            name = save_note(vault, message.date, text)
+            name: str | None
+            if database is None:
+                name = save_note(vault, message.date, text)
+            else:
+                key = (bot.id, message.chat.id, message.message_id)
+                note_id, name = await asyncio.to_thread(
+                    capture_note, database, vault, key, message.date, text
+                )
+        except psycopg.Error:
+            await message.answer(
+                "Не удалось проверить сохранение заметки. Проверьте подключение к базе данных."
+            )
+            return
         except OSError:
             await message.answer(
                 "Не удалось записать заметку. Проверьте доступ к хранилищу и папку Inbox."
             )
             return
-        await message.answer(f"Сохранено на сервере\n{name}")
+        if name is None:
+            await message.answer(
+                f"Заметка уже была сохранена на сервере. UUID {note_id}"
+            )
+        else:
+            await message.answer(f"Сохранено на сервере\n{name}")
+        if database is not None:
+            await asyncio.to_thread(mark_answered, database, note_id)
 
     return dispatcher
 
@@ -108,9 +134,17 @@ def main() -> None:
         or vault.resolve() != vault
     ):
         raise SystemExit("Укажите отдельный TEST_VAULT_PATH вне проекта.")
-    for logger in (loggers.dispatcher, loggers.event):
+    database = os.getenv("TEST_DATABASE_URL", "").strip()
+    if not database:
+        raise SystemExit("Укажите TEST_DATABASE_URL.")
+    for logger in (loggers.dispatcher, loggers.event, logging.getLogger("psycopg")):
         logger.addFilter(_safe_diagnostic)
-    dispatcher = create_dispatcher(int(owner), vault)
+    try:
+        dispatcher = create_dispatcher(int(owner), vault, database)
+    except psycopg.Error:
+        raise SystemExit(
+            "Проверьте TEST_DATABASE_URL и доступ к базе данных."
+        ) from None
     try:
         dispatcher.run_polling(Bot(token), handle_as_tasks=False)
     except Exception:  # noqa: BLE001 - prevent third-party exceptions leaking credentials

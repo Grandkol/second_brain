@@ -516,34 +516,32 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiogram" },
+    { name = "psycopg", extra = ["binary"] },
 ]
 
 [package.dev-dependencies]
 dev = [
     { name = "mypy" },
-    { name = "psycopg", extra = ["binary"] },
     { name = "pytest" },
     { name = "ruff" },
 ]
 integration = [
-    { name = "psycopg", extra = ["binary"] },
     { name = "pytest" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "aiogram", specifier = ">=3,<4" }]
+requires-dist = [
+    { name = "aiogram", specifier = ">=3,<4" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3,<4" },
+]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "mypy" },
-    { name = "psycopg", extras = ["binary"] },
     { name = "pytest" },
     { name = "ruff" },
 ]
-integration = [
-    { name = "psycopg", extras = ["binary"] },
-    { name = "pytest" },
-]
+integration = [{ name = "pytest" }]
 
 [[package]]
 name = "typing-extensions"

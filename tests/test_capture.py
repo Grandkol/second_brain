@@ -8,10 +8,11 @@ import pytest
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.methods import SendMessage
-from aiogram.types import Message, Update, User
+from aiogram.types import Message, Update
 
 from second_brain.bot import create_dispatcher, main
 
+DATABASE = "host=db dbname=postgres user=postgres password=test connect_timeout=5"
 TOKEN = "123456:synthetic-token"
 OWNER = 7845123456
 TEXT = "  Синтетическая запись 🔑\n\n- secret-marker  "
@@ -337,6 +338,7 @@ def bot_environment(tmp_path: Path) -> dict[str, str]:
         "TELEGRAM_BOT_TOKEN": TOKEN,
         "TELEGRAM_OWNER_ID": str(OWNER),
         "TEST_VAULT_PATH": str(tmp_path),
+        "TEST_DATABASE_URL": DATABASE,
     }
 
 
@@ -353,6 +355,8 @@ def bot_environment(tmp_path: Path) -> dict[str, str]:
         ("TEST_VAULT_PATH", "relative"),
         ("TEST_VAULT_PATH", str(Path.cwd())),
         ("TEST_VAULT_PATH", "/"),
+        ("TEST_DATABASE_URL", None),
+        ("TEST_DATABASE_URL", " "),
     ],
 )
 def test_invalid_settings_stop_before_telegram(
@@ -374,43 +378,3 @@ def test_invalid_settings_stop_before_telegram(
     for marker in (TOKEN, "secret-marker", str(OWNER)):
         assert marker not in str(stopped.value)
         assert marker not in caplog.text
-
-
-def test_telegram_failure_at_startup_has_safe_diagnostics(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    env = bot_environment(tmp_path)
-    with (
-        patch.dict("os.environ", env, clear=True),
-        patch.object(AiohttpSession, "make_request", side_effect=OSError(TOKEN)) as api,
-    ):
-        with pytest.raises(SystemExit) as stopped:
-            main()
-        api.assert_awaited_once()
-    assert stopped.value.code
-    assert TOKEN not in str(stopped.value)
-    assert TOKEN not in caplog.text
-
-
-def test_polling_and_reply_failures_keep_secrets_out_of_logs(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level(logging.DEBUG)
-    env = bot_environment(tmp_path)
-    exchange = [
-        User(id=123456, is_bot=True, first_name="Test"),
-        OSError(f"getUpdates {TOKEN}"),
-        [incoming()],
-        OSError(f"sendMessage {TEXT}"),
-        asyncio.CancelledError(),
-    ]
-    with (
-        patch.dict("os.environ", env, clear=True),
-        patch.object(AiohttpSession, "make_request", side_effect=exchange) as api,
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            main()
-        assert isinstance(api.await_args_list[3].args[1], SendMessage)
-    assert len(list((tmp_path / "Inbox").glob("*.md"))) == 1
-    assert TOKEN not in caplog.text
-    assert "secret-marker" not in caplog.text

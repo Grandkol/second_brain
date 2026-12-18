@@ -3,12 +3,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 
-def save_note(vault: Path, date: datetime, text: str) -> str:
+def save_note(
+    vault: Path, date: datetime, text: str, note_id: UUID | None = None
+) -> str:
     created = date.astimezone(UTC)
-    note_id = uuid4()
+    note_id = note_id or uuid4()
     name = f"{created:%Y%m%d-%H%M%S}-{note_id}.md"
     content = f"---\nid: {note_id}\ncreated: {created.isoformat()}\nsource: telegram\n---\n{text}"
     with _directory(vault) as root:
