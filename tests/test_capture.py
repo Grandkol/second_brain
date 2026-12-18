@@ -54,9 +54,15 @@ def assert_saved_note(note: Path, body: str) -> bytes:
 def test_plain_text_then_note_confirm_two_complete_files(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    assert_plain_text_then_note(tmp_path, caplog, None)
+
+
+def assert_plain_text_then_note(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, database: str | None
+) -> None:
     caplog.set_level(logging.DEBUG)
     bot = Bot(TOKEN)
-    dispatcher = create_dispatcher(OWNER, tmp_path)
+    dispatcher = create_dispatcher(OWNER, tmp_path, database)
     confirmed: dict[Path, bytes] = {}
     first = "Завтра позвонить"
     second = incoming(
@@ -150,6 +156,7 @@ def test_unverified_messages_leave_vault_unchanged_and_owner_can_still_write(
     other = {"id": OWNER + 1, "is_bot": False, "first_name": "Test"}
     rejected = [
         incoming(**{"from": other}),
+        incoming(chat={"id": OWNER + 1, "type": "private"}),
         incoming(text="/task secret-marker", **{"from": other}),
         incoming(text="/note", chat={"id": -1, "type": "group"}),
         incoming(**{"from": None}),

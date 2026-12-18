@@ -1,10 +1,17 @@
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 from uuid import UUID, uuid4
 
 import psycopg
 
 from second_brain.vault import save_note
+
+
+class MessageKey(NamedTuple):
+    bot_id: int
+    chat_id: int
+    message_id: int
 
 
 def initialize(database: str) -> None:
@@ -40,10 +47,16 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
 def capture_note(
     database: str,
     vault: Path,
-    key: tuple[int, int, int],
+    key: MessageKey,
     payload: tuple[datetime, str] | None,
 ) -> tuple[UUID, str | None]:
     with psycopg.connect(database, autocommit=True) as db:
+        # Session close releases the lock, including on failure. Hash collisions
+        # only serialize unrelated messages. The complete key identifies each row.
+        db.execute(
+            "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
+            (f"{key.bot_id}:{key.chat_id}:{key.message_id}",),
+        )
         resume = True
         if payload is not None:
             # Commit the original payload before any file operation.
@@ -57,26 +70,24 @@ def capture_note(
                 (*key, uuid4(), *payload),
             )
             resume = inserted.rowcount == 0
-        with db.transaction():
-            row = db.execute(
-                """
-                SELECT note_id, created, pending_text FROM telegram_captures
-                WHERE bot_id = %s AND chat_id = %s AND message_id = %s
-                FOR UPDATE
-                """,
-                key,
-            ).fetchone()
-            if row is None:
-                raise psycopg.DatabaseError("Missing capture")
-            note_id, created, pending = row
-            if pending is None:
-                return note_id, None
-            name = save_note(vault, created, pending, note_id, resume=resume)
-            db.execute(
-                "UPDATE telegram_captures SET pending_text = NULL WHERE note_id = %s",
-                (note_id,),
-            )
-            return note_id, name
+        row = db.execute(
+            """
+            SELECT note_id, created, pending_text FROM telegram_captures
+            WHERE bot_id = %s AND chat_id = %s AND message_id = %s
+            """,
+            key,
+        ).fetchone()
+        if row is None:
+            raise psycopg.DatabaseError("Missing capture")
+        note_id, created, pending = row
+        if pending is None:
+            return note_id, None
+        name = save_note(vault, created, pending, note_id, resume=resume)
+        db.execute(
+            "UPDATE telegram_captures SET pending_text = NULL WHERE note_id = %s",
+            (note_id,),
+        )
+        return note_id, name
 
 
 def mark_answered(database: str, note_id: UUID) -> None:

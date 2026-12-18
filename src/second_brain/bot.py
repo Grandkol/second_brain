@@ -2,17 +2,25 @@ import asyncio
 import logging
 import os
 import re
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
+from typing import Never
 
 import psycopg
 from aiogram import Bot, Dispatcher, loggers
 from aiogram.enums import ContentType
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.types import Message
 
-from second_brain.delivery import capture_note, initialize, mark_answered, unanswered
-from second_brain.vault import AmbiguousNote, save_note
+from second_brain.delivery import (
+    MessageKey,
+    capture_note,
+    initialize,
+    mark_answered,
+    unanswered,
+)
+from second_brain.vault import AmbiguousNote, WriteFailure, save_note
 
 NON_TEXT_INPUT = {
     ContentType.ANIMATION,
@@ -37,6 +45,10 @@ NON_TEXT_INPUT = {
     ContentType.VOICE,
     ContentType.WIDGET,
 }
+
+
+class RegistrationError(Exception):
+    pass
 
 
 def create_dispatcher(
@@ -86,7 +98,10 @@ def create_dispatcher(
     @dispatcher.startup()
     async def recover(bot: Bot) -> None:
         if database is not None:
-            ids = await asyncio.to_thread(unanswered, database, bot.id, owner_id)
+            try:
+                ids = await asyncio.to_thread(unanswered, database, bot.id, owner_id)
+            except (psycopg.Error, OSError):
+                await registration_failed(bot)
             for message_id in ids:
                 await deliver(bot, message_id, None)
 
@@ -94,22 +109,19 @@ def create_dispatcher(
         bot: Bot, message_id: int, payload: tuple[datetime, str] | None
     ) -> None:
         try:
-            name: str | None
             if database is None:
                 assert payload is not None
                 name = save_note(vault, *payload)
-            else:
-                key = (bot.id, owner_id, message_id)
-                note_id, name = await asyncio.to_thread(
+                await bot.send_message(owner_id, f"Сохранено на сервере\n{name}")
+                return
+
+            key = MessageKey(bot.id, owner_id, message_id)
+            try:
+                note_id, result = await asyncio.to_thread(
                     capture_note, database, vault, key, payload
                 )
-        except psycopg.Error:
-            await bot.send_message(
-                owner_id,
-                "Не удалось проверить сохранение заметки. Проверьте подключение к базе данных. "
-                "Сохраните исходное сообщение до проверки.",
-            )
-            raise
+            except (psycopg.Error, OSError):
+                await registration_failed(bot)
         except AmbiguousNote as error:
             await bot.send_message(
                 owner_id,
@@ -118,34 +130,39 @@ def create_dispatcher(
                 "Не переходите по символическим ссылкам.",
             )
             return
-        except FileExistsError:
-            await bot.send_message(
-                owner_id,
-                "Конфликт имён в Inbox. Сравните версии на сервере, включая скрытый "
-                "файл .conflict. Не переходите по символическим ссылкам.",
-            )
+        except WriteFailure as failure:
+            if isinstance(failure.error, FileExistsError):
+                advice = (
+                    "Конфликт имён в Inbox. Сравните версии на сервере, включая скрытый "
+                    "файл .conflict. Не переходите по символическим ссылкам."
+                )
+            elif isinstance(failure.error, PermissionError):
+                advice = (
+                    "Доступ запрещён. Проверьте права бота на хранилище и папку Inbox."
+                )
+            else:
+                advice = (
+                    "Не удалось подтвердить запись. Проверьте доступность хранилища, "
+                    "свободное место и содержимое Inbox. Затем перезапустите бота."
+                )
+            await bot.send_message(owner_id, advice)
             return
-        except PermissionError:
-            await bot.send_message(
-                owner_id,
-                "Доступ запрещён. Проверьте права бота на хранилище и папку Inbox.",
-            )
-            return
-        except OSError:
-            await bot.send_message(
-                owner_id,
-                "Не удалось подтвердить запись. Проверьте доступность хранилища, "
-                "свободное место и содержимое Inbox. Затем перезапустите бота.",
-            )
-            return
-        if name is None:
+        if result is None:
             await bot.send_message(
                 owner_id, f"Заметка уже была сохранена на сервере. UUID {note_id}"
             )
         else:
-            await bot.send_message(owner_id, f"Сохранено на сервере\n{name}")
-        if database is not None:
-            await asyncio.to_thread(mark_answered, database, note_id)
+            await bot.send_message(owner_id, f"Сохранено на сервере\n{result}")
+        await asyncio.to_thread(mark_answered, database, note_id)
+
+    async def registration_failed(bot: Bot) -> Never:
+        with suppress(TelegramAPIError, OSError):
+            await bot.send_message(
+                owner_id,
+                "Не удалось проверить сохранение заметки. Проверьте сервер и подключение "
+                "к базе данных. Сохраните исходное сообщение до проверки.",
+            )
+        raise RegistrationError from None
 
     return dispatcher
 
@@ -202,9 +219,9 @@ def main() -> None:
     try:
         dispatcher = create_dispatcher(int(owner), vault, database)
         asyncio.run(_poll(Bot(token), dispatcher))
-    except psycopg.Error:
+    except (psycopg.Error, RegistrationError):
         raise SystemExit(
-            "Проверьте TEST_DATABASE_URL и доступ к базе данных."
+            "Проверьте сервер, TEST_DATABASE_URL и доступ к базе данных."
         ) from None
     except Exception:  # noqa: BLE001 - prevent third-party exceptions leaking credentials
         raise SystemExit(

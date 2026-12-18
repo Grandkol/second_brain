@@ -1,11 +1,16 @@
 import os
 import stat
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID, uuid4
+
+
+class WriteFailure(Exception):
+    def __init__(self, error: OSError) -> None:
+        self.error = error
 
 
 class AmbiguousNote(Exception):
@@ -25,26 +30,70 @@ def save_note(
     note_id = note_id or uuid4()
     name = f"{created:%Y%m%d-%H%M%S}-{note_id}.md"
     content = f"---\nid: {note_id}\ncreated: {created.isoformat()}\nsource: telegram\n---\n{text}"
-    with _inbox(vault) as (root, inbox):
-        if resume and _published(root, inbox, name, note_id, content.encode()):
+    try:
+        _write(vault, name, note_id, content, resume)
+    except OSError as error:
+        raise WriteFailure(error) from error
+    return name
+
+
+def _write(vault: Path, name: str, note_id: UUID, content: str, resume: bool) -> None:
+    with _inbox(vault, create=True) as (root, inbox):
+
+        def confirm_existing() -> bool:
+            if not _published(root, inbox, name, note_id, content.encode()):
+                return False
             os.fsync(inbox)
-            return name
+            _verify_inbox(vault, root, inbox)
+            return True
+
+        if resume and confirm_existing():
+            return
         # An unnamed inode cannot be synced before its contents are complete.
         fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=inbox)
         with os.fdopen(fd, "w", encoding="utf-8") as note:
             note.write(content)
             note.flush()
             os.fsync(fd)
-            source = f"/proc/self/fd/{fd}"
             try:
-                os.link(source, name, dst_dir_fd=inbox)
+                _publish(vault, root, inbox, fd, name)
             except FileExistsError:
-                # The same operation may be retried. Never replace either version.
-                os.link(source, f".{name}.conflict", dst_dir_fd=inbox)
-                os.fsync(inbox)
+                # A lost database session can let another writer finish first.
+                with suppress(AmbiguousNote):
+                    if confirm_existing():
+                        return
+                # Preserve both versions when the collision is ambiguous.
+                _publish(vault, root, inbox, fd, f".{name}.conflict")
                 raise
+
+
+def _verify_inbox(vault: Path, root: int, inbox: int) -> None:
+    with _inbox(vault, create=False) as (current_root, current_inbox):
+        if not os.path.sameopenfile(root, current_root) or not os.path.sameopenfile(
+            inbox, current_inbox
+        ):
+            raise OSError("Vault directory changed")
+
+
+def _publish(vault: Path, root: int, inbox: int, fd: int, name: str) -> None:
+    _verify_inbox(vault, root, inbox)
+    os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=inbox)
+    try:
         os.fsync(inbox)
-    return name
+    finally:
+        try:
+            _verify_inbox(vault, root, inbox)
+        except OSError:
+            # Remove only our link if the open directory left the Vault.
+            entry = os.stat(name, dir_fd=inbox, follow_symlinks=False)
+            if os.path.samestat(entry, os.fstat(fd)):
+                os.unlink(name, dir_fd=inbox)
+                os.fsync(inbox)
+            raise
+    if not os.path.samestat(
+        os.stat(name, dir_fd=inbox, follow_symlinks=False), os.fstat(fd)
+    ):
+        raise OSError("Published file changed")
 
 
 def _published(
@@ -98,19 +147,20 @@ def _contains_uuid(note: BinaryIO, marker: bytes) -> bool:
 
 
 @contextmanager
-def _inbox(vault: Path) -> Iterator[tuple[int, int]]:
+def _inbox(vault: Path, *, create: bool) -> Iterator[tuple[int, int]]:
     if not vault.is_absolute() or len(vault.parts) < 2 or ".." in vault.parts:
         raise OSError("Unsafe Vault path")
     with ExitStack() as stack:
         root = stack.enter_context(_directory(vault.anchor))
         for component in vault.parts[1:]:
             root = stack.enter_context(_directory(component, root))
-        try:
-            os.mkdir("Inbox", 0o700, dir_fd=root)
-        except FileExistsError:
-            pass
-        with _directory("Inbox", root) as inbox:
+        if create:
+            try:
+                os.mkdir("Inbox", 0o700, dir_fd=root)
+            except FileExistsError:
+                pass
             os.fsync(root)
+        with _directory("Inbox", root) as inbox:
             yield root, inbox
 
 

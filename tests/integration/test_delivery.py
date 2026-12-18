@@ -1,10 +1,12 @@
 import asyncio
 import logging
+import os
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
 from unittest.mock import patch
 
+import psycopg
 import pytest
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -159,3 +161,38 @@ def test_polling_and_reply_failures_keep_secrets_out_of_logs(
     assert len(list((tmp_path / "Inbox").glob("*.md"))) == 1
     assert TOKEN not in caplog.text
     assert "secret-marker" not in caplog.text
+
+
+def test_concurrent_retry_completes_interrupted_publication(tmp_path: Path) -> None:
+    inbox = tmp_path / "Inbox"
+    fsync = os.fsync
+    published: list[os.stat_result] = []
+
+    def interrupt(fd: int) -> None:
+        fsync(fd)
+        if not os.path.samestat(os.fstat(fd), inbox.stat()):
+            return
+        (note,) = inbox.iterdir()
+        if not published:
+            published.append(note.stat())
+            raise asyncio.CancelledError
+        # Simulate the server expiring idle transactions during slow disk I/O.
+        with psycopg.connect(DATABASE) as db:
+            db.execute(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND state = 'idle in transaction'"
+            )
+
+    async def concurrent_delivery() -> list[str | BaseException]:
+        start = asyncio.Barrier(2)
+        handlers = [deliver(tmp_path, 107, start) for _ in range(2)]
+        return await asyncio.gather(*handlers, return_exceptions=True)
+
+    with patch("os.fsync", interrupt):
+        results = asyncio.run(concurrent_delivery())
+
+    (note,) = inbox.iterdir()
+    assert os.path.samestat(note.stat(), published[0])
+    assert_saved_note(note, TEXT)
+    assert sum(isinstance(item, asyncio.CancelledError) for item in results) == 1
+    assert f"Сохранено на сервере\n{note.name}" in results

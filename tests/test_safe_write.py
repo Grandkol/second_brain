@@ -8,6 +8,7 @@ import pytest
 from aiogram import Bot
 
 from second_brain.bot import create_dispatcher
+from tests.disk import fail_directory_sync
 from tests.test_capture import (
     OWNER,
     TEXT,
@@ -83,14 +84,7 @@ def test_failed_directory_sync_never_confirms_durability(
 ) -> None:
     inbox = tmp_path / "Inbox"
     target = tmp_path if directory == "vault" else inbox
-    fsync = os.fsync
-
-    def interrupt(fd: int) -> None:
-        if os.path.samestat(os.fstat(fd), target.stat()):
-            raise OSError("directory-marker")
-        fsync(fd)
-
-    with patch("os.fsync", interrupt):
+    with fail_directory_sync(target, OSError("directory-marker")):
         reply = assert_rejection(incoming(), tmp_path, caplog, "directory-marker")
     assert "Проверьте" in reply
     if directory == "vault":
@@ -145,3 +139,40 @@ def test_permission_denied_has_safe_advice_and_no_fallback(
     assert "прав" in reply and "Проверьте" in reply
     assert list(tmp_path.iterdir()) == [vault]
     assert not list(vault.iterdir())
+
+
+@pytest.mark.parametrize("stage", ["before-link", "link", "conflict", "replaced"])
+def test_directory_move_during_save_never_leaves_external_note(
+    stage: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    vault = tmp_path / "parent" / "vault"
+    inbox = vault / "Inbox"
+    inbox.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    link, fsync = os.link, os.fsync
+
+    def move(folder: Path) -> None:
+        folder.rename(outside)
+        folder.symlink_to(outside, target_is_directory=True)
+
+    def sync(fd: int) -> None:
+        fsync(fd)
+        if stage == "before-link" and stat.S_ISREG(os.fstat(fd).st_mode):
+            move(vault.parent)
+
+    def publish(src: str, dst: str, *, dst_dir_fd: int) -> None:
+        assert stage != "before-link"
+        if stage == "conflict" and dst.endswith(".md"):
+            (inbox / dst).write_bytes(b"original")
+        else:
+            move(inbox)
+        link(src, dst, dst_dir_fd=dst_dir_fd)
+        if stage == "replaced":
+            (outside / dst).unlink()
+            (outside / dst).write_bytes(b"original")
+
+    with patch("os.fsync", sync), patch("os.link", publish):
+        assert_rejection(incoming(), vault, caplog, str(tmp_path))
+    assert outside.exists()
+    expected = [b"original"] if stage in ("conflict", "replaced") else []
+    assert [p.read_bytes() for p in outside.rglob("*") if p.is_file()] == expected
