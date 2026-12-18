@@ -25,9 +25,15 @@ def create_dispatcher(owner_id: int, vault: Path) -> Dispatcher:
         if (
             not text
             or not text.strip()
-            or text.lstrip().startswith("/")
             or message.forward_origin
             or message.forward_date
+        ):
+            return
+        if any(
+            entity.type == "bot_command" and entity.offset == 0
+            for entity in message.entities or ()
+        ) or re.fullmatch(
+            r"/\w{1,32}(?:@\w{1,32})?", text.split(maxsplit=1)[0], re.ASCII
         ):
             return
         try:

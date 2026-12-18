@@ -33,8 +33,13 @@ def incoming(event: str = "message", /, **fields: object) -> Update:
     )
 
 
+@pytest.mark.parametrize(
+    "text",
+    [TEXT, "/ — знак деления", "  // текст комментария", "/home/user/projects"],
+    ids=["multiline", "division", "comment", "path"],
+)
 def test_owner_receives_filename_after_complete_write(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    text: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
     bot = Bot(TOKEN)
@@ -49,7 +54,7 @@ def test_owner_receives_filename_after_complete_write(
         note_id = UUID(content.splitlines()[1].removeprefix("id: "))
         assert content == (
             f"---\nid: {note_id}\ncreated: 2024-01-01T00:00:00+00:00\n"
-            f"source: telegram\n---\n{TEXT}"
+            f"source: telegram\n---\n{text}"
         )
         assert note.name == f"20240101-000000-{note_id}.md"
         return Message.model_validate(
@@ -62,7 +67,7 @@ def test_owner_receives_filename_after_complete_write(
         )
 
     with patch.object(bot.session, "make_request", side_effect=intercept) as api:
-        asyncio.run(dispatcher.feed_update(bot, incoming()))
+        asyncio.run(dispatcher.feed_update(bot, incoming(text=text)))
         api.assert_awaited_once()
     assert len(list(tmp_path.rglob("*.md"))) == 1
     assert "secret-marker" not in caplog.text
@@ -103,11 +108,16 @@ def test_unverified_messages_leave_vault_unchanged_and_owner_can_still_write(
 def test_only_new_plain_text_is_captured(tmp_path: Path) -> None:
     bot = Bot(TOKEN)
     dispatcher = create_dispatcher(OWNER, tmp_path)
-    with patch.object(bot.session, "make_request"):
+    with patch.object(bot.session, "make_request") as api:
         for update in (
             incoming(text="  \n "),
             incoming(text="/note example"),
             incoming(text="/private_on"),
+            incoming(text="/help@test_bot example"),
+            incoming(
+                text="/help!",
+                entities=[{"type": "bot_command", "offset": 0, "length": 5}],
+            ),
             incoming(
                 forward_origin={
                     "type": "hidden_user",
@@ -123,6 +133,7 @@ def test_only_new_plain_text_is_captured(tmp_path: Path) -> None:
             incoming("edited_message", edit_date=1704067300),
         ):
             asyncio.run(dispatcher.feed_update(bot, update))
+        api.assert_not_awaited()
     assert not list(tmp_path.iterdir())
 
 
@@ -154,6 +165,14 @@ def test_unavailable_vault_does_not_confirm_or_leak_data(
         assert marker not in reply.text
 
 
+def bot_environment(tmp_path: Path) -> dict[str, str]:
+    return {
+        "TELEGRAM_BOT_TOKEN": TOKEN,
+        "TELEGRAM_OWNER_ID": str(OWNER),
+        "TEST_VAULT_PATH": str(tmp_path),
+    }
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
@@ -172,12 +191,7 @@ def test_unavailable_vault_does_not_confirm_or_leak_data(
 def test_invalid_settings_stop_before_telegram(
     key: str, value: str | None, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-
-    env = {
-        "TELEGRAM_BOT_TOKEN": TOKEN,
-        "TELEGRAM_OWNER_ID": str(OWNER),
-        "TEST_VAULT_PATH": str(tmp_path),
-    }
+    env = bot_environment(tmp_path)
     if value is None:
         del env[key]
     else:
@@ -198,11 +212,7 @@ def test_invalid_settings_stop_before_telegram(
 def test_telegram_failure_at_startup_has_safe_diagnostics(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    env = {
-        "TELEGRAM_BOT_TOKEN": TOKEN,
-        "TELEGRAM_OWNER_ID": str(OWNER),
-        "TEST_VAULT_PATH": str(tmp_path),
-    }
+    env = bot_environment(tmp_path)
     with (
         patch.dict("os.environ", env, clear=True),
         patch.object(AiohttpSession, "make_request", side_effect=OSError(TOKEN)) as api,
@@ -219,11 +229,7 @@ def test_polling_and_reply_failures_keep_secrets_out_of_logs(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    env = {
-        "TELEGRAM_BOT_TOKEN": TOKEN,
-        "TELEGRAM_OWNER_ID": str(OWNER),
-        "TEST_VAULT_PATH": str(tmp_path),
-    }
+    env = bot_environment(tmp_path)
     exchange = [
         User(id=123456, is_bot=True, first_name="Test"),
         OSError(f"getUpdates {TOKEN}"),
