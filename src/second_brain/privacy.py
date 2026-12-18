@@ -1,0 +1,165 @@
+import os
+from pathlib import Path
+from uuid import UUID
+
+import psycopg
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+
+from second_brain.vault import document_directory, read_document
+
+
+def initialize_privacy(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS capture_privacy (
+            bot_id bigint NOT NULL, owner_id bigint NOT NULL,
+            last_command bigint NOT NULL DEFAULT 0,
+            enabled boolean NOT NULL DEFAULT false,
+            once boolean NOT NULL DEFAULT false,
+            PRIMARY KEY(bot_id,owner_id)
+        )
+    """)
+
+
+def privacy_mode(
+    db: psycopg.Connection[tuple[object, ...]], bot_id: int, owner_id: int
+) -> tuple[bool, bool]:
+    db.execute(
+        """INSERT INTO capture_privacy(bot_id,owner_id) VALUES (%s,%s)
+           ON CONFLICT DO NOTHING""",
+        (bot_id, owner_id),
+    )
+    row = db.execute(
+        """SELECT enabled,once FROM capture_privacy
+           WHERE bot_id=%s AND owner_id=%s FOR UPDATE""",
+        (bot_id, owner_id),
+    ).fetchone()
+    if not row:
+        raise psycopg.DatabaseError("Missing privacy settings")
+    return bool(row[0]), bool(row[1])
+
+
+def privacy_command(
+    database: str, bot_id: int, owner_id: int, message_id: int, command: str
+) -> str:
+    with psycopg.connect(database) as db:
+        enabled, once = privacy_mode(db, bot_id, owner_id)
+        db.execute(
+            """UPDATE capture_privacy SET last_command=%s,enabled=%s,once=%s
+               WHERE bot_id=%s AND owner_id=%s AND last_command < %s""",
+            (
+                message_id,
+                enabled if command == "/save_private" else command == "/private_on",
+                once or command == "/save_private",
+                bot_id,
+                owner_id,
+                message_id,
+            ),
+        )
+        enabled, once = privacy_mode(db, bot_id, owner_id)
+    status = (
+        "🔒 Приватный режим включён. Для выхода отправьте /private_off."
+        if enabled
+        else "Приватный режим выключен."
+    )
+    return status + (" 🔒 Следующий материал будет приватным." if once else "")
+
+
+def open_folder(vault: Path, folder: Path) -> bool:
+    for parent in (folder, *folder.parents):
+        with document_directory(vault, parent / "marker.md") as directory:
+            try:
+                os.stat(".private", dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            return False
+    return True
+
+
+def open_sources(vault: Path, sources: set[UUID]) -> bool:
+    def fail(error: OSError) -> None:
+        raise error
+
+    documents: dict[UUID, tuple[Path, dict[str, object]]] = {}
+    for root, dirs, files in vault.walk(on_error=fail):
+        if any((root / name).is_symlink() for name in dirs + files):
+            return False
+        for name in files:
+            path = (root / name).relative_to(vault)
+            if path.suffix.lower() != ".md":
+                continue
+            raw = read_document(vault, path).decode("utf-8-sig").replace("\r\n", "\n")
+            if not raw.startswith("---\n"):
+                continue
+            header, _ = raw[4:].split("\n---\n", 1)
+            fields = YAML(typ="safe").load(header)
+            if not isinstance(fields, dict) or "id" not in fields:
+                continue
+            identifier = UUID(str(fields["id"]))
+            if identifier in documents:
+                return False
+            documents[identifier] = path, fields
+
+    for source in sources:
+        seen: set[UUID] = set()
+        while source not in seen:
+            seen.add(source)
+            path, fields = documents[source]
+            if fields.get("private", False) is not False or not open_folder(
+                vault, path.parent
+            ):
+                return False
+            if "source_id" not in fields:
+                if "source_link" in fields:
+                    return False
+                break
+            source = UUID(str(fields["source_id"]))
+        else:
+            return False
+    return True
+
+
+def shareable(
+    db: psycopg.Connection[tuple[object, ...]],
+    vault: Path,
+    bot_id: int,
+    owner_id: int,
+    reply_to: int | None,
+) -> bool:
+    row = db.execute(
+        "SELECT enabled FROM capture_privacy WHERE bot_id=%s AND owner_id=%s",
+        (bot_id, owner_id),
+    ).fetchone()
+    if not row or row[0] is not False:
+        return False
+
+    sources: set[UUID] = set()
+    while reply_to is not None:
+        row = db.execute(
+            """SELECT note_id,source_id,reply_to FROM telegram_captures
+            WHERE bot_id=%s AND chat_id=%s AND message_id=%s
+              AND pending_text IS NULL AND NOT private""",
+            (bot_id, owner_id, reply_to),
+        ).fetchone()
+        if not row or row[0] in sources or not isinstance(row[0], UUID):
+            return False
+        sources.add(row[0])
+        if isinstance(row[1], UUID):
+            sources.add(row[1])
+        reply_to = int(str(row[2])) if row[2] is not None else None
+    try:
+        try:
+            inbox_open = open_folder(vault, Path("Inbox"))
+        except FileNotFoundError:
+            inbox_open = open_folder(vault, Path("."))
+        return inbox_open and (not sources or open_sources(vault, sources))
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        YAMLError,
+        RecursionError,
+        OverflowError,
+    ):
+        return False

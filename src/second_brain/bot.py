@@ -35,6 +35,8 @@ from second_brain.delivery import (
 from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
 from second_brain.preferences import preferences, settings
+from second_brain.privacy import privacy_command
+from second_brain.recognition import Fast
 from second_brain.reminders import send_due
 from second_brain.series import series_hint
 from second_brain.task_actions import (
@@ -98,6 +100,7 @@ def create_dispatcher(
     *,
     clock: Clock = utc_now,
     zone: str = DEFAULT_ZONE,
+    fast: Fast | None = None,
 ) -> Dispatcher:
     if database is not None:
         initialize(database)
@@ -124,6 +127,24 @@ def create_dispatcher(
             return
         text = message.text
         if text is None:
+            return
+        if database and text.rstrip() in (
+            "/private_on",
+            "/private_off",
+            "/save_private",
+        ):
+            try:
+                status = await asyncio.to_thread(
+                    privacy_command,
+                    database,
+                    bot.id,
+                    owner_id,
+                    message.message_id,
+                    text.rstrip(),
+                )
+            except psycopg.Error:
+                await registration_failed(bot)
+            await message.answer(status)
             return
         if database and re.match(r"/settings(?:\s|$)", text):
             answer = await asyncio.to_thread(
@@ -210,7 +231,16 @@ def create_dispatcher(
         await deliver(
             bot,
             message.message_id,
-            Capture(message.date, text, kind, zone, command is None),
+            Capture(
+                message.date,
+                text,
+                kind,
+                zone,
+                command is None,
+                message.reply_to_message.message_id
+                if message.reply_to_message
+                else None,
+            ),
         )
 
     @dispatcher.callback_query()
@@ -347,6 +377,7 @@ def create_dispatcher(
                     token,
                     correction,
                     choice,
+                    fast,
                 )
                 if outcome is None:
                     return
@@ -378,7 +409,9 @@ def create_dispatcher(
                         mark_prompt, database, outcome, reply.message_id
                     )
                     return
-                note_id, kind, result, properties, source_id, source_name = outcome
+                note_id, kind, result, properties, source_id, source_name, notice = (
+                    outcome
+                )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
         except PartialPublication as partial:
@@ -414,12 +447,13 @@ def create_dispatcher(
                 )
             await bot.send_message(owner_id, advice)
             return
+        lock = "🔒 " if properties.get("private") else ""
         if result is None:
             label = "Задача" if kind == "task" else "Заметка"
             answer = f"{label} уже была сохранена на сервере. UUID {note_id}"
             if source_id:
                 answer += f"\nЗаметка уже была сохранена на сервере. UUID {source_id}"
-            await bot.send_message(owner_id, answer)
+            await bot.send_message(owner_id, lock + notice + answer)
         else:
             markup = None
             if kind == "task":
@@ -432,7 +466,9 @@ def create_dispatcher(
             answer = confirmation(kind, result, properties)
             if source_name:
                 answer += "\n" + confirmation("note", source_name, {})
-            await bot.send_message(owner_id, answer, reply_markup=markup)
+            await bot.send_message(
+                owner_id, lock + notice + answer, reply_markup=markup
+            )
         await asyncio.to_thread(mark_answered, database, note_id)
 
     async def registration_failed(bot: Bot) -> Never:
