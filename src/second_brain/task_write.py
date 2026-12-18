@@ -1,5 +1,7 @@
+import ctypes
 import json
 import os
+import stat
 from pathlib import Path
 from uuid import uuid4
 
@@ -55,6 +57,30 @@ def changed(task: Task, changes: dict[str, object]) -> Task:
         raise InvalidTask("Invalid update") from error
 
 
+def exchange(directory: int, left: str, right: str) -> None:
+    # Linux renameat2(RENAME_EXCHANGE) leaves the displaced inode accessible.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "renameat2") or libc.renameat2(
+        directory, os.fsencode(left), directory, os.fsencode(right), 2
+    ):
+        raise OSError(ctypes.get_errno(), "Atomic exchange unavailable")
+
+
+def matches(directory: int, name: str, expected: bytes, fd: int | None = None) -> bool:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        with os.fdopen(os.open(name, flags, dir_fd=directory), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            return (
+                stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1
+                and (fd is None or os.path.sameopenfile(stream.fileno(), fd))
+                and stream.read() == expected
+            )
+    except OSError:
+        return False
+
+
 def replace_document(
     vault: Path, path: Path, expected: bytes | None, updated: bytes
 ) -> None:
@@ -88,10 +114,20 @@ def replace_document(
                         or read_document(vault, path) != expected
                     ):
                         raise OSError("Document changed")
-                os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+                exchange(directory, temporary, name)
             except BaseException:
                 os.unlink(temporary, dir_fd=directory)
                 raise
+            if not matches(directory, temporary, expected):
+                # If yet another editor won, retain its version and the displaced
+                # document. Never unlink the unknown contents of either path.
+                if matches(directory, name, updated, fd):
+                    exchange(directory, temporary, name)
+                    if matches(directory, temporary, updated, fd):
+                        os.unlink(temporary, dir_fd=directory)
+                os.fsync(directory)
+                raise OSError("Concurrent editor")
+            os.unlink(temporary, dir_fd=directory)
             os.fsync(directory)
 
 

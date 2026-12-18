@@ -1,11 +1,13 @@
 import os
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
 import psycopg
-from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
+from second_brain.task_versions import head
+from second_brain.tasks import frontmatter
 from second_brain.vault import WriteFailure, document_directory, read_document
 
 
@@ -76,11 +78,16 @@ def open_folder(vault: Path, folder: Path) -> bool:
     return True
 
 
-def open_sources(vault: Path, sources: set[UUID]) -> bool:
+def open_sources(
+    vault: Path,
+    sources: set[UUID],
+    db: psycopg.Connection[tuple[object, ...]],
+    owner: tuple[int, int],
+) -> bool:
     def fail(error: OSError) -> None:
         raise error
 
-    documents: dict[UUID, tuple[Path, dict[str, object]]] = {}
+    documents: dict[UUID, tuple[Path, dict[str, object], str]] = {}
     for root, dirs, files in vault.walk(on_error=fail):
         if any((root / name).is_symlink() for name in dirs + files):
             return False
@@ -88,23 +95,27 @@ def open_sources(vault: Path, sources: set[UUID]) -> bool:
             path = (root / name).relative_to(vault)
             if path.suffix.lower() != ".md":
                 continue
-            raw = read_document(vault, path).decode("utf-8-sig").replace("\r\n", "\n")
-            if not raw.startswith("---\n"):
+            raw = read_document(vault, path)
+            if not raw.removeprefix(b"\xef\xbb\xbf").startswith((b"---\n", b"---\r\n")):
                 continue
-            header, _ = raw[4:].split("\n---\n", 1)
-            fields = YAML(typ="safe").load(header)
+            fields, _ = frontmatter(raw)
             if not isinstance(fields, dict) or "id" not in fields:
                 continue
             identifier = UUID(str(fields["id"]))
             if identifier in documents:
                 return False
-            documents[identifier] = path, fields
+            documents[identifier] = path, fields, sha256(raw).hexdigest()
 
     for source in sources:
         seen: set[UUID] = set()
         while source not in seen:
             seen.add(source)
-            path, fields = documents[source]
+            path, fields, version = documents[source]
+            current = head(db, (*owner, source))
+            if fields.get("type") == "digest" or (
+                current and (current.conflict or current.version != version)
+            ):
+                return False
             if fields.get("private", False) is not False or not open_folder(
                 vault, path.parent
             ):
@@ -156,7 +167,9 @@ def shareable(
             except OSError as error:
                 # A missing Vault delays publication until its policy can be read.
                 raise WriteFailure(error) from error
-        return inbox_open and (not sources or open_sources(vault, sources))
+        return inbox_open and (
+            not sources or open_sources(vault, sources, db, (bot_id, owner_id))
+        )
     except (
         OSError,
         ValueError,

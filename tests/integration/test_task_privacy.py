@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from aiogram.types import InlineKeyboardMarkup
+from ruamel.yaml import YAML
 
 from tests.integration.scenario import Scenario
 from tests.integration.test_task_intent import MATERIAL, properties
@@ -281,3 +282,44 @@ def test_recheck_folder_after_preflight(tmp_path: Path) -> None:
     fast.on_usage = change_permission
     assert "🔒" in app.message("Материал").text
     assert fast.calls == []
+
+
+def test_digest_chain_always_private(tmp_path: Path) -> None:
+    fast = Recognizer()
+    app = Scenario(tmp_path, fast=fast)
+    app.message("/note Материал", 1)
+    (note,) = tmp_path.rglob("*.md")
+    app.message("/tasks")
+    digest = tmp_path / "Сводки" / "Задачи.md"
+    fields = YAML(typ="safe").load(digest.read_text().split("---")[1])
+    note.write_text(
+        note.read_text().replace(
+            "source: telegram", f"source: telegram\nsource_id: {fields['id']}"
+        )
+    )
+    digest.write_text(digest.read_text().replace("private: true\n", ""))
+    reply(app, "Производная", 3, 1)
+    assert fast.calls == []
+    assert fields.get("private") is True
+
+
+def test_unresolved_source_stays_local(tmp_path: Path) -> None:
+    from tests.integration.test_task_obsidian import copies, proof
+
+    app, path, peer = copies(tmp_path)
+    app.message(proof(peer), 3)
+    path.write_text(
+        path.read_text().replace("status: active", "status: active\nprivate: true")
+    )
+    app.tick("2026-10-06T01:00Z")
+    app.tick("2026-10-06T01:01Z")
+    app.click(app.messages[0], "На завтра")
+    app.click(app.messages[-1], "На завтра")
+    path.write_text(peer.read_text().replace("T15:00", "T14:00"))
+    fast = Recognizer()
+    app.fast = fast
+    app.restart()
+    assert "Конфликт" in app.tick("2026-10-06T01:02Z")[0].text
+    reply(app, "Производная", 4, 2)
+    assert fast.calls == []
+    assert "🔒" in app.messages[-1].text

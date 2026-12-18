@@ -166,16 +166,23 @@ def read_task(vault: Path, path: Path) -> Task:
         raise InvalidTask("Invalid task") from error
 
 
-def parse_task(path: Path, raw: bytes) -> Task:
+def frontmatter(raw: bytes) -> tuple[dict[str, object], str]:
     document = raw.decode("utf-8-sig").replace("\r\n", "\n")
     if not document.startswith("---\n"):
         raise ValueError("Missing header")
     header, text = document[4:].split("\n---\n", 1)
     props = YAML(typ="safe").load(header)
-    if (
-        not isinstance(props, dict)
-        or props.get("type") != "task"
-        or props.get("status") not in ("active", "completed", "cancelled")
+    if not isinstance(props, dict):
+        raise TypeError("Invalid properties")
+    return props, text
+
+
+def parse_task(path: Path, raw: bytes) -> Task:
+    props, text = frontmatter(raw)
+    if props.get("type") != "task" or props.get("status") not in (
+        "active",
+        "completed",
+        "cancelled",
     ):
         raise ValueError("Invalid task")
     validate_series(props)

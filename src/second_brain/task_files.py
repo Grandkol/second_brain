@@ -4,10 +4,9 @@ from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID
 
-from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
-from second_brain.tasks import Task, parse_task
+from second_brain.tasks import Task, frontmatter, parse_task
 from second_brain.vault import read_document
 
 DIGEST_PATH = Path("Сводки/Задачи.md")
@@ -21,18 +20,20 @@ class Document(NamedTuple):
     problem: str = ""
 
 
-def inspect(path: Path, raw: bytes) -> Document | None:
+def inspect(
+    path: Path, raw: bytes, counts: Counter[UUID] | None = None
+) -> Document | None:
     identifier = None
     try:
-        text = raw.decode("utf-8-sig").replace("\r\n", "\n")
-        if not text.startswith("---\n"):
+        if not raw.removeprefix(b"\xef\xbb\xbf").startswith((b"---\n", b"---\r\n")):
             return None
-        header, body = text[4:].split("\n---\n", 1)
-        fields = YAML(typ="safe").load(header)
-        if not isinstance(fields, dict) or fields.get("type") != "task":
-            return None
+        fields, body = frontmatter(raw)
         if "id" in fields:
             identifier = UUID(str(fields["id"]))
+            if counts is not None:
+                counts[identifier] += 1
+        if fields.get("type") != "task":
+            return None
         if ".sync-conflict-" in path.name.lower():
             return Document(path, raw, None, identifier, "конфликтная копия")
         if not body.strip():
@@ -51,19 +52,17 @@ def documents(vault: Path) -> list[Document]:
     if vault.resolve() != vault:
         raise OSError("Invalid Vault")
     results = []
+    counts: Counter[UUID] = Counter()
     for root, folders, names in os.walk(vault, onerror=fail):
         folders[:] = [folder for folder in folders if not folder.startswith(".")]
         for name in names:
             path = (Path(root) / name).relative_to(vault)
-            if (
-                name.startswith(".")
-                or path == DIGEST_PATH
-                or path.suffix.lower() != ".md"
-            ):
+            if name.startswith(".") or path.suffix.lower() != ".md":
                 continue
-            if doc := inspect(path, read_document(vault, path)):
+            if (
+                doc := inspect(path, read_document(vault, path), counts)
+            ) and path != DIGEST_PATH:
                 results.append(doc)
-    counts = Counter(doc.identifier for doc in results)
     return [
         doc._replace(task=None, problem=doc.problem or "повтор UUID")
         if doc.identifier and counts[doc.identifier] > 1

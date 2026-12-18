@@ -2,6 +2,7 @@ import asyncio
 import os
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import psycopg
@@ -350,3 +351,35 @@ def test_old_button_after_move_shows_current_card(tmp_path: Path) -> None:
     assert "активна" in app.messages[-1].text
     app.click(app.messages[-1], "Выполнено", query="new")
     assert app.read()["status"] == "completed"
+
+
+@pytest.mark.parametrize("digest", [False, True], ids=["task", "digest"])
+def test_concurrent_editor_at_last_check(tmp_path: Path, digest: bool) -> None:
+    app = Scenario(tmp_path)
+    card = app.message("/task Архив")
+    (path,) = tmp_path.rglob("*.md")
+    if digest:
+        app.message("/tasks")
+        path = tmp_path / "Сводки" / "Задачи.md"
+        app.message("/task Отчёт", 3)
+    manual = path.read_bytes() + b"\nEditor"
+    stat = os.stat
+    checks = 0
+
+    def editor(name: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal checks
+        info = stat(name, *args, **kwargs)
+        if name == path.name and list(path.parent.glob(".*.tmp")):
+            checks += 1
+            if checks == 2:
+                path.write_bytes(manual)
+        return info
+
+    with patch("os.stat", editor):
+        if digest:
+            app.message("/tasks", 4)
+        else:
+            app.click(card, "Выполнено")
+    assert checks >= 2
+    assert path.read_bytes() == manual
+    assert ("не обновлена" if digest else "Не удалось") in app.messages[-1].text

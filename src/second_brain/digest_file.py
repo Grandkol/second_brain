@@ -29,7 +29,7 @@ def initialize_file(db: psycopg.Connection[tuple[object, ...]]) -> None:
 
 def markdown(doc_id: UUID, lists: dict[str, list[Task]], local: datetime) -> bytes:
     lines = [
-        f"---\nid: {doc_id}\ntype: digest\n---",
+        f"---\nid: {doc_id}\ntype: digest\nprivate: true\n---",
         f"# Задачи на {local:%d.%m.%Y} · {local.tzinfo}",
         "Сводка обновляется автоматически. Для изменений откройте задачу.",
     ]

@@ -287,3 +287,13 @@ def test_offline_deletion_conflicts_with_unshared_move(tmp_path: Path) -> None:
     assert not app.tick("2026-10-06T12:00Z")
     assert not app.tick("2026-10-07T12:00Z")
     assert not server.exists() and not peer.exists()
+
+
+def test_uuid_collision_with_note_blocks_edit_and_proof(tmp_path: Path) -> None:
+    app, server, peer = copies(tmp_path)
+    (server.parent / "note.md").write_text(f"---\nid: {app.read()['id']}\n---\nЗаметка")
+    app.click(app.messages[0], "Выполнено")
+    assert server.read_bytes() == peer.read_bytes()
+    assert "Проверьте UUID" in app.message(proof(peer), 4).text
+    app.tick("2026-10-06T01:00Z")
+    assert "повтор UUID" in app.tick("2026-10-06T01:01Z")[0].text
