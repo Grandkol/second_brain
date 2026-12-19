@@ -299,7 +299,7 @@ def test_action_from_list_uses_owner_day_for_undated_task(tmp_path: Path) -> Non
     app.message("/settings 10:00 Asia/Tokyo", message_id=3)
     app.now = datetime.fromisoformat("2026-10-06T16:00Z")
     listing = app.message("/undated", message_id=4)
-    card = app.message(listing.text.split()[-1], message_id=5)
+    card = app.open_task(listing)
     app.click(card, "На завтра")
     assert "08.10.2026" in app.messages[-1].text
     app.click(app.messages[-1], "Выполнено")

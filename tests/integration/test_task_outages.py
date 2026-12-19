@@ -396,7 +396,18 @@ def test_summary_continuation_keeps_full_membership_and_matching_actions(
     result = first.text + second.text
     for num in range(25):
         assert result.count(f"Сигнал{num:02d}") == 1
-    assert result.count("/open_") == 25 and len(second.text) <= 4096
+    assert "/open_" not in result and len(second.text) <= 4096
+    commands = set()
+    for page in [first, second]:
+        assert isinstance(page.reply_markup, InlineKeyboardMarkup)
+        for row in page.reply_markup.inline_keyboard:
+            for button in row:
+                if button.text.startswith("Открыть "):
+                    assert button.callback_data and button.callback_data.startswith(
+                        "/open_"
+                    )
+                    commands.add(button.callback_data)
+    assert len(commands) == 25
     assert not app.tick(tick)
     if kind == "unknown":
         for page in [first, second]:
@@ -404,7 +415,9 @@ def test_summary_continuation_keeps_full_membership_and_matching_actions(
             for row in page.reply_markup.inline_keyboard:
                 for button in row:
                     if "Повторить" in button.text:
-                        assert f"{button.text.split('№')[1]}. " in page.text
+                        assert (
+                            f"Повтор №{button.text.split('№')[1]}\n" in page.text + "\n"
+                        )
         app.click(second, "Повторить №25")
         (card,) = app.tick(tick)
         assert "Сигнал24" in card.text

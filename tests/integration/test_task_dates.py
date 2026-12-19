@@ -33,10 +33,8 @@ def test_exact_reminder_survives_restart_and_two_workers(tmp_path: Path) -> None
     props = app.read()
     assert props["due"] == "2026-10-06T15:00"
     assert props["reminders"] == ["due"] and props["timezone"] == "Europe/Moscow"
-    assert all(
-        value in reply.text
-        for value in ("06.10.2026", "15:00", "Europe/Moscow", "Напоминание")
-    )
+    assert all(value in reply.text for value in ("06.10.2026", "15:00", "Напоминание"))
+    assert "Europe/Moscow" not in reply.text and reply.text.count("15:00") == 1
     app.restart()
     assert not app.tick("2026-10-06T11:59:59Z")
     (card,) = app.tick("2026-10-06T12:00Z", workers=2)
@@ -63,7 +61,7 @@ def test_signal_after_midnight(
     app = Scenario(tmp_path)
     reply = app.message("/task " + text)
     assert app.read()["due"] == due and app.read()["reminders"] == rules
-    assert "Напоминание 06.10.2026 01:30" in reply.text
+    assert "06.10.2026 01:30" in reply.text and "Напоминание" in reply.text
     assert not app.tick("2026-10-05T22:29:59Z")
     (card,) = app.tick("2026-10-05T22:30Z")
     assert "проверить сервер" in card.text
@@ -87,7 +85,8 @@ def test_clarify_after_restart_only_owner_can_skip(
 
     app = Scenario(tmp_path, zone)
     reply = app.message(f"/task {phrase} позвонить")
-    assert warning in reply.text and "Уточните" in reply.text and zone in reply.text
+    assert warning in reply.text and "Уточните" in reply.text
+    assert (zone in reply.text) == (zone != "Europe/Moscow")
     assert not list(tmp_path.rglob("*.md"))
     app.restart()
     app.click(reply, "Без срока", sender=OWNER + 1)
@@ -156,7 +155,8 @@ def test_obsidian_saves_unquoted_dates_and_edited_body(tmp_path: Path) -> None:
     (early,) = app.tick("2026-10-05T22:30Z")
     assert "обновить отчёт" in early.text
     (due,) = app.tick("2026-10-06T12:00Z")
-    assert "Напоминание 06.10.2026 15:00" in due.text
+    assert "Напоминание" in due.text and "06.10.2026 15:00" in due.text
+    assert "Europe/Moscow" not in due.text
 
 
 @pytest.mark.parametrize(

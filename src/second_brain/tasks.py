@@ -58,21 +58,38 @@ class Schedule:
             signals[self.due.astimezone(UTC)] = "due"
         return sorted(signals.items())
 
-    def describe(self, at: datetime | None = None) -> str:
-        if self.due is None:
-            label = "без срока"
-            if not self.signals():
-                return "без срока и напоминаний"
-        elif isinstance(self.due, datetime):
-            label = f"Срок {self.due:%d.%m.%Y %H:%M} {self.zone}"
+    def describe(self, at: datetime | None = None, *, active: bool = True) -> str:
+        zone = ZoneInfo(self.zone)
+        suffix = "" if self.zone == DEFAULT_ZONE else f" · {self.zone}"
+        if isinstance(self.due, datetime):
+            label = f"Срок · {self.due:%d.%m.%Y %H:%M}{suffix}"
+        elif self.due:
+            label = f"Срок · {self.due:%d.%m.%Y}"
         else:
-            label = f"Срок {self.due:%d.%m.%Y}"
-        if signals := [t for t, _ in self.signals() if at is None or t >= at]:
-            first = min(signals).astimezone(ZoneInfo(self.zone))
-            return f"{label}. Напоминание {first:%d.%m.%Y %H:%M} {self.zone}"
-        if "prior_digest" in self.reminders:
-            return f"{label}. Напоминания в сводке накануне и в день срока"
-        return f"{label}. Без отдельного напоминания"
+            label = "Задача без срока"
+        if not active:
+            return f"{label}\nНапоминания отключены"
+        lines = [label]
+        pending = [(t, k) for t, k in self.signals() if at is None or t >= at]
+        if pending:
+            first, kind = pending[0]
+            if kind == "due":
+                lines.append("Напоминание в срок")
+            elif kind != "snooze":
+                lines.append(
+                    f"Напоминание · {first.astimezone(zone):%d.%m.%Y %H:%M}{suffix}"
+                )
+            if self.snoozed_until and (at is None or self.snoozed_until >= at):
+                lines.append(
+                    f"Повтор · {self.snoozed_until.astimezone(zone):%d.%m.%Y %H:%M}{suffix}"
+                )
+        elif "prior_digest" in self.reminders:
+            lines.append("В сводке накануне и в день срока")
+        elif self.due is None:
+            return "Задача без срока и напоминаний"
+        else:
+            lines.append("Без отдельного напоминания")
+        return "\n".join(lines)
 
 
 def utc_moment(value: object) -> datetime:
@@ -134,17 +151,8 @@ class Task:
             "cancelled": "отменена",
             "skipped": "пропущена",
         }[self.status]
-        schedule_text = self.schedule.describe(at)
-        if self.status != "active":
-            schedule_text = schedule_text.split(". ")[0] + ". Напоминания отключены"
-        elif self.schedule.snoozed_until and (
-            at is None or self.schedule.snoozed_until > at
-        ):
-            repeat = self.schedule.snoozed_until.astimezone(
-                ZoneInfo(self.schedule.zone)
-            )
-            schedule_text += f". Повтор {repeat:%d.%m.%Y %H:%M} {self.schedule.zone}"
-        return f"Задача {state}. {schedule_text}{series_hint(self.properties)}\n{self.text[:3500]}"
+        details = self.schedule.describe(at, active=self.status == "active")
+        return f"Задача {state}\n\n{self.text[:3500]}\n\n{details}{series_hint(self.properties)}"
 
 
 class InvalidTask(ValueError):

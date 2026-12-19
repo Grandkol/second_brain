@@ -170,12 +170,12 @@ def notice(db: Connection, key: TaskKey, pair: Versions) -> Notice:
             for name in sorted(names - {"due", "timezone", "status"})
             if pair.server.properties.get(name) != pair.incoming.properties.get(name)
         )
-        return f"{task.card()[:1150]}\n{extra[:600]}"
+        return f"{task.card()[:1150]}\n{extra[:600]}".rstrip()
 
     text = (
-        "Конфликт правок. Выберите спорные значения.\n"
-        f"Telegram — {summary(pair.server)}\n"
-        f"Obsidian — {summary(pair.incoming)}\n"
+        "Конфликт правок\nВыберите версию.\n\n"
+        f"Telegram\n{summary(pair.server)}\n\n"
+        f"Obsidian\n{summary(pair.incoming)}\n\n"
         f"Снимки /sync {key[2]}"
     )
     return Notice(text, buttons, key, pair.fingerprint)

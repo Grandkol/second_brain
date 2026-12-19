@@ -301,8 +301,7 @@ def test_series_moves_merge_by_original_date(tmp_path: Path, same: bool) -> None
     peer = copyfile(path, tmp_path / "peer.md")
     app.message(proof(peer), 3)
     app.tick("2026-10-10T01:00Z")
-    next_command = app.message("/week", 4).text.split()[-1]
-    app.click(app.message(next_command, 5), "Выбрать дату")
+    app.click(app.open_task(app.message("/week", 4)), "Выбрать дату")
     app.feed(
         incoming(
             text="2026-10-12 16:00",

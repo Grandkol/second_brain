@@ -72,7 +72,7 @@ def series_hint(props: dict[str, object]) -> str:
     label = policy or "Настройка не завершена. Выберите режим пропусков"
     days = strings(props, "weekdays")
     rule = ", ".join(DAY_NAMES[d] for d in days) if days else "ежедневно"
-    return f"\nСерия ({rule}). {label}. Выполнение, отмена и перенос меняют только этот экземпляр."
+    return f"\n\nСерия · {rule}\n{label}"
 
 
 def strings(props: dict[str, object], field: str) -> list[str]:

@@ -14,6 +14,7 @@ from aiogram.enums import ContentType
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.types import (
     CallbackQuery,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -34,6 +35,7 @@ from second_brain.delivery import (
 )
 from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
+from second_brain.notifications import heading
 from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
 from second_brain.privacy import privacy_command
@@ -67,6 +69,7 @@ from second_brain.tasks import (
     schedule,
     utc_now,
 )
+from second_brain.telegram_menu import PROMPTS, menu, prompted_kind, register_commands
 from second_brain.vault import AmbiguousNote, DocumentKind, WriteFailure, save_document
 
 NON_TEXT_INPUT = {
@@ -180,43 +183,12 @@ def create_dispatcher(
             await message.answer(answer)
             return
         if database and (text in VIEWS or OPEN.fullmatch(text)):
-            current = await asyncio.to_thread(
-                preferences, database, bot.id, owner_id, zone
-            )
-            local = clock().astimezone(ZoneInfo(current.zone))
-            tasks = await asyncio.to_thread(
-                active_tasks, vault, database, bot.id, owner_id
-            )
-            if text in VIEWS:
-                lists = views(tasks, local)
-                warning = await asyncio.to_thread(
-                    update_file, database, bot.id, owner_id, vault, lists, local
-                )
-                title = f"{warning}\n{VIEWS[text]}" if warning else VIEWS[text]
-                status = await asyncio.to_thread(
-                    delivery_status, database, bot.id, owner_id
-                )
-                if status:
-                    title = f"{status}\n{title}"
-                for page in telegram_list(title, lists[text], local):
-                    await message.answer(page)
-            else:
-                task = next(
-                    (
-                        t
-                        for t in views(tasks, local)["/tasks"]
-                        if open_command(t) == text
-                    ),
-                    None,
-                )
-                if task:
-                    markup = await asyncio.to_thread(
-                        card_buttons, database, bot.id, owner_id, task
-                    )
-                    await message.answer(task.card(local), reply_markup=markup)
-                else:
-                    await message.answer("Активная задача не найдена.")
+            await show_view(bot, text)
             return
+        if database and text.strip() in ("/menu", "/start"):
+            await menu(bot, owner_id)
+            return
+        prompted = prompted_kind(message, bot.id)
         kind: DocumentKind = "note"
         if command := re.match(r"/(note|task)(?:\s|$)", text):
             if command[1] == "task":
@@ -230,6 +202,8 @@ def create_dispatcher(
                 "Команда пока не поддерживается. Для заметки используйте /note с текстом."
             )
             return
+        elif prompted:
+            kind = prompted
         elif database and message.reply_to_message and text.strip():
             try:
                 if await handle_action(
@@ -249,6 +223,17 @@ def create_dispatcher(
                 await deliver(bot, reply[0], None, reply[1], text)
                 return
         if not text.strip():
+            if database and command:
+                await message.answer(
+                    PROMPTS[kind],
+                    reply_markup=ForceReply(
+                        force_reply=True,
+                        input_field_placeholder="Текст задачи"
+                        if kind == "task"
+                        else "Текст заметки",
+                    ),
+                )
+                return
             await message.answer(
                 "Пришлите текст задачи после /task."
                 if kind == "task"
@@ -263,12 +248,57 @@ def create_dispatcher(
                 text,
                 kind,
                 zone,
-                command is None,
+                command is None and prompted is None,
                 message.reply_to_message.message_id
                 if message.reply_to_message
                 else None,
             ),
         )
+
+    async def show_view(bot: Bot, text: str) -> None:
+        assert database is not None
+        current = await asyncio.to_thread(preferences, database, bot.id, owner_id, zone)
+        local = clock().astimezone(ZoneInfo(current.zone))
+        tasks = await asyncio.to_thread(active_tasks, vault, database, bot.id, owner_id)
+        if text in VIEWS:
+            lists = views(tasks, local)
+            warning = await asyncio.to_thread(
+                update_file, database, bot.id, owner_id, vault, lists, local
+            )
+            title = VIEWS[text]
+            if text == "/today":
+                title += f" · {local:%d.%m.%Y}"
+            if warning:
+                title = f"{warning}\n\n{title}"
+            status = await asyncio.to_thread(
+                delivery_status, database, bot.id, owner_id
+            )
+            if status:
+                title = f"{status}\n\n{title}"
+            for page in telegram_list(
+                title, lists[text], local, today=text == "/today"
+            ):
+                await bot.send_message(
+                    owner_id,
+                    page.text,
+                    entities=heading(page.text),
+                    reply_markup=page.markup,
+                )
+        else:
+            task = next(
+                (t for t in views(tasks, local)["/tasks"] if open_command(t) == text),
+                None,
+            )
+            if task:
+                markup = await asyncio.to_thread(
+                    card_buttons, database, bot.id, owner_id, task
+                )
+                card = task.card(local)
+                await bot.send_message(
+                    owner_id, card, entities=heading(card), reply_markup=markup
+                )
+            else:
+                await bot.send_message(owner_id, "Активная задача не найдена.")
 
     @dispatcher.callback_query()
     async def choose(query: CallbackQuery, bot: Bot) -> None:
@@ -280,9 +310,31 @@ def create_dispatcher(
             or message.chat.id != owner_id
             or message.chat.type != "private"
             or not query.data
-            or not re.fullmatch(
-                "(skip|act|exit|task|note|both|retry|page):[0-9a-f]{32}", query.data
-            )
+        ):
+            return
+        data = query.data
+        if data in VIEWS or OPEN.fullmatch(data) or data in ("/menu", "/settings"):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            if data == "/menu":
+                await menu(bot, owner_id)
+            elif data == "/settings":
+                answer = await asyncio.to_thread(
+                    settings,
+                    database,
+                    bot.id,
+                    owner_id,
+                    zone,
+                    message.message_id,
+                    message.date,
+                    data,
+                )
+                await message.answer(answer)
+            else:
+                await show_view(bot, data)
+            return
+        if not re.fullmatch(
+            "(skip|act|exit|task|note|both|retry|page):[0-9a-f]{32}", data
         ):
             return
         prefix, value = query.data.split(":")
@@ -292,7 +344,11 @@ def create_dispatcher(
                 read_page, database, bot.id, owner_id, token
             )
             if result:
-                await message.answer(result.text, reply_markup=result.markup)
+                await message.answer(
+                    result.text,
+                    entities=heading(result.text),
+                    reply_markup=result.markup,
+                )
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             return
@@ -354,7 +410,10 @@ def create_dispatcher(
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, result
                 )
-                await bot.send_message(owner_id, result.card(now), reply_markup=markup)
+                card = result.card(now)
+                await bot.send_message(
+                    owner_id, card, entities=heading(card), reply_markup=markup
+                )
         except psycopg.Error:
             await registration_failed(bot)
         except (InvalidTask, OSError):
@@ -387,9 +446,7 @@ def create_dispatcher(
         kind: DocumentKind, name: str, properties: dict[str, object]
     ) -> str:
         if kind == "task":
-            if not properties:
-                return f"Задача сохранена на сервере без срока и напоминаний.\n{name}"
-            return f"Задача сохранена на сервере. {schedule(properties).describe()}.{series_hint(properties)}\n{name}"
+            return f"Задача сохранена на сервере\n\n{schedule(properties).describe()}{series_hint(properties)}\n\n{name}"
         return f"Заметка сохранена на сервере\n{name}"
 
     async def deliver(
@@ -515,9 +572,10 @@ def create_dispatcher(
                 )
             answer = confirmation(kind, result, properties)
             if source_name:
-                answer += "\n" + confirmation("note", source_name, {})
+                answer += "\n\n" + confirmation("note", source_name, {})
+            answer = lock + notice + answer
             await bot.send_message(
-                owner_id, lock + notice + answer, reply_markup=markup
+                owner_id, answer, entities=heading(answer), reply_markup=markup
             )
         await asyncio.to_thread(mark_answered, database, document_id)
 
@@ -593,7 +651,10 @@ async def run_bot(
                 await asyncio.sleep(1)
 
     async with bot:
-        await bot.me()
+        identity = await bot.me()
+        if identity.username:
+            with suppress(TelegramAPIError, OSError):
+                await register_commands(bot, owner_id)
         await dispatcher.emit_startup(bot=bot)
         jobs = [
             asyncio.create_task(poll()),

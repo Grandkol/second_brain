@@ -38,7 +38,7 @@ def test_literal_note_and_invalid_commands_never_schedule(tmp_path: Path) -> Non
     app = Scenario(tmp_path)
     text = "Завтра в 15:00 позвонить"
     assert "Заметка" in app.message(f"/note {text}", 2).text
-    assert "Пришлите текст задачи после /task" in app.message("/task", 3).text
+    assert "Новая задача" in app.message("/task", 3).text
     assert COMMAND_HINT in app.message(f"/unknown {text}", 4).text
     app.restart()
     note = app.read()

@@ -308,6 +308,6 @@ async def send_due(
             if await asyncio.to_thread(current_task, vault, signal, now) != task:
                 await asyncio.to_thread(finish, database, signal, "pending")
                 continue
-            text = task.card(signal.at)
+            text = "🔔 Напоминание\n" + task.card(signal.at)
         state, retry_at = await notify(bot, owner_id, now, text, buttons)
         await asyncio.to_thread(finish, database, signal, state, retry_at)

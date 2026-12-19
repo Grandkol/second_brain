@@ -45,11 +45,12 @@ def test_clarify_repeat_then_open_daily_window(tmp_path: Path) -> None:
     data = app.read()
     assert data["body"] == "Ежемесячно делать копию"
     assert data["due"] == "2026-10-05" and data["missed_policy"] == "all"
-    week = app.message("/week").text
+    page = app.message("/week")
+    week = page.text
     assert week.count("копию") == 7 and "00:00" not in week
     assert "11.10.2026" in week and "12.10.2026" not in week
-    assert len({line.split()[-1] for line in week.splitlines()[1:]}) == 7
-    assert "06.10.2026" in app.message(week.splitlines()[2].split()[-1]).text
+    assert "06.10.2026" in app.open_task(page, 2).text
+    assert "11.10.2026" in app.open_task(page, 7).text
 
 
 @pytest.mark.parametrize(
@@ -65,15 +66,15 @@ def test_missed_mondays(tmp_path: Path, policy: str, count: int) -> None:
     assert "05.10.2026" in app.message("/overdue").text
     app.now = datetime.fromisoformat("2026-10-20T00:00+03:00")
     app.restart()
-    overdue = app.message("/overdue").text
+    listing = app.message("/overdue")
+    overdue = listing.text
     assert overdue.count("Архив") == count
     if count:
         assert "05.10.2026" in overdue
     app.now = datetime.fromisoformat("2026-10-26T09:00+03:00")
     assert ("Архив" in app.message("/today").text) == (count != 1)
     if count:
-        command = overdue.splitlines()[1].split()[-1]
-        app.click(app.message(command), "Выполнено")
+        app.click(app.open_task(listing), "Выполнено")
         app.restart()
         assert app.message("/overdue").text.count("Архив") == count - 1
     app.now = datetime.fromisoformat("2026-11-02T08:00+03:00")
@@ -104,7 +105,9 @@ def test_moved_deadline_signals_and_digest_keep_series_key(tmp_path: Path) -> No
     app.click(repeat, "Выполнено")
     app.message("/settings 10:00 UTC", 10)
     (next_card,) = app.tick("2026-10-07T06:00Z")
-    assert "07.10.2026 09:00 Europe/Moscow" in next_card.text
+    assert (
+        "07.10.2026 09:00" in next_card.text and "Europe/Moscow" not in next_card.text
+    )
     app.click(signal, "Выполнено", query="old")
     assert "Архив" in app.message("/today").text
     app.click(next_card, "Отменить задачу")
@@ -120,8 +123,7 @@ def test_future_series_edits_keep_history_debts_and_exceptions(tmp_path: Path) -
     app.click(card, "Накопить все")
     app.click(app.messages[-1], "Выполнено")
     app.now = datetime.fromisoformat("2026-10-20T08:00+03:00")
-    future = app.message("/week").text.split()[-1]
-    app.click(app.message(future), "На завтра")
+    app.click(app.open_task(app.message("/week")), "На завтра")
     app.click(app.messages[-1], "Вся серия")
     prompt = app.messages[-1]
     assert "будущ" in prompt.text and "долг" in prompt.text
@@ -130,7 +132,8 @@ def test_future_series_edits_keep_history_debts_and_exceptions(tmp_path: Path) -
     app.click(app.messages[-1], "Ежедневно")
     app.restart()
     assert app.message("/overdue").text.count("Отчёт") == 2
-    week = app.message("/week").text
+    page = app.message("/week")
+    week = page.text
     assert week.count("21.10.2026") == 2 and week.count("26.10.2026") == 0
     assert "22.10.2026" in week
     app.now = datetime.fromisoformat("2026-10-27T08:00+03:00")
@@ -153,7 +156,8 @@ def test_pending_policy_after_first_completion_and_independent_series(
         else:
             app.click(card, "Оставить один")
     app.now = datetime.fromisoformat("2026-10-08T08:00+03:00")
-    overdue = app.message("/overdue").text
+    listing = app.message("/overdue")
+    overdue = listing.text
     assert overdue.count("Письмо") == 3
     assert all(overdue.count(f"0{day}.10.2026") == 1 for day in (5, 6, 7))
     assert app.message("/today").text.count("Письмо") == 1

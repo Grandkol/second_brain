@@ -14,9 +14,8 @@ from second_brain.summary_pages import Entry, initialize_pages, paginate
 from second_brain.task_lists import (
     active_tasks,
     due_day,
-    line,
-    open_command,
     overdue,
+    telegram_entry,
     views,
 )
 from second_brain.tasks import Task
@@ -46,7 +45,7 @@ def daily_lines(
     morning: datetime,
     *,
     recovered: bool = False,
-) -> list[str]:
+) -> list[Entry]:
     def timely(task: Task) -> bool:
         created = task.properties.get("created")
         if not created:
@@ -56,7 +55,7 @@ def daily_lines(
         except (ValueError, TypeError):
             return False
 
-    lines: list[str] = []
+    lines: list[Entry] = []
     tomorrow = local.date() + timedelta(days=1)
     groups = {
         "Просроченные": [] if recovered else lists["/overdue"],
@@ -72,8 +71,6 @@ def daily_lines(
         ],
     }
     for title, items in groups.items():
-        if items:
-            lines.append(title)
         for task in items:
             flag = (
                 "⚠ Срок сегодня · "
@@ -81,7 +78,11 @@ def daily_lines(
                 and due_day(task, local) == local.date()
                 else ""
             )
-            lines.append(f"{flag}{line(task, local)} {open_command(task)}")
+            lines.append(
+                telegram_entry(
+                    task, local, section=title, today=title == "Сегодня", flag=flag
+                )
+            )
     return lines
 
 
@@ -92,12 +93,12 @@ def daily_page(
     local: datetime,
     warning: str,
 ) -> Entry:
-    title = f"Сводка на {local:%d.%m.%Y} · {local.tzinfo}"
+    title = f"Сводка на {local:%d.%m.%Y}"
     if warning:
         title = f"{warning}\n{title}"
-    lines = daily_lines(lists, local, local) or ["Нет задач"]
+    lines = daily_lines(lists, local, local) or [Entry("Нет задач")]
     with psycopg.connect(database) as db:
-        return paginate(db, owner, [Entry(title), *(Entry(text) for text in lines)])
+        return paginate(db, owner, [Entry(title), *lines])
 
 
 def claim_digest(

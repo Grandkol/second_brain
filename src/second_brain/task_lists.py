@@ -9,6 +9,7 @@ import psycopg
 
 from second_brain import task_files
 from second_brain.occurrences import occurrences
+from second_brain.summary_pages import Entry, render, split_pages
 from second_brain.tasks import Task
 
 DIGEST_PATH = task_files.DIGEST_PATH
@@ -111,11 +112,35 @@ def line(task: Task, now: datetime) -> str:
     return f"{label} · {' '.join(task.text.split())[:180]}"
 
 
-def telegram_list(title: str, items: list[Task], now: datetime) -> list[str]:
-    parts = [title if items else f"{title} · Нет задач"]
-    for task in items:
-        entry = f"\n{line(task, now)} {open_command(task)}"
-        if len(parts[-1]) + len(entry) > 4000:
-            parts.append(title)
-        parts[-1] += entry
-    return parts
+def telegram_entry(
+    task: Task, now: datetime, *, section: str = "", today: bool = False, flag: str = ""
+) -> Entry:
+    due = local_due(task, now)
+    label = "Без срока"
+    if isinstance(due, datetime):
+        label = due.strftime("%H:%M" if today else "%d.%m.%Y %H:%M")
+    elif due:
+        label = "Без времени" if today else due.strftime("%d.%m.%Y")
+    if task.occurrence and not task.properties.get("missed_policy"):
+        label += " · Настройка серии не завершена"
+    body = " ".join(task.text.split())
+    if len(body) > 180:
+        body = body[:179] + "…"
+    return Entry(f"{flag}{label}\n{body}", command=open_command(task), section=section)
+
+
+def telegram_list(
+    title: str, items: list[Task], now: datetime, *, today: bool = False
+) -> list[Entry]:
+    if not items:
+        return [render([Entry("Нет задач")], title=title, menu=True)]
+    entries = [telegram_entry(task, now, today=today) for task in items]
+    pages = split_pages(entries, min(3850, 4000 - len(title)))
+    return [
+        render(
+            page,
+            title=title if len(pages) == 1 else f"{title} · {i}/{len(pages)}",
+            menu=True,
+        )
+        for i, page in enumerate(pages, 1)
+    ]

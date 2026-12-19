@@ -16,7 +16,7 @@ from second_brain.reminders import Signal, current_task
 from second_brain.summary_pages import Entry, paginate
 from second_brain.task_conflicts import conflict_notice
 from second_brain.task_files import documents
-from second_brain.task_lists import active_tasks, line, open_command, views
+from second_brain.task_lists import active_tasks, telegram_entry, views
 from second_brain.task_versions import TaskSession
 
 
@@ -185,6 +185,7 @@ def claim_summary(
             signal = Signal(*row[:-1])
             unknown = row[-1] in ("unknown", "reported_rejected")
             key = signal.task_id, signal.occurrence
+            command = ""
             markup = None
             if signal.kind == "conflict":
                 notice = conflict_notice(
@@ -201,7 +202,8 @@ def claim_summary(
                 task = initial.get(signal.id)
                 if not task or latest.get(task.id) != task.raw:
                     continue
-                entry = f"{line(task, local)} {open_command(task)}"
+                item = telegram_entry(task, local)
+                entry, command = item.text, item.command
             if unknown:
                 token = uuid4()
                 number = len(uncertain) + 1
@@ -215,21 +217,23 @@ def claim_summary(
                         ]
                     ]
                 )
-                uncertain.append(Entry(f"{number}. {entry}", repeat))
+                uncertain.append(
+                    Entry(
+                        f"{entry}\nПовтор №{number}",
+                        repeat,
+                        command,
+                        "Доставка не подтверждена. При повторе возможен дубль.",
+                    )
+                )
                 tokens[signal.id] = token
             else:
                 if key not in seen:
-                    missed.append(Entry(entry, markup))
+                    missed.append(
+                        Entry(entry, markup, command, "Пропущенные напоминания")
+                    )
                 ids.append(signal.id)
             seen.add(key)
-        lines = [Entry("Пропущенные напоминания"), *missed] if ids else []
-        if uncertain:
-            lines.extend(
-                [
-                    Entry("Доставка не подтверждена. При повторе возможен дубль."),
-                    *uncertain,
-                ]
-            )
+        lines = [*missed, *uncertain]
         daily = deferred or bool(lines and include_day)
         if daily:
             seen.update(
@@ -248,10 +252,7 @@ def claim_summary(
                 ]
                 for key, items in lists.items()
             }
-            lines.extend(
-                Entry(text)
-                for text in daily_lines(filtered, local, morning, recovered=True)
-            )
+            lines.extend(daily_lines(filtered, local, morning, recovered=True))
         with db.transaction():
             selected = set(ids) | tokens.keys()
             if selected:

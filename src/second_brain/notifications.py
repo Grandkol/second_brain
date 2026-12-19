@@ -7,7 +7,21 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardMarkup, MessageEntity
+
+
+def heading(text: str) -> list[MessageEntity]:
+    # Telegram counts offsets in UTF-16 code units, including emoji.
+    first = text.partition("\n")[0]
+    return (
+        [
+            MessageEntity(
+                type="bold", offset=0, length=len(first.encode("utf-16-le")) // 2
+            )
+        ]
+        if first
+        else []
+    )
 
 
 async def notify(
@@ -18,7 +32,9 @@ async def notify(
     markup: InlineKeyboardMarkup | None = None,
 ) -> tuple[str, datetime | None]:
     try:
-        await bot.send_message(owner_id, text, reply_markup=markup)
+        await bot.send_message(
+            owner_id, text, entities=heading(text), reply_markup=markup
+        )
     except (OSError, TelegramNetworkError, TelegramServerError):
         return "unknown", None
     except TelegramAPIError as error:

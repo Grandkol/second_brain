@@ -312,7 +312,9 @@ def capture_message(
                 except Clarify as error:
                     question = Question(
                         prompt or uuid4(),
-                        f"{lock}{notice}{error}, пояс {zone}. Ответьте на это сообщение датой в формате ГГГГ-ММ-ДД и при необходимости укажите ЧЧ:ММ.",
+                        f"{lock}{notice}{error}"
+                        + (f" · {zone}" if zone != DEFAULT_ZONE else "")
+                        + "\n\nОтветьте датой ГГГГ-ММ-ДД. Можно добавить время ЧЧ:ММ.",
                     )
                     db.execute(
                         """UPDATE telegram_captures SET prompt=%s,prompt_text=%s WHERE note_id=%s""",
