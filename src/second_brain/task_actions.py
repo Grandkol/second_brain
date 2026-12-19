@@ -1,0 +1,446 @@
+import os
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import NamedTuple
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+import psycopg
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from second_brain.dates import Clarify, parse_schedule
+from second_brain.occurrences import change_occurrence, occurrence_key, selected
+from second_brain.preferences import read_preferences
+from second_brain.reminders import Signal, reconcile
+from second_brain.series import POLICIES, edit_series, series_choices
+from second_brain.task_conflicts import publish, versions
+from second_brain.task_files import documents
+from second_brain.task_versions import (
+    Connection,
+    TaskKey,
+    TaskSession,
+    blocked,
+    head,
+    remember,
+    snapshot,
+)
+from second_brain.task_write import changed, replace_document
+from second_brain.tasks import Task, parse_task, read_task, schedule
+from second_brain.vault import document_directory
+
+
+def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS task_actions (
+            token uuid PRIMARY KEY, bot_id bigint NOT NULL, owner_id bigint NOT NULL,
+            task_id uuid NOT NULL, path text NOT NULL, version text NOT NULL,
+            action text NOT NULL, signal_id bigint, prompt_id bigint, proposal text, zone text,
+            previous bytea, target text, clicked timestamptz, finished boolean NOT NULL DEFAULT false
+        )
+    """)
+    db.execute(
+        "ALTER TABLE task_actions ADD COLUMN IF NOT EXISTS occurrence text NOT NULL DEFAULT ''"
+    )
+
+
+def card_buttons(
+    database: str, bot_id: int, owner_id: int, task: Task, signal: Signal | None = None
+) -> InlineKeyboardMarkup | None:
+    with psycopg.connect(database) as db:
+        if task.status != "active":
+            if task.occurrence and not task.properties.get("missed_policy"):
+                return action_buttons(
+                    db, bot_id, owner_id, task, list(POLICIES.items())
+                )
+            return None
+        actions = [
+            ("completed", "Выполнено"),
+            ("tomorrow", "На завтра"),
+            ("choose", "Выбрать дату"),
+            ("cancelled", "Отменить задачу"),
+        ]
+        if "series_id" in task.properties and not task.properties.get("missed_policy"):
+            actions.extend(POLICIES.items())
+        if task.properties.get("missed_policy"):
+            actions.append(("series", "Вся серия"))
+        if signal:
+            actions.insert(1, ("snooze", "Отложить на час"))
+        return action_buttons(db, bot_id, owner_id, task, actions, signal)
+
+
+def action_buttons(
+    db: psycopg.Connection[tuple[object, ...]],
+    bot_id: int,
+    owner_id: int,
+    task: Task,
+    actions: list[tuple[str, str]],
+    signal: Signal | None = None,
+) -> InlineKeyboardMarkup:
+    rows = []
+    for action, label in actions:
+        token = uuid4()
+        db.execute(
+            """INSERT INTO task_actions (token,bot_id,owner_id,task_id,path,version,action,signal_id,occurrence)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (
+                token,
+                bot_id,
+                owner_id,
+                task.id,
+                str(task.path),
+                task.version,
+                action,
+                signal.id if signal else None,
+                occurrence_key(task),
+            ),
+        )
+        rows.append(
+            [InlineKeyboardButton(text=label, callback_data=f"act:{token.hex}")]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+class DatePrompt(NamedTuple):
+    token: UUID
+    text: str
+    markup: InlineKeyboardMarkup
+
+
+def remember_prompt(database: str, token: UUID, message_id: int) -> None:
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE task_actions SET prompt_id=%s WHERE token=%s", (message_id, token)
+        )
+
+
+def date_prompt(
+    db: psycopg.Connection[tuple[object, ...]],
+    bot_id: int,
+    owner_id: int,
+    task: Task,
+    previous: UUID,
+    now: datetime,
+    text: str | None,
+    proposal: str | None,
+    zone: str,
+) -> DatePrompt:
+    token = uuid4()
+    suggestion = ""
+    selected = None
+    buttons = [InlineKeyboardButton(text="Выйти", callback_data=f"exit:{token.hex}")]
+    if text is not None:
+        value = text.strip()
+        if proposal and re.fullmatch(r"\d{1,2}:\d{2}", value):
+            value = proposal[:10] + " " + value
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?: \d{1,2}:\d{2})?", value):
+                raise Clarify()
+            props = parse_schedule(value, now, zone, now)
+            selected = str(props["due"])
+            suggestion = f"Новый срок пока не применён. {schedule(props).describe()}. "
+            buttons.insert(
+                0,
+                InlineKeyboardButton(
+                    text="Применить", callback_data=f"act:{token.hex}"
+                ),
+            )
+        except Clarify as error:
+            suggestion = f"{error}. "
+    with db.transaction():
+        db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (previous,))
+        db.execute(
+            """INSERT INTO task_actions
+        (token,bot_id,owner_id,task_id,path,version,action,proposal,zone,occurrence)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (
+                token,
+                bot_id,
+                owner_id,
+                task.id,
+                str(task.path),
+                task.version,
+                "apply" if selected else "prompt",
+                selected or proposal,
+                zone,
+                task.occurrence,
+            ),
+        )
+    question = f"Ответьте на это сообщение датой ГГГГ-ММ-ДД с необязательным временем ЧЧ:ММ ({zone})."
+    if selected or proposal:
+        question += " Чтобы уточнить время, пришлите только ЧЧ:ММ."
+    return DatePrompt(
+        token, suggestion + question, InlineKeyboardMarkup(inline_keyboard=[buttons])
+    )
+
+
+def pending_actions(database: str, bot_id: int, owner_id: int) -> list[UUID]:
+    with psycopg.connect(database) as db:
+        return [
+            row[0]
+            for row in db.execute(
+                """SELECT token FROM task_actions WHERE bot_id=%s AND owner_id=%s
+            AND clicked IS NOT NULL AND NOT finished ORDER BY clicked""",
+                (bot_id, owner_id),
+            )
+        ]
+
+
+def finish_action(
+    db: psycopg.Connection[tuple[object, ...]],
+    bot_id: int,
+    owner_id: int,
+    token: UUID,
+    saved: Task,
+    now: datetime,
+) -> Task:
+    with db.transaction():
+        remember(db, (bot_id, owner_id, saved.id), saved, local_edit=True)
+        reconcile(db, bot_id, owner_id, saved, now)
+        db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
+    return saved
+
+
+def resolve_choice(
+    db: Connection,
+    vault: Path,
+    key_task: TaskKey,
+    task: Task,
+    token: UUID,
+    action: str,
+    version: str,
+    clicked: datetime | None,
+    target: str | None,
+    now: datetime,
+) -> Task:
+    bot_id, owner_id, _ = key_task
+    current = head(db, key_task)
+    choice, _, fingerprint = action.partition(":")
+    if not current or current.conflict != fingerprint:
+        raise OSError("Stale conflict")
+    previous = snapshot(db, key_task, version)
+    if not previous:
+        raise OSError("Missing variant")
+    pair = versions(db, key_task, current, parse_task(task.path, previous))
+    if not pair or pair.fingerprint != fingerprint:
+        raise OSError("Changed versions")
+    merged = pair.merge(choice)
+    if not merged or (target and target != merged.version):
+        raise OSError("Unresolved choice")
+    if task.version == version:
+        if not clicked:
+            db.execute(
+                """UPDATE task_actions SET previous=%s,clicked=%s,target=%s WHERE token=%s""",
+                (task.raw, now, merged.version, token),
+            )
+        publish(vault, task, merged, explicit=True)
+    elif clicked and task.version == target:
+        with document_directory(vault, task.path) as directory:
+            os.fsync(directory)
+        publish(vault, task, merged)
+    else:
+        raise OSError("Changed versions")
+    with db.transaction():
+        db.execute(
+            """UPDATE task_heads SET conflict=NULL
+        WHERE bot_id=%s AND owner_id=%s AND task_id=%s""",
+            key_task,
+        )
+        return finish_action(db, bot_id, owner_id, token, merged, now)
+
+
+def apply_action(
+    session: TaskSession,
+    token: UUID | int,
+    now: datetime,
+    *,
+    text: str | None = None,
+    cancel: bool = False,
+    default_zone: str,
+) -> Task | DatePrompt | None:
+    database, vault, bot_id, owner_id = session
+    with psycopg.connect(database, autocommit=True) as db:
+        if isinstance(token, int):
+            prompt = db.execute(
+                """SELECT token FROM task_actions
+                WHERE bot_id=%s AND owner_id=%s AND prompt_id=%s""",
+                (bot_id, owner_id, token),
+            ).fetchone()
+            if not prompt:
+                return None
+            token = prompt[0]
+        key = (token, bot_id, owner_id)
+        row = db.execute(
+            """SELECT task_id,path,version,action,proposal,occurrence FROM task_actions
+            WHERE token=%s AND bot_id=%s AND owner_id=%s""",
+            key,
+        ).fetchone()
+        if not row:
+            return None
+        task_id, path, version, action, proposal, occurrence = row
+        db.execute("SELECT pg_advisory_lock(hashtextextended(%s,0))", (str(task_id),))
+        state = db.execute(
+            "SELECT finished,clicked,target,zone FROM task_actions WHERE token=%s",
+            (token,),
+        ).fetchone()
+        if not state:
+            return None
+        finished, clicked, target, zone = state
+        current = head(db, (bot_id, owner_id, task_id))
+        if current and current.path != path and not current.conflict:
+            moved = next(
+                (doc.task for doc in documents(vault) if doc.identifier == task_id),
+                None,
+            )
+            if not moved or blocked(current, moved):
+                raise OSError("Unverified move")
+            db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
+            return selected(moved, occurrence, now)
+        task = read_task(vault, Path(path))
+        if task.id != task_id:
+            raise OSError("Wrong task")
+        if ":choice:" in action:
+            if finished or text or cancel:
+                return None
+            return resolve_choice(
+                db,
+                vault,
+                (bot_id, owner_id, task.id),
+                task,
+                token,
+                action,
+                version,
+                clicked,
+                target,
+                now,
+            )
+        if finished:
+            return selected(task, occurrence, now)
+        now = clicked or now
+        task = selected(task, occurrence, now)
+        if clicked is not None and task.version == target:
+            # Publication succeeded but fsync or the schedule transaction failed.
+            with document_directory(vault, task.path) as directory:
+                os.fsync(directory)
+            if read_task(vault, task.path).version != target:
+                raise OSError("Task changed")
+            return selected(
+                finish_action(
+                    db, bot_id, owner_id, token, read_task(vault, task.path), now
+                ),
+                occurrence,
+                now,
+            )
+        if blocked(head(db, (bot_id, owner_id, task.id)), task):
+            raise OSError("Unresolved task versions")
+        pending_policy = (
+            occurrence
+            and action in POLICIES
+            and not task.properties.get("missed_policy")
+        )
+        if (
+            (task.status != "active" and not pending_policy)
+            or task.version != version
+            or cancel
+        ):
+            db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
+            return task
+        if not zone:
+            zone = read_preferences(db, bot_id, owner_id, default_zone, at=now).zone
+            if occurrence or action != "tomorrow" and "timezone" in task.properties:
+                zone = task.schedule.zone
+        if action == "series":
+            with db.transaction():
+                db.execute(
+                    "UPDATE task_actions SET finished=true WHERE token=%s", (token,)
+                )
+                markup = action_buttons(
+                    db,
+                    bot_id,
+                    owner_id,
+                    task,
+                    list(series_choices(task.properties).items()),
+                )
+            return DatePrompt(
+                token,
+                "Вся серия. Выберите новое правило или режим для будущих дат с завтрашнего дня. История, переносы и открытые долги сохранятся. Можно продолжить без новых долгов, оставить один самый ранний или накопить все.",
+                markup,
+            )
+        if action == "choose" or text is not None:
+            return date_prompt(
+                db, bot_id, owner_id, task, token, now, text, proposal, zone
+            )
+        if action == "prompt":
+            return task
+        changes: dict[str, object] = {}
+        series_edit = bool(occurrence and action in series_choices(task.properties))
+        if series_edit:
+            changes = edit_series(task.properties, action, now)
+        elif action == "apply":
+            value = proposal.replace("T", " ")
+            try:
+                parse_schedule(value, now, zone, now)
+            except Clarify:
+                return date_prompt(
+                    db, bot_id, owner_id, task, token, now, value, proposal, zone
+                )
+            changes["due"] = proposal
+            changes["timezone"] = zone
+            rules = [item for item in task.schedule.reminders if item != "due"]
+            if "T" in proposal:
+                rules.insert(0, "due")
+            changes["reminders"] = rules
+        elif action == "tomorrow":
+            day = now.astimezone(ZoneInfo(zone)).date() + timedelta(days=1)
+            if "timezone" not in task.properties:
+                changes["timezone"] = zone
+            due = task.schedule.due
+            if isinstance(due, datetime):
+                moment = datetime.combine(day, due.time())
+                changes["due"] = moment.isoformat(
+                    timespec="seconds" if moment.second else "minutes"
+                )
+            else:
+                changes["due"] = day.isoformat()
+        elif action == "snooze":
+            source = db.execute(
+                "SELECT kind,at FROM task_signals JOIN task_actions ON signal_id=id WHERE token=%s",
+                (token,),
+            ).fetchone()
+            if source and source[0] == "separate":
+                changes["snoozed_from"] = source[1].astimezone(UTC).isoformat()
+            elif source and source[0] == "due" and task.schedule.snoozed_from:
+                changes["snoozed_from"] = None
+            changes["snoozed_until"] = (
+                now.astimezone(UTC) + timedelta(hours=1)
+            ).isoformat()
+        else:
+            changes["status"] = action
+            if action == "completed":
+                changes["completed_at"] = now.astimezone(UTC).isoformat()
+        if not series_edit and action != "snooze" and task.schedule.snoozed_until:
+            changes["snoozed_until"] = None
+            if task.schedule.snoozed_from:
+                changes["snoozed_from"] = None
+        if not any(
+            doc.task and doc.path == task.path and doc.raw == task.raw
+            for doc in documents(vault)
+        ):
+            raise OSError("Ambiguous task")
+        if occurrence and not series_edit:
+            changes = change_occurrence(task, action, changes, now)
+        updated = changed(task, changes)
+        if clicked is None:
+            db.execute(
+                "UPDATE task_actions SET previous=%s,clicked=%s,target=%s,zone=%s WHERE token=%s",
+                (task.raw, now, updated.version, zone, token),
+            )
+        elif target != updated.version:
+            raise OSError("Unexpected update")
+        replace_document(vault, task.path, task.raw, updated.raw)
+        saved = read_task(vault, task.path)
+        if saved.raw != updated.raw:
+            raise OSError("Task changed")
+        return selected(
+            finish_action(db, bot_id, owner_id, token, saved, now), occurrence, now
+        )

@@ -5,6 +5,7 @@ requires-python = ">=3.13,<3.14"
 dependencies = [
     "aiogram>=3,<4",
     "psycopg[binary]>=3,<4",
+    "ruamel-yaml>=0.18,<0.20",
 ]
 
 [build-system]

@@ -1,6 +1,6 @@
 import asyncio
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,19 +19,11 @@ from tests.test_capture import (
     TEXT,
     assert_plain_text_then_note,
     assert_saved_note,
+    assert_saved_task,
+    assert_task_and_note,
     bot_environment,
     incoming,
 )
-
-
-@pytest.fixture
-def database() -> Iterator[psycopg.Connection[tuple[object, ...]]]:
-    with psycopg.connect(DATABASE, autocommit=True) as db:
-        db.execute("CREATE DATABASE recovery")
-        try:
-            yield db
-        finally:
-            db.execute("DROP DATABASE recovery")
 
 
 @pytest.mark.usefixtures("database")
@@ -104,7 +96,7 @@ def test_database_outage_does_not_acknowledge_batch(
     assert telegram.offsets == [None]
     telegram.on_receive = None
     (warning,) = telegram.replies
-    assert "баз" in warning and "Сохранено" not in warning
+    assert "баз" in warning and "сохранена на сервере" not in warning
     assert not list(tmp_path.iterdir())
     assert "secret-marker" not in caplog.text
     database.execute("ALTER DATABASE recovery ALLOW_CONNECTIONS true")
@@ -141,7 +133,7 @@ def test_restart_after_registration_needs_no_redelivery(tmp_path: Path) -> None:
     (note,) = tmp_path.rglob("*.md")
     assert attempted == [note.name]
     assert_saved_note(note, TEXT)
-    assert telegram.replies == [f"Сохранено на сервере\n{note.name}"]
+    assert telegram.replies == [f"Заметка сохранена на сервере\n{note.name}"]
     telegram.run()
     assert not telegram.replies
 
@@ -167,10 +159,10 @@ def test_restart_syncs_existing_note_before_confirmation(
     with fail_directory_sync(note.parent, OSError("secret-marker")):
         telegram.run()
     (warning,) = telegram.replies
-    assert "Проверьте" in warning and "Сохранено" not in warning
+    assert "Проверьте" in warning and "сохранена на сервере" not in warning
     assert "secret-marker" not in caplog.text
     telegram.run()
-    assert telegram.replies == [f"Сохранено на сервере\n{note.name}"]
+    assert telegram.replies == [f"Заметка сохранена на сервере\n{note.name}"]
     assert list(note.parent.iterdir()) == [note]
     assert note.stat().st_ino == inode
     assert_saved_note(note, TEXT)
@@ -217,7 +209,7 @@ def test_restart_preserves_ambiguous_documents_and_warns_owner(
     expected = snapshot()
     telegram.run()
     (warning,) = telegram.replies
-    assert "Сохранено" not in warning and "Сверьте" in warning
+    assert "сохранена на сервере" not in warning and "Сверьте" in warning
     assert note.stem[-36:] in warning
     assert snapshot() == expected
     telegram.run()
@@ -253,8 +245,9 @@ def test_restart_retries_lost_answer_without_recreating_note(
     assert moved.read_bytes() == original + b"\nEdit"
 
 
+@pytest.mark.parametrize("command", ["", "/task "], ids=["note", "task"])
 def test_database_loss_after_publication_retains_original_capture(
-    database: psycopg.Connection[tuple[object, ...]], tmp_path: Path
+    command: str, database: psycopg.Connection[tuple[object, ...]], tmp_path: Path
 ) -> None:
     telegram = Telegram(tmp_path, 200007)
     fsync = os.fsync
@@ -268,15 +261,22 @@ def test_database_loss_after_publication_retains_original_capture(
             )
 
     with patch("os.fsync", disconnect), pytest.raises(SystemExit) as stopped:
-        telegram.run(incoming())
+        telegram.run(incoming(text=command + TEXT))
     assert "баз" in str(stopped.value)
     (warning,) = telegram.replies
-    assert "баз" in warning and "Сохранено" not in warning
+    assert "баз" in warning and "сохранена на сервере" not in warning
     (note,) = tmp_path.rglob("*.md")
-    assert_saved_note(note, TEXT)
+    if command:
+        assert_saved_task(note, TEXT)
+    else:
+        assert_saved_note(note, TEXT)
     inode = note.stat().st_ino
     telegram.run()
-    assert telegram.replies == [f"Сохранено на сервере\n{note.name}"]
+    if command:
+        (reply,) = telegram.replies
+        assert "Задача" in reply and note.name in reply
+    else:
+        assert telegram.replies == [f"Заметка сохранена на сервере\n{note.name}"]
     assert list(note.parent.iterdir()) == [note]
     assert note.stat().st_ino == inode
 
@@ -293,7 +293,7 @@ def test_registration_io_error_stops_before_acknowledgement(
         telegram.run(incoming())
     assert telegram.offsets == [None]
     (warning,) = telegram.replies
-    assert "Сохранено" not in warning and "Проверьте" in warning
+    assert "сохранена на сервере" not in warning and "Проверьте" in warning
     assert not list(tmp_path.iterdir())
     assert "secret-marker" not in caplog.text + str(stopped.value)
     telegram.run(incoming())
@@ -316,7 +316,11 @@ def test_database_loss_during_startup_warns_owner_before_polling(
     assert "баз" in str(stopped.value)
     assert not telegram.offsets
     (warning,) = telegram.replies
-    assert "Проверьте" in warning and "баз" in warning and "Сохранено" not in warning
+    assert (
+        "Проверьте" in warning
+        and "баз" in warning
+        and "сохранена на сервере" not in warning
+    )
 
 
 def test_lost_session_and_interrupted_retry_do_not_create_false_conflict(
@@ -344,7 +348,47 @@ def test_lost_session_and_interrupted_retry_do_not_create_false_conflict(
         telegram.run(incoming())
     (note,) = (tmp_path / "Inbox").iterdir()
     assert_saved_note(note, TEXT)
-    assert all("Сохранено" not in reply for reply in telegram.replies)
+    assert all("сохранена на сервере" not in reply for reply in telegram.replies)
     telegram.run()
-    assert telegram.replies == [f"Сохранено на сервере\n{note.name}"]
+    assert telegram.replies == [f"Заметка сохранена на сервере\n{note.name}"]
     assert list(note.parent.iterdir()) == [note]
+
+
+@pytest.mark.usefixtures("database")
+def test_registered_task_and_note_are_complete_before_each_reply(
+    tmp_path: Path,
+) -> None:
+    assert_task_and_note(tmp_path, DATABASE + " dbname=recovery")
+
+
+@pytest.mark.usefixtures("database")
+def test_task_survives_restart_and_redelivery_after_owner_edit(tmp_path: Path) -> None:
+    vault = tmp_path / "pending"
+    telegram = Telegram(vault, 200011)
+    body = "/note Изучить Rust\n  https://example.invalid/\n\n  secret-marker  "
+    update = incoming(text=f"/task\n{body}")
+    telegram.run(update)
+    (warning,) = telegram.replies
+    assert "Проверьте" in warning and "сохранена" not in warning
+    assert not vault.exists()
+
+    vault.mkdir()
+    telegram.run()
+    (task,) = vault.rglob("*.md")
+    task_id = assert_saved_task(task, body)
+    (reply,) = telegram.replies
+    assert task.name in reply and "Задача" in reply
+
+    edited = task.read_bytes().replace(b"status: active", b"status: cancelled")
+    assert edited != task.read_bytes()
+    moved = task.rename(vault / "edited.md")
+    moved.write_bytes(edited)
+    telegram.run(update)
+    (reply,) = telegram.replies
+    assert str(task_id) in reply and "Задача" in reply and task.name not in reply
+    assert list(vault.rglob("*.md")) == [moved]
+    assert moved.read_bytes() == edited
+
+    telegram.run(incoming(message_id=3, text=f"/task\n{body}"))
+    (other,) = set(vault.rglob("*.md")) - {moved}
+    assert assert_saved_task(other, body) != task_id

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
@@ -8,7 +9,8 @@ import pytest
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.methods import SendMessage
-from aiogram.types import Message, Update
+from aiogram.types import Chat, Message, Update
+from ruamel.yaml import YAML
 
 from second_brain.bot import create_dispatcher, main
 
@@ -64,10 +66,11 @@ def assert_plain_text_then_note(
     bot = Bot(TOKEN)
     dispatcher = create_dispatcher(OWNER, tmp_path, database)
     confirmed: dict[Path, bytes] = {}
-    first = "Завтра позвонить"
+    first = TEXT
+    literal = "Завтра позвонить"
     second = incoming(
         message_id=4,
-        text=f"/note {TEXT}",
+        text=f"/note {literal}",
         entities=[{"type": "bot_command", "offset": 0, "length": 5}],
     ).model_copy(update={"update_id": 2})
 
@@ -75,7 +78,7 @@ def assert_plain_text_then_note(
         assert isinstance(method, SendMessage)
         assert method.chat_id == OWNER
         (note,) = set((tmp_path / "Inbox").iterdir()) - confirmed.keys()
-        assert method.text == f"Сохранено на сервере\n{note.name}"
+        assert method.text == f"Заметка сохранена на сервере\n{note.name}"
         confirmed[note] = assert_saved_note(note, text)
         return Message.model_validate(
             {
@@ -87,13 +90,13 @@ def assert_plain_text_then_note(
         )
 
     with patch.object(bot.session, "make_request", side_effect=intercept) as api:
-        for update, text in [(incoming(text=first), first), (second, TEXT)]:
+        for update, text in [(incoming(text=first), first), (second, literal)]:
             asyncio.run(dispatcher.feed_update(bot, update))
             api.assert_awaited_once()
             api.reset_mock()
     assert len(confirmed) == 2
     assert {p: p.read_bytes() for p in tmp_path.rglob("*.md")} == confirmed
-    assert first not in caplog.text
+    assert literal not in caplog.text
     assert "secret-marker" not in caplog.text
     assert TOKEN not in caplog.text
 
@@ -158,6 +161,7 @@ def test_unverified_messages_leave_vault_unchanged_and_owner_can_still_write(
         incoming(**{"from": other}),
         incoming(chat={"id": OWNER + 1, "type": "private"}),
         incoming(text="/task secret-marker", **{"from": other}),
+        incoming(text="/task secret-marker", chat={"id": -1, "type": "group"}),
         incoming(text="/note", chat={"id": -1, "type": "group"}),
         incoming(**{"from": None}),
         incoming(chat={"id": -1, "type": "group"}),
@@ -197,7 +201,7 @@ def assert_rejection(
         reply = api.await_args_list[0].args[1]
     assert isinstance(reply, SendMessage)
     assert reply.chat_id == OWNER
-    assert "Сохранено" not in reply.text
+    assert "сохранена на сервере" not in reply.text
     for marker in (TOKEN, "secret-marker", *extra_markers):
         assert marker not in caplog.text
         assert marker not in reply.text
@@ -211,7 +215,7 @@ def assert_rejection(
         (incoming(text=""), EMPTY_HINT),
         (incoming(text="/note"), EMPTY_HINT),
         (incoming(text="/note \n  "), EMPTY_HINT),
-        (incoming(text="/task secret-marker"), COMMAND_HINT),
+        (incoming(text="/task"), "Пришлите текст задачи после /task"),
         (incoming(text="/private_on"), COMMAND_HINT),
         (incoming(text="/private_on\u00a0secret-marker"), COMMAND_HINT),
         (incoming(text="/private_off"), COMMAND_HINT),
@@ -399,3 +403,63 @@ def test_invalid_settings_stop_before_telegram(
     for marker in (TOKEN, "secret-marker", str(OWNER)):
         assert marker not in str(stopped.value)
         assert marker not in caplog.text
+
+
+def assert_saved_task(task: Path, body: str) -> UUID:
+    document = task.read_text(encoding="utf-8")
+    assert document.startswith("---\n")
+    header, content = document[4:].split("\n---\n", 1)
+    assert content == body
+    properties = YAML(typ="safe").load(header)
+    task_id = UUID(properties["id"])
+    assert task.name == f"20240101-000000-{task_id}.md"
+    assert properties == {
+        "type": "task",
+        "id": str(task_id),
+        "created": "2024-01-01T00:00:00+00:00",
+        "source": "telegram",
+        "status": "active",
+    }
+    return task_id
+
+
+def test_task_and_note_have_separate_complete_files_before_reply(
+    tmp_path: Path,
+) -> None:
+    assert_task_and_note(tmp_path, None)
+
+
+def assert_task_and_note(tmp_path: Path, database: str | None) -> None:
+    bot = Bot(TOKEN)
+    dispatcher = create_dispatcher(OWNER, tmp_path, database)
+    body = "Изучить Rust"
+    confirmed: set[Path] = set()
+
+    async def intercept(bot: Bot, method: SendMessage, **kwargs: object) -> Message:
+        assert isinstance(method, SendMessage) and method.chat_id == OWNER
+        (path,) = set((tmp_path / "Inbox").iterdir()) - confirmed
+        if not confirmed:
+            assert_saved_task(path, body)
+            assert "Задача" in method.text and "без срока" in method.text
+            assert "напоминан" in method.text and path.name in method.text
+        else:
+            assert_saved_note(path, body)
+            assert method.text == f"Заметка сохранена на сервере\n{path.name}"
+        confirmed.add(path)
+        return Message(
+            message_id=100 + len(confirmed),
+            date=datetime.fromtimestamp(1704067201, UTC),
+            text=method.text,
+            chat=Chat(id=OWNER, type="private"),
+        )
+
+    with patch.object(bot.session, "make_request", side_effect=intercept):
+        for index, command in enumerate(("/task", "/note"), start=1):
+            update = incoming(
+                message_id=index,
+                text=f"{command} {body}",
+                entities=[{"type": "bot_command", "offset": 0, "length": 5}],
+            ).model_copy(update={"update_id": index})
+            asyncio.run(dispatcher.feed_update(bot, update))
+    assert set(tmp_path.rglob("*.md")) == confirmed
+    assert len({path.stem[-36:] for path in confirmed}) == 2

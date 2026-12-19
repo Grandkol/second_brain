@@ -3,24 +3,71 @@ import logging
 import os
 import re
 from contextlib import suppress
-from datetime import datetime
 from pathlib import Path
 from typing import Never
+from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram import Bot, Dispatcher, loggers
 from aiogram.enums import ContentType
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
-from aiogram.types import Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from second_brain.delivery import (
+    Capture,
     MessageKey,
-    capture_note,
+    PartialPublication,
+    Question,
+    capture_message,
     initialize,
     mark_answered,
+    mark_prompt,
+    prompt_key,
+    reply_key,
     unanswered,
 )
-from second_brain.vault import AmbiguousNote, WriteFailure, save_note
+from second_brain.digest_file import update_file
+from second_brain.digests import refresh_digest_file
+from second_brain.outages import delivery_status, record_restart, request_retry
+from second_brain.preferences import preferences, settings
+from second_brain.privacy import privacy_command
+from second_brain.recognition import Fast
+from second_brain.reminders import interrupted, send_due
+from second_brain.series import series_hint
+from second_brain.summary_pages import read_page
+from second_brain.task_actions import (
+    DatePrompt,
+    apply_action,
+    card_buttons,
+    pending_actions,
+    remember_prompt,
+)
+from second_brain.task_conflicts import repeat_choice
+from second_brain.task_lists import (
+    OPEN,
+    VIEWS,
+    active_tasks,
+    open_command,
+    telegram_list,
+    views,
+)
+from second_brain.task_sync import synchronize
+from second_brain.task_versions import TaskSession, confirm_common
+from second_brain.tasks import (
+    DEFAULT_ZONE,
+    Clock,
+    InvalidTask,
+    read_task,
+    schedule,
+    utc_now,
+)
+from second_brain.vault import AmbiguousNote, DocumentKind, WriteFailure, save_document
 
 NON_TEXT_INPUT = {
     ContentType.ANIMATION,
@@ -52,7 +99,13 @@ class RegistrationError(Exception):
 
 
 def create_dispatcher(
-    owner_id: int, vault: Path, database: str | None = None
+    owner_id: int,
+    vault: Path,
+    database: str | None = None,
+    *,
+    clock: Clock = utc_now,
+    zone: str = DEFAULT_ZONE,
+    fast: Fast | None = None,
 ) -> Dispatcher:
     if database is not None:
         initialize(database)
@@ -80,7 +133,94 @@ def create_dispatcher(
         text = message.text
         if text is None:
             return
-        if command := re.match(r"/note(?:\s|$)", text):
+        if database and text.rstrip() in (
+            "/private_on",
+            "/private_off",
+            "/save_private",
+        ):
+            try:
+                status = await asyncio.to_thread(
+                    privacy_command,
+                    database,
+                    bot.id,
+                    owner_id,
+                    message.message_id,
+                    text.rstrip(),
+                )
+            except psycopg.Error:
+                await registration_failed(bot)
+            await message.answer(status)
+            return
+        if database and re.match(r"/sync(?:\s|$)", text):
+            await message.answer(
+                await asyncio.to_thread(
+                    confirm_common,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    text,
+                    clock(),
+                )
+            )
+            repeated = await asyncio.to_thread(
+                repeat_choice, database, vault, bot.id, owner_id, text
+            )
+            if repeated:
+                await message.answer(repeated.text, reply_markup=repeated.markup)
+            return
+        if database and re.match(r"/settings(?:\s|$)", text):
+            answer = await asyncio.to_thread(
+                settings,
+                database,
+                bot.id,
+                owner_id,
+                zone,
+                message.message_id,
+                message.date,
+                text,
+            )
+            await message.answer(answer)
+            return
+        if database and (text in VIEWS or OPEN.fullmatch(text)):
+            current = await asyncio.to_thread(
+                preferences, database, bot.id, owner_id, zone
+            )
+            local = clock().astimezone(ZoneInfo(current.zone))
+            tasks = await asyncio.to_thread(
+                active_tasks, vault, database, bot.id, owner_id
+            )
+            if text in VIEWS:
+                lists = views(tasks, local)
+                warning = await asyncio.to_thread(
+                    update_file, database, bot.id, owner_id, vault, lists, local
+                )
+                title = f"{warning}\n{VIEWS[text]}" if warning else VIEWS[text]
+                status = await asyncio.to_thread(
+                    delivery_status, database, bot.id, owner_id
+                )
+                if status:
+                    title = f"{status}\n{title}"
+                for page in telegram_list(title, lists[text], local):
+                    await message.answer(page)
+            else:
+                task = next(
+                    (
+                        t
+                        for t in views(tasks, local)["/tasks"]
+                        if open_command(t) == text
+                    ),
+                    None,
+                )
+                if task:
+                    markup = await asyncio.to_thread(
+                        card_buttons, database, bot.id, owner_id, task
+                    )
+                    await message.answer(task.card(local), reply_markup=markup)
+                else:
+                    await message.answer("Активная задача не найдена.")
+            return
+        kind: DocumentKind = "note"
+        if command := re.match(r"/(note|task)(?:\s|$)", text):
+            if command[1] == "task":
+                kind = "task"
             text = text[command.end() :]
         elif any(
             entity.type == "bot_command" and entity.offset == 0
@@ -90,38 +230,248 @@ def create_dispatcher(
                 "Команда пока не поддерживается. Для заметки используйте /note с текстом."
             )
             return
+        elif database and message.reply_to_message and text.strip():
+            try:
+                if await handle_action(
+                    bot, message.reply_to_message.message_id, text=text
+                ):
+                    return
+                reply = await asyncio.to_thread(
+                    reply_key,
+                    database,
+                    bot.id,
+                    owner_id,
+                    message.reply_to_message.message_id,
+                )
+            except (psycopg.Error, OSError):
+                await registration_failed(bot)
+            if reply:
+                await deliver(bot, reply[0], None, reply[1], text)
+                return
         if not text.strip():
-            await message.answer("Пришлите текст заметки отдельно или после /note.")
+            await message.answer(
+                "Пришлите текст задачи после /task."
+                if kind == "task"
+                else "Пришлите текст заметки отдельно или после /note."
+            )
             return
-        await deliver(bot, message.message_id, (message.date, text))
+        await deliver(
+            bot,
+            message.message_id,
+            Capture(
+                message.date,
+                text,
+                kind,
+                zone,
+                command is None,
+                message.reply_to_message.message_id
+                if message.reply_to_message
+                else None,
+            ),
+        )
+
+    @dispatcher.callback_query()
+    async def choose(query: CallbackQuery, bot: Bot) -> None:
+        message = query.message
+        if (
+            database is None
+            or query.from_user.id != owner_id
+            or not isinstance(message, Message)
+            or message.chat.id != owner_id
+            or message.chat.type != "private"
+            or not query.data
+            or not re.fullmatch(
+                "(skip|act|exit|task|note|both|retry|page):[0-9a-f]{32}", query.data
+            )
+        ):
+            return
+        prefix, value = query.data.split(":")
+        token = UUID(hex=value)
+        if prefix == "page":
+            result = await asyncio.to_thread(
+                read_page, database, bot.id, owner_id, token
+            )
+            if result:
+                await message.answer(result.text, reply_markup=result.markup)
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            return
+        if prefix == "retry":
+            await asyncio.to_thread(
+                request_retry, database, bot.id, owner_id, token, clock()
+            )
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            return
+        if prefix in ("act", "exit"):
+            await handle_action(bot, token, cancel=prefix == "exit")
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            return
+        try:
+            key = await asyncio.to_thread(prompt_key, database, bot.id, owner_id, token)
+        except (psycopg.Error, OSError):
+            await registration_failed(bot)
+        if key:
+            await deliver(
+                bot,
+                key.message_id,
+                None,
+                token,
+                choice=None if prefix == "skip" else prefix,
+            )
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+
+    async def handle_action(
+        bot: Bot, token: UUID | int, *, text: str | None = None, cancel: bool = False
+    ) -> bool:
+        assert database is not None
+        now = clock()
+        try:
+            result = await asyncio.to_thread(
+                apply_action,
+                TaskSession(database, vault, bot.id, owner_id),
+                token,
+                now,
+                text=text,
+                cancel=cancel,
+                default_zone=zone,
+            )
+            if result is None:
+                return False
+            if isinstance(result, DatePrompt):
+                reply = await bot.send_message(
+                    owner_id, result.text, reply_markup=result.markup
+                )
+                await asyncio.to_thread(
+                    remember_prompt,
+                    database,
+                    result.token,
+                    reply.message_id,
+                )
+            else:
+                markup = await asyncio.to_thread(
+                    card_buttons, database, bot.id, owner_id, result
+                )
+                await bot.send_message(owner_id, result.card(now), reply_markup=markup)
+        except psycopg.Error:
+            await registration_failed(bot)
+        except (InvalidTask, OSError):
+            await bot.send_message(
+                owner_id,
+                "Не удалось проверить задачу и расписание. Проверьте файл и перезапустите бота.",
+            )
+        return True
 
     @dispatcher.startup()
     async def recover(bot: Bot) -> None:
         if database is not None:
             try:
                 ids = await asyncio.to_thread(unanswered, database, bot.id, owner_id)
+                tokens = await asyncio.to_thread(
+                    pending_actions, database, bot.id, owner_id
+                )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
+            for token in tokens:
+                await handle_action(bot, token)
             for message_id in ids:
                 await deliver(bot, message_id, None)
+            await asyncio.to_thread(
+                record_restart, database, bot.id, owner_id, vault, clock()
+            )
+            await synchronize(bot, owner_id, vault, database, clock(), rebuild=True)
+
+    def confirmation(
+        kind: DocumentKind, name: str, properties: dict[str, object]
+    ) -> str:
+        if kind == "task":
+            if not properties:
+                return f"Задача сохранена на сервере без срока и напоминаний.\n{name}"
+            return f"Задача сохранена на сервере. {schedule(properties).describe()}.{series_hint(properties)}\n{name}"
+        return f"Заметка сохранена на сервере\n{name}"
 
     async def deliver(
-        bot: Bot, message_id: int, payload: tuple[datetime, str] | None
+        bot: Bot,
+        message_id: int,
+        payload: Capture | None,
+        token: UUID | None = None,
+        correction: str | None = None,
+        choice: str | None = None,
     ) -> None:
         try:
             if database is None:
                 assert payload is not None
-                name = save_note(vault, *payload)
-                await bot.send_message(owner_id, f"Сохранено на сервере\n{name}")
+                name = save_document(
+                    vault, payload.created, payload.text, kind=payload.kind
+                )
+                await bot.send_message(owner_id, confirmation(payload.kind, name, {}))
                 return
 
             key = MessageKey(bot.id, owner_id, message_id)
             try:
-                note_id, result = await asyncio.to_thread(
-                    capture_note, database, vault, key, payload
+                outcome = await asyncio.to_thread(
+                    capture_message,
+                    database,
+                    vault,
+                    key,
+                    payload,
+                    clock(),
+                    token,
+                    correction,
+                    choice,
+                    fast,
                 )
+                if outcome is None:
+                    return
+                if isinstance(outcome, Question):
+                    options = (
+                        [
+                            ("task", "Создать задачу"),
+                            ("note", "Сохранить заметку"),
+                            ("both", "Создать оба"),
+                        ]
+                        if outcome.intent
+                        else [("skip", "Без срока")]
+                    )
+                    rows = [
+                        [
+                            InlineKeyboardButton(
+                                text=label,
+                                callback_data=f"{action}:{outcome.token.hex}",
+                            )
+                        ]
+                        for action, label in options
+                    ]
+                    reply = await bot.send_message(
+                        owner_id,
+                        outcome.text,
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                    )
+                    await asyncio.to_thread(
+                        mark_prompt, database, outcome, reply.message_id
+                    )
+                    return
+                (
+                    document_id,
+                    kind,
+                    result,
+                    properties,
+                    source_id,
+                    source_name,
+                    notice,
+                ) = outcome
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
+        except PartialPublication as partial:
+            await bot.send_message(
+                owner_id,
+                f"Заметка сохранена на сервере. UUID {partial.source_id}\n"
+                f"Задача и расписание не подтверждены. UUID задачи {partial.task_id}\n"
+                "Проверьте хранилище и базу данных. Сохраните все версии и перезапустите бота.",
+            )
+            return
         except AmbiguousNote as error:
             await bot.send_message(
                 owner_id,
@@ -147,19 +497,35 @@ def create_dispatcher(
                 )
             await bot.send_message(owner_id, advice)
             return
+        lock = "🔒 " if properties.get("private") else ""
         if result is None:
-            await bot.send_message(
-                owner_id, f"Заметка уже была сохранена на сервере. UUID {note_id}"
-            )
+            label = "Задача" if kind == "task" else "Заметка"
+            answer = f"{label} уже была сохранена на сервере. UUID {document_id}"
+            if source_id:
+                answer += f"\nЗаметка уже была сохранена на сервере. UUID {source_id}"
+            await bot.send_message(owner_id, lock + notice + answer)
         else:
-            await bot.send_message(owner_id, f"Сохранено на сервере\n{result}")
-        await asyncio.to_thread(mark_answered, database, note_id)
+            markup = None
+            if kind == "task":
+                task = await asyncio.to_thread(read_task, vault, Path("Inbox") / result)
+                if task.id != document_id:
+                    raise RegistrationError
+                markup = await asyncio.to_thread(
+                    card_buttons, database, bot.id, owner_id, task
+                )
+            answer = confirmation(kind, result, properties)
+            if source_name:
+                answer += "\n" + confirmation("note", source_name, {})
+            await bot.send_message(
+                owner_id, lock + notice + answer, reply_markup=markup
+            )
+        await asyncio.to_thread(mark_answered, database, document_id)
 
     async def registration_failed(bot: Bot) -> Never:
         with suppress(TelegramAPIError, OSError):
             await bot.send_message(
                 owner_id,
-                "Не удалось проверить сохранение заметки. Проверьте сервер и подключение "
+                "Не удалось проверить сохранение. Проверьте сервер и подключение "
                 "к базе данных. Сохраните исходное сообщение до проверки.",
             )
         raise RegistrationError from None
@@ -177,23 +543,69 @@ def _safe_diagnostic(record: logging.LogRecord) -> bool:
     return True
 
 
-async def _poll(bot: Bot, dispatcher: Dispatcher) -> None:
-    async with bot:
-        await bot.me()
-        await dispatcher.emit_startup(bot=bot)
+async def run_bot(
+    bot: Bot, owner_id: int, vault: Path, database: str, *, clock: Clock = utc_now
+) -> None:
+    dispatcher = create_dispatcher(owner_id, vault, database, clock=clock)
+
+    async def worker() -> None:
+        failed = False
+        while True:
+            # A transient database outage must not cancel polling in the middle
+            # of registering an update or warning the owner.
+            try:
+                if failed:
+                    await asyncio.to_thread(interrupted, database, bot.id, owner_id)
+                await send_due(bot, owner_id, vault, database, clock())
+                failed = False
+            except psycopg.OperationalError:
+                failed = True
+            await asyncio.sleep(1)
+
+    async def refresh() -> None:
+        while True:
+            await asyncio.sleep(60)
+            try:
+                warning = await asyncio.to_thread(
+                    refresh_digest_file, database, bot.id, owner_id, vault, clock()
+                )
+            except psycopg.OperationalError:
+                continue
+            if warning:
+                with suppress(TelegramAPIError, OSError):
+                    await bot.send_message(owner_id, warning)
+
+    async def poll() -> None:
         offset = None
         while True:
             try:
                 updates = await bot.get_updates(
-                    offset=offset, timeout=30, allowed_updates=["message"]
+                    offset=offset,
+                    timeout=30,
+                    allowed_updates=["message", "callback_query"],
                 )
                 for update in updates:
-                    if update.message:
+                    if update.message or update.callback_query:
                         await dispatcher.feed_update(bot, update)
                     # Only the next getUpdates request acknowledges this update.
                     offset = update.update_id + 1
             except (TelegramNetworkError, OSError):
                 await asyncio.sleep(1)
+
+    async with bot:
+        await bot.me()
+        await dispatcher.emit_startup(bot=bot)
+        jobs = [
+            asyncio.create_task(poll()),
+            asyncio.create_task(worker()),
+            asyncio.create_task(refresh()),
+        ]
+        try:
+            await asyncio.gather(*jobs)
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
 
 
 def main() -> None:
@@ -217,8 +629,7 @@ def main() -> None:
     for logger in (loggers.dispatcher, loggers.event, logging.getLogger("psycopg")):
         logger.addFilter(_safe_diagnostic)
     try:
-        dispatcher = create_dispatcher(int(owner), vault, database)
-        asyncio.run(_poll(Bot(token), dispatcher))
+        asyncio.run(run_bot(Bot(token), int(owner), vault, database))
     except (psycopg.Error, RegistrationError):
         raise SystemExit(
             "Проверьте сервер, TEST_DATABASE_URL и доступ к базе данных."

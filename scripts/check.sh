@@ -69,6 +69,10 @@ check "PostgreSQL + capture" "Check required delivery and restart tests." \
     tests/integration/test_delivery.py tests/integration/test_recovery.py \
     --required-tests=tests/required/capture.txt
 
+check "PostgreSQL + tasks" "Check task deadlines, retries and reminder delivery." \
+    compose run --rm --no-deps -T client .venv/bin/python -m pytest -v --tb=no -rN \
+    tests/integration/test_task*.py --required-tests=tests/required/tasks.txt
+
 if [ "$image_built" = yes ]; then
     blocked_by=
     check "Cleanup" "Follow docs/operations/check.md for $project." cleanup

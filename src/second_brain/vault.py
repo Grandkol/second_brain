@@ -3,9 +3,14 @@ import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
+from io import StringIO
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 from uuid import UUID, uuid4
+
+from ruamel.yaml import YAML
+
+type DocumentKind = Literal["note", "task"]
 
 
 class WriteFailure(Exception):
@@ -18,18 +23,53 @@ class AmbiguousNote(Exception):
         self.note_id = note_id
 
 
-def save_note(
+def task_markdown(properties: dict[str, object], text: str) -> str:
+    yaml = YAML(typ="safe")
+    yaml.default_flow_style = False
+    yaml.allow_unicode = True
+    yaml.indent(mapping=2, sequence=4, offset=2)
+    header = StringIO()
+    yaml.dump(properties, header)
+    return f"---\n{header.getvalue()}---\n{text}"
+
+
+def note_markdown(
+    note_id: UUID, created: datetime, text: str, private: bool = False
+) -> str:
+    created = created.astimezone(UTC)
+    marker = "private: true\n" if private else ""
+    return f"---\nid: {note_id}\ncreated: {created.isoformat()}\nsource: telegram\n{marker}---\n{text}"
+
+
+def save_document(
     vault: Path,
     date: datetime,
     text: str,
     note_id: UUID | None = None,
     *,
+    kind: DocumentKind = "note",
     resume: bool = False,
+    properties: dict[str, object] | None = None,
 ) -> str:
     created = date.astimezone(UTC)
     note_id = note_id or uuid4()
     name = f"{created:%Y%m%d-%H%M%S}-{note_id}.md"
-    content = f"---\nid: {note_id}\ncreated: {created.isoformat()}\nsource: telegram\n---\n{text}"
+    if kind == "task":
+        content = task_markdown(
+            {
+                "id": str(note_id),
+                "created": created.isoformat(),
+                "source": "telegram",
+                "type": "task",
+                "status": "active",
+                **(properties or {}),
+            },
+            text,
+        )
+    else:
+        content = note_markdown(
+            note_id, created, text, (properties or {}).get("private") is True
+        )
     try:
         _write(vault, name, note_id, content, resume)
     except OSError as error:
@@ -171,3 +211,41 @@ def _directory(path: str, parent: int | None = None) -> Iterator[int]:
         yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def document_directory(vault: Path, relative: Path) -> Iterator[int]:
+    if (
+        not vault.is_absolute()
+        or len(vault.parts) < 2
+        or ".." in vault.parts
+        or relative.is_absolute()
+        or ".." in relative.parts
+        or relative.suffix.lower() != ".md"
+    ):
+        raise OSError("Unsafe document path")
+    with ExitStack() as stack:
+        directory = stack.enter_context(_directory(vault.anchor))
+        for component in (vault / relative.parent).parts[1:]:
+            directory = stack.enter_context(_directory(component, directory))
+        yield directory
+
+
+def read_document(vault: Path, relative: Path) -> bytes:
+    with document_directory(vault, relative) as directory:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(relative.name, flags, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("Invalid document")
+            data = stream.read()
+            with document_directory(vault, relative) as current:
+                after = os.stat(relative.name, dir_fd=current, follow_symlinks=False)
+                if (
+                    not os.path.samestat(info, after)
+                    or info.st_ctime_ns != after.st_ctime_ns
+                    or info.st_size != len(data)
+                ):
+                    raise OSError("Document changed")
+            return data
