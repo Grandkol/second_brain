@@ -35,10 +35,10 @@ def test_local_lists_and_open_card(tmp_path: Path) -> None:
     app.now = datetime.fromisoformat("2026-10-06T00:01+03:00")
     assert "Звонок" not in app.message("/overdue").text
     app.now = app.now.replace(second=1)
-    today = app.message("/today").text
+    listing = app.message("/today")
+    today = listing.text
     assert "Звонок" in today and "Письмо" in today and "Долг" not in today
-    command = next(line.split()[-1] for line in today.splitlines() if "Звонок" in line)
-    card = app.message(command).text
+    card = app.open_task(listing, 2).text
     assert "активна" in card and "Звонок" in card
     week = app.message("/week").text
     assert "Обед" in week and "Рейс" not in week and "Долг" not in week
@@ -64,21 +64,22 @@ def test_settings_follow_owner_across_restart_and_keep_original_deadlines(
     )
     app.feed(incoming(text="/settings 11:00 UTC", chat={"id": OWNER, "type": "group"}))
     assert len(app.messages) == 2
-    assert "10:00 Europe/Moscow" in app.message("/settings").text
+    assert "10:00 Москва" in app.message("/settings").text
     app.message("/settings 09:30 Asia/Tokyo", 20)
     app.restart()
     assert "09:30 Asia/Tokyo" in app.message("/settings").text
     app.message("/settings 23:90 ../bad", 21)
     assert "09:30 Asia/Tokyo" in app.message("/settings").text
     app.message("/task Завтра Чтение", 22)
-    today = app.message("/today").text
+    listing = app.message("/today")
+    today = listing.text
     assert (
         "21:00" in today
         and "Звонок" in today
         and "Письмо" in today
         and "Чтение" not in today
     )
-    assert "07.10.2026 · Завтра Чтение" in app.message("/week").text
+    assert "07.10.2026\nЗавтра Чтение" in app.message("/week").text
     (card,) = app.tick("2026-10-06T12:00Z")
     assert "Звонок" in card.text
 

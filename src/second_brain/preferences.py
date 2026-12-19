@@ -60,10 +60,12 @@ def settings(
     text: str,
 ) -> str:
     fields = text.split()
-    hint = "Для изменения отправьте /settings 10:00 Europe/Moscow."
+    hint = "Изменить время · /settings 10:00"
     with psycopg.connect(database) as db:
         if len(fields) > 1:
             try:
+                if len(fields) == 2:
+                    fields.append(read_preferences(db, bot_id, owner_id, zone).zone)
                 _, hour, name = fields
                 if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", hour) or not re.fullmatch(
                     r"[A-Za-z0-9_+/-]{1,100}", name
@@ -79,4 +81,5 @@ def settings(
                 (bot_id, owner_id, message_id, sent, name, moment),
             )
         current = read_preferences(db, bot_id, owner_id, zone)
-    return f"Ежедневная сводка в {current.digest_time:%H:%M} {current.zone}. {hint}"
+    label = "Москва" if current.zone == DEFAULT_ZONE else current.zone
+    return f"Ежедневная сводка\n\n{current.digest_time:%H:%M} {label}\n\n{hint}\nСменить пояс · /settings ЧЧ:ММ пояс"

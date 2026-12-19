@@ -143,9 +143,10 @@ reminders: [due]
     assert not app.tick("2026-10-06T11:59Z")
     assert not app.tick("2026-10-06T12:00Z")
     assert app.read()["id"] == task_id
-    listing = app.message("/tasks", 4).text
+    page = app.message("/tasks", 4)
+    listing = page.text
     assert listing.count("Доклад") == 1 and "16:00" in listing
-    card = app.message(listing.split()[-1], 5)
+    card = app.open_task(page)
     assert "Доклад" in card.text and "16:00" in card.text
     (signal,) = app.tick("2026-10-06T13:00Z")
     assert "Доклад" in signal.text

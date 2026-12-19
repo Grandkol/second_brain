@@ -94,6 +94,10 @@ class Scenario:
         self.feed(incoming(text=text, message_id=message_id, date=self.sent))
         return self.messages[-1]
 
+    def open_task(self, listing: SendMessage, number: int = 1) -> SendMessage:
+        self.click(listing, f"Открыть {number}")
+        return self.messages[-1]
+
     def read(self) -> dict[str, object]:
         (task,) = self.vault.rglob("*.md")
         header, body = task.read_text()[4:].split("\n---\n", 1)

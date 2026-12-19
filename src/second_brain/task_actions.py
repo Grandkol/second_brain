@@ -26,7 +26,7 @@ from second_brain.task_versions import (
     snapshot,
 )
 from second_brain.task_write import changed, replace_document
-from second_brain.tasks import Task, parse_task, read_task, schedule
+from second_brain.tasks import DEFAULT_ZONE, Task, parse_task, read_task, schedule
 from second_brain.vault import document_directory
 
 
@@ -77,7 +77,7 @@ def action_buttons(
     actions: list[tuple[str, str]],
     signal: Signal | None = None,
 ) -> InlineKeyboardMarkup:
-    rows = []
+    rows: list[list[InlineKeyboardButton]] = []
     for action, label in actions:
         token = uuid4()
         db.execute(
@@ -95,9 +95,11 @@ def action_buttons(
                 occurrence_key(task),
             ),
         )
-        rows.append(
-            [InlineKeyboardButton(text=label, callback_data=f"act:{token.hex}")]
-        )
+        button = InlineKeyboardButton(text=label, callback_data=f"act:{token.hex}")
+        if rows and action in ("snooze", "choose"):
+            rows[-1].append(button)
+        else:
+            rows.append([button])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -138,7 +140,9 @@ def date_prompt(
                 raise Clarify()
             props = parse_schedule(value, now, zone, now)
             selected = str(props["due"])
-            suggestion = f"Новый срок пока не применён. {schedule(props).describe()}. "
+            suggestion = (
+                f"Новый срок пока не применён\n\n{schedule(props).describe()}\n\n"
+            )
             buttons.insert(
                 0,
                 InlineKeyboardButton(
@@ -166,9 +170,11 @@ def date_prompt(
                 task.occurrence,
             ),
         )
-    question = f"Ответьте на это сообщение датой ГГГГ-ММ-ДД с необязательным временем ЧЧ:ММ ({zone})."
+    question = "Ответьте датой ГГГГ-ММ-ДД. Можно добавить время ЧЧ:ММ."
+    if zone != DEFAULT_ZONE:
+        question += f" Другой пояс · {zone}"
     if selected or proposal:
-        question += " Чтобы уточнить время, пришлите только ЧЧ:ММ."
+        question += "\nЧтобы уточнить время, пришлите только ЧЧ:ММ."
     return DatePrompt(
         token, suggestion + question, InlineKeyboardMarkup(inline_keyboard=[buttons])
     )
