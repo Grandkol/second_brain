@@ -51,7 +51,9 @@ fi
 check "Format" "Run ruff format on the listed files." .venv/bin/ruff format --check src tests
 check "Lint" "Fix the listed Ruff violations." .venv/bin/ruff check --no-fix src tests
 check "Types" "Fix the listed mypy errors." .venv/bin/mypy src tests
-check "Tests" "Restore and run the package tests." .venv/bin/pytest tests --ignore=tests/integration
+check "Tests" "Restore required package and capture tests." \
+    .venv/bin/pytest -v --tb=no -rN tests --ignore=tests/integration \
+    --required-tests=tests/required/local.txt
 
 blocked_by=
 image_built=no
@@ -61,6 +63,11 @@ if [ "$status" = FAIL ]; then
     blocked_by="database setup"
 fi
 check "PostgreSQL + pgvector" "Check the pinned pgvector image and the required ranking test." compose run --rm --no-deps -T client
+
+check "PostgreSQL + capture" "Check required delivery and restart tests." \
+    compose run --rm --no-deps -T client .venv/bin/python -m pytest -v --tb=no -rN \
+    tests/integration/test_delivery.py tests/integration/test_recovery.py \
+    --required-tests=tests/required/capture.txt
 
 if [ "$image_built" = yes ]; then
     blocked_by=

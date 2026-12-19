@@ -1,17 +1,39 @@
+from pathlib import Path
+
 import pytest
 
-any_test_passed = False
+passed: set[str] = set()
+
+
+def read_required(path: str) -> set[str]:
+    try:
+        required = set(Path(path).read_text(encoding="utf-8").split())
+    except OSError as error:
+        raise pytest.UsageError(f"Cannot read required test list: {path}") from error
+    if not required:
+        raise pytest.UsageError(f"Empty required test list: {path}")
+    return required
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--required-tests",
+        type=read_required,
+        help="File listing the pytest node IDs that must pass, one per line.",
+    )
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
-    global any_test_passed
-    if report.when == "call" and report.passed:
-        any_test_passed = True
+    if not report.passed or hasattr(report, "wasxfail"):
+        passed.discard(report.nodeid)
+    elif report.when == "call":
+        passed.add(report.nodeid)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
-    if exitstatus == pytest.ExitCode.OK and not any_test_passed:
+    required = session.config.getoption("--required-tests")
+    if exitstatus == pytest.ExitCode.OK and required and (missing := required - passed):
         pytest.exit(
-            "No tests passed (all tests skipped or xfailed). Restore required tests.",
+            "Required tests did not pass:\n" + "\n".join(sorted(missing)),
             returncode=pytest.ExitCode.TESTS_FAILED,
         )

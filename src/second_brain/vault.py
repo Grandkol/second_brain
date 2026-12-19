@@ -1,0 +1,173 @@
+import os
+import stat
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import BinaryIO
+from uuid import UUID, uuid4
+
+
+class WriteFailure(Exception):
+    def __init__(self, error: OSError) -> None:
+        self.error = error
+
+
+class AmbiguousNote(Exception):
+    def __init__(self, note_id: UUID) -> None:
+        self.note_id = note_id
+
+
+def save_note(
+    vault: Path,
+    date: datetime,
+    text: str,
+    note_id: UUID | None = None,
+    *,
+    resume: bool = False,
+) -> str:
+    created = date.astimezone(UTC)
+    note_id = note_id or uuid4()
+    name = f"{created:%Y%m%d-%H%M%S}-{note_id}.md"
+    content = f"---\nid: {note_id}\ncreated: {created.isoformat()}\nsource: telegram\n---\n{text}"
+    try:
+        _write(vault, name, note_id, content, resume)
+    except OSError as error:
+        raise WriteFailure(error) from error
+    return name
+
+
+def _write(vault: Path, name: str, note_id: UUID, content: str, resume: bool) -> None:
+    with _inbox(vault, create=True) as (root, inbox):
+
+        def confirm_existing() -> bool:
+            if not _published(root, inbox, name, note_id, content.encode()):
+                return False
+            os.fsync(inbox)
+            _verify_inbox(vault, root, inbox)
+            return True
+
+        if resume and confirm_existing():
+            return
+        # An unnamed inode cannot be synced before its contents are complete.
+        fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=inbox)
+        with os.fdopen(fd, "w", encoding="utf-8") as note:
+            note.write(content)
+            note.flush()
+            os.fsync(fd)
+            try:
+                _publish(vault, root, inbox, fd, name)
+            except FileExistsError:
+                # A lost database session can let another writer finish first.
+                with suppress(AmbiguousNote):
+                    if confirm_existing():
+                        return
+                # Preserve both versions when the collision is ambiguous.
+                _publish(vault, root, inbox, fd, f".{name}.conflict")
+                raise
+
+
+def _verify_inbox(vault: Path, root: int, inbox: int) -> None:
+    with _inbox(vault, create=False) as (current_root, current_inbox):
+        if not os.path.sameopenfile(root, current_root) or not os.path.sameopenfile(
+            inbox, current_inbox
+        ):
+            raise OSError("Vault directory changed")
+
+
+def _publish(vault: Path, root: int, inbox: int, fd: int, name: str) -> None:
+    _verify_inbox(vault, root, inbox)
+    os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=inbox)
+    try:
+        os.fsync(inbox)
+    finally:
+        try:
+            _verify_inbox(vault, root, inbox)
+        except OSError:
+            # Remove only our link if the open directory left the Vault.
+            entry = os.stat(name, dir_fd=inbox, follow_symlinks=False)
+            if os.path.samestat(entry, os.fstat(fd)):
+                os.unlink(name, dir_fd=inbox)
+                os.fsync(inbox)
+            raise
+    if not os.path.samestat(
+        os.stat(name, dir_fd=inbox, follow_symlinks=False), os.fstat(fd)
+    ):
+        raise OSError("Published file changed")
+
+
+def _published(
+    root: int, inbox: int, name: str, note_id: UUID, expected: bytes
+) -> bool:
+    # Only the original document in Inbox can complete an interrupted write.
+    found = False
+    marker = str(note_id).encode()
+
+    def inspect(directory: int) -> None:
+        nonlocal found
+        for entry in os.listdir(directory):
+            info = os.stat(entry, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode) or entry == f".{name}.conflict":
+                raise AmbiguousNote(note_id)
+            if stat.S_ISDIR(info.st_mode):
+                with _directory(entry, directory) as child:
+                    inspect(child)
+                continue
+            if not entry.lower().endswith(".md"):
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise AmbiguousNote(note_id)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(entry, flags, dir_fd=directory)
+            with os.fdopen(fd, "rb") as note:
+                if not os.path.samestat(info, os.fstat(fd)):
+                    raise AmbiguousNote(note_id)
+                if entry == name and os.path.samestat(
+                    os.fstat(directory), os.fstat(inbox)
+                ):
+                    if note.read(len(expected) + 1) != expected:
+                        raise AmbiguousNote(note_id)
+                    found = True
+                elif _contains_uuid(note, marker):
+                    raise AmbiguousNote(note_id)
+
+    inspect(root)
+    return found
+
+
+def _contains_uuid(note: BinaryIO, marker: bytes) -> bool:
+    # Treat even a reference as ambiguous. Edits may invalidate the YAML header.
+    tail = b""
+    while chunk := note.read(65536):
+        data = tail + chunk.lower()
+        if marker in data:
+            return True
+        tail = data[-len(marker) :]
+    return False
+
+
+@contextmanager
+def _inbox(vault: Path, *, create: bool) -> Iterator[tuple[int, int]]:
+    if not vault.is_absolute() or len(vault.parts) < 2 or ".." in vault.parts:
+        raise OSError("Unsafe Vault path")
+    with ExitStack() as stack:
+        root = stack.enter_context(_directory(vault.anchor))
+        for component in vault.parts[1:]:
+            root = stack.enter_context(_directory(component, root))
+        if create:
+            try:
+                os.mkdir("Inbox", 0o700, dir_fd=root)
+            except FileExistsError:
+                pass
+            os.fsync(root)
+        with _directory("Inbox", root) as inbox:
+            yield root, inbox
+
+
+@contextmanager
+def _directory(path: str, parent: int | None = None) -> Iterator[int]:
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
