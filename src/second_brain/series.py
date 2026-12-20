@@ -32,7 +32,9 @@ def parse_task_schedule(
     next_week: bool = False,
 ) -> dict[str, object]:
     phrase = (correction or text).lower()
-    repeat = r"\b(?:кажд\w+|еже\w+|раз в \w+|по (?:" + "|".join(WEEKDAY) + r"))\b"
+    repeat = (
+        r"\b(?:кажд\w+|еже\w+|раз в \w+|по будням|по (?:" + "|".join(WEEKDAY) + r"))\b"
+    )
     if correction and not re.search(repeat, phrase) and re.search(repeat, text.lower()):
         original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
         phrase = re.sub(HOUR, "", re.sub(DAY, "", original)) + " " + phrase
@@ -44,6 +46,14 @@ def parse_task_schedule(
             matches = re.findall(pattern, original)
             if len(matches) == 1 and not re.search(pattern, phrase):
                 phrase = f"{matches[0]} {phrase}"
+    phrase = re.sub(
+        r"\bпо будням\b", "по понедельникам вторникам средам четвергам пятницам", phrase
+    )
+    phrase = re.sub(
+        r"\b(?:ежедневно|каждый день),? кроме воскресенья\b",
+        "по понедельникам вторникам средам четвергам пятницам субботам",
+        phrase,
+    )
     days = [
         code
         for code, pattern in zip(DAYS, WEEKDAY, strict=True)
