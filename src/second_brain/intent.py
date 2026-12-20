@@ -1,7 +1,7 @@
 import re
 
 from second_brain.dates import INTERVAL, NATURAL_DAY
-from second_brain.personal_time import CLOCK
+from second_brain.personal_time import CLOCK, normalized
 from second_brain.vault import DocumentKind
 
 ACTION = r"\b[а-яё]{2,}(?:ать|ять|еть|ить|ыть|уть|сти|зти)(?:ся)?\b"
@@ -9,7 +9,7 @@ WHEN = rf"(?:{NATURAL_DAY}|{INTERVAL}|{CLOCK}|\bкажд(?:ый|ую|ое|ые)\
 
 
 def local_intent(text: str) -> DocumentKind | None:
-    words = text.strip().lower()
+    words = normalized(text)
     if re.match(r"(?:идея|мысль|заметка)\b", words):
         return "note"
     if re.search(r"https?://", words) and re.search(ACTION, words):

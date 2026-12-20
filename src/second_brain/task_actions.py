@@ -1,6 +1,5 @@
 import json
 import os
-import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -9,9 +8,17 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from psycopg.types.json import Jsonb
 
-from second_brain.dates import Clarify, option_label, parse_schedule
+from second_brain.dates import (
+    Clarify,
+    local_time,
+    option_label,
+    parse_schedule,
+    with_known_part,
+)
 from second_brain.occurrences import change_occurrence, occurrence_key, selected
+from second_brain.personal_time import PersonalClock
 from second_brain.preferences import read_preferences
 from second_brain.reminder_rules import requested_rules
 from second_brain.reminders import Signal, reconcile
@@ -43,6 +50,8 @@ def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
     """)
     db.execute(
         "ALTER TABLE task_actions ADD COLUMN IF NOT EXISTS occurrence text NOT NULL DEFAULT '',"
+        " ADD COLUMN IF NOT EXISTS personal_clock jsonb,"
+        " ADD COLUMN IF NOT EXISTS next_week boolean,"
         " ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}'"
     )
 
@@ -132,20 +141,24 @@ def date_prompt(
     proposal: str | None,
     zone: str,
     sent: datetime | None = None,
+    clock: PersonalClock | None = None,
+    next_week: bool = False,
 ) -> DatePrompt:
     token = uuid4()
     suggestion = ""
     selected = None
     options: tuple[str, ...] = ()
     buttons = [InlineKeyboardButton(text="Выйти", callback_data=f"exit:{token.hex}")]
+    if clock is None:
+        current = read_preferences(db, bot_id, owner_id, zone, at=sent or now)
+        clock, next_week = current.clock, current.next_week
+    if not proposal and task.schedule.due:
+        proposal = task.schedule.due.isoformat()[:10]
     if text is not None:
-        value = text.strip()
-        if proposal and re.fullmatch(r"\d{1,2}:\d{2}", value):
-            value = proposal[:10] + " " + value
+        value = with_known_part(text, proposal)
         try:
-            current = read_preferences(db, bot_id, owner_id, zone, at=sent or now)
             props = parse_schedule(
-                value, sent or now, zone, now, next_week=current.next_week
+                value, sent or now, zone, now, next_week=next_week, clock=clock
             )
             if "due" not in props:
                 raise Clarify()
@@ -164,12 +177,14 @@ def date_prompt(
         except Clarify as error:
             suggestion = f"{error}. "
             options = error.choices
+            if error.known:
+                proposal = error.known
     with db.transaction():
         db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (previous,))
         db.execute(
             """INSERT INTO task_actions
-        (token,bot_id,owner_id,task_id,path,version,action,proposal,zone,occurrence,day_options)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (token,bot_id,owner_id,task_id,path,version,action,proposal,zone,occurrence,day_options,personal_clock,next_week)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 token,
                 bot_id,
@@ -182,13 +197,17 @@ def date_prompt(
                 zone,
                 task.occurrence,
                 list(options),
+                Jsonb(clock._asdict()),
+                next_week,
             ),
         )
     question = "Ответьте новым сроком, например «28 числа в 12» или ГГГГ-ММ-ДД ЧЧ:ММ."
     if zone != DEFAULT_ZONE:
         question += f" Другой пояс · {zone}"
-    if selected or proposal:
-        question += "\nЧтобы уточнить время, пришлите только ЧЧ:ММ."
+    if selected or proposal and len(proposal) >= 10:
+        question += (
+            "\nЧтобы оставить день, пришлите только время, например «в 7» или «18:00»."
+        )
     rows = [
         [
             InlineKeyboardButton(
@@ -303,13 +322,23 @@ def apply_action(
             token = prompt[0]
         key = (token, bot_id, owner_id)
         row = db.execute(
-            """SELECT task_id,path,version,action,proposal,occurrence,day_options FROM task_actions
+            """SELECT task_id,path,version,action,proposal,occurrence,day_options,personal_clock,next_week FROM task_actions
             WHERE token=%s AND bot_id=%s AND owner_id=%s""",
             key,
         ).fetchone()
         if not row:
             return None
-        task_id, path, version, action, proposal, occurrence, options = row
+        (
+            task_id,
+            path,
+            version,
+            action,
+            proposal,
+            occurrence,
+            options,
+            personal_clock,
+            next_week,
+        ) = row
         if day_index is not None:
             if not 0 <= day_index < len(options):
                 return None
@@ -404,7 +433,18 @@ def apply_action(
             )
         if action == "choose" or (text is not None and action != "reminders"):
             return date_prompt(
-                db, bot_id, owner_id, task, token, now, text, proposal, zone, sent
+                db,
+                bot_id,
+                owner_id,
+                task,
+                token,
+                now,
+                text,
+                proposal,
+                zone,
+                sent,
+                PersonalClock(**personal_clock) if personal_clock else None,
+                bool(next_week),
             )
         if action == "prompt":
             return task
@@ -419,15 +459,17 @@ def apply_action(
                 try:
                     if not text:
                         raise Clarify()
+                    current_preferences = read_preferences(
+                        db, bot_id, owner_id, zone, at=sent or now
+                    )
                     changes["reminders"] = requested_rules(
                         text.strip(),
                         task.schedule.due,
                         sent or now,
                         zone,
                         now,
-                        next_week=read_preferences(
-                            db, bot_id, owner_id, zone, at=sent or now
-                        ).next_week,
+                        next_week=current_preferences.next_week,
+                        clock=current_preferences.clock,
                     )
                     schedule({**task.properties, **changes})
                 except Clarify:
@@ -468,6 +510,20 @@ def apply_action(
             due = task.schedule.due
             if isinstance(due, datetime):
                 moment = datetime.combine(day, due.time())
+                try:
+                    local_time(moment, ZoneInfo(zone))
+                except Clarify:
+                    return date_prompt(
+                        db,
+                        bot_id,
+                        owner_id,
+                        task,
+                        token,
+                        now,
+                        f"{moment:%Y-%m-%d %H:%M}",
+                        day.isoformat(),
+                        zone,
+                    )
                 changes["due"] = moment.isoformat(
                     timespec="seconds" if moment.second else "minutes"
                 )

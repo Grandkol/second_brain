@@ -52,6 +52,9 @@ class PersonalClock(NamedTuple):
         return "\n".join(lines)
 
 
+DEFAULT_CLOCK = PersonalClock()
+
+
 def clock_time(value: str, clock: PersonalClock) -> time:
     if value == "днем":
         value = "днём"
@@ -69,3 +72,17 @@ def clock_time(value: str, clock: PersonalClock) -> time:
     elif clock.first <= hour <= clock.last and not number.startswith("0"):
         hour += 12
     return time(hour, 30 if half else 0)
+
+
+SPELLING = {
+    "завтро": "завтра",
+    "сегодян": "сегодня",
+    "понеделник": "понедельник",
+    "декобря": "декабря",
+    "черз": "через",
+}
+
+
+def normalized(text: str) -> str:
+    words = " ".join(text.lower().split())
+    return re.sub(r"\b[а-яё]+\b", lambda m: SPELLING.get(m[0], m[0]), words)

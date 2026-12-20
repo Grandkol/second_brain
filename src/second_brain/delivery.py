@@ -6,9 +6,9 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from second_brain.personal_time import PersonalClock
-from second_brain.dates import Clarify
+from second_brain.dates import Clarify, with_known_part
 from second_brain.intent import local_intent
+from second_brain.personal_time import DEFAULT_CLOCK, PersonalClock
 from second_brain.preferences import (
     initialize_preferences,
     read_preferences,
@@ -82,6 +82,7 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS category_plan jsonb,
             ADD COLUMN IF NOT EXISTS next_week boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS prompt uuid,
+            ADD COLUMN IF NOT EXISTS known_part text,
             ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS prompt_text text,
             ADD COLUMN IF NOT EXISTS previous_prompt_ids bigint[] NOT NULL DEFAULT '{}',
@@ -106,6 +107,10 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
             (bot_id, owner_id),
         )
         return [row[0] for row in rows]
+
+
+class Cancelled:
+    pass
 
 
 class Question(NamedTuple):
@@ -197,7 +202,14 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
                 """,
-                (*key, uuid4(), *payload, enabled or once, current.next_week,Jsonb(current.clock._asdict())),
+                (
+                    *key,
+                    uuid4(),
+                    *payload,
+                    enabled or once,
+                    current.next_week,
+                    Jsonb(current.clock._asdict()),
+                ),
             )
             resume = inserted.rowcount == 0
             if once and not resume:
@@ -217,7 +229,7 @@ def choose_schedule(
     proposal: Proposal | None,
     *,
     next_week: bool = False,
-    clock: PersonalClock = PersonalClock(),
+    clock: PersonalClock = DEFAULT_CLOCK,
 ) -> dict[str, object]:
     main, requested = split_reminders(pending)
     properties = parse_task_schedule(
@@ -249,7 +261,7 @@ def capture_message(
     correction: str | None = None,
     choice: str | None = None,
     fast: Fast | None = None,
-) -> Publication | Question | None:
+) -> Publication | Question | Cancelled | None:
     with psycopg.connect(database, autocommit=True) as db:
         # Session close releases the lock, including on failure. Hash collisions
         # only serialize unrelated messages. The complete key identifies each row.
@@ -260,7 +272,7 @@ def capture_message(
         resume = register_capture(db, key, payload)
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -285,8 +297,23 @@ def capture_message(
             next_week,
             options,
             personal_clock,
+            known_part,
         ) = row
         clock = PersonalClock(**personal_clock)
+        if (
+            token
+            and token == prompt
+            and choice == "abort"
+            and plan is None
+            and pending is not None
+        ):
+            db.execute(
+                """UPDATE telegram_captures
+                SET pending_text=NULL,prompt=NULL,answered=true,category_plan=NULL
+                WHERE note_id=%s""",
+                (document_id,),
+            )
+            return Cancelled()
         if token and choice and choice.startswith("day"):
             index = int(choice[3:])
             if not 0 <= index < len(options):
@@ -297,6 +324,8 @@ def capture_message(
         ):
             return None
         if pending is None:
+            if kind == "task" and plan is None:
+                return None
             return Publication(
                 document_id, kind, None, {"private": private}, source_id, source_name
             )
@@ -346,6 +375,8 @@ def capture_message(
                 if prompt and token is None and category_plan is None:
                     return Question(prompt, prompt_text, options=tuple(options))
                 try:
+                    if correction and known_part and not category_plan:
+                        correction = with_known_part(correction, known_part)
                     properties = category_plan or choose_schedule(
                         pending,
                         created,
@@ -353,7 +384,8 @@ def capture_message(
                         now,
                         correction,
                         proposal,
-                        next_week=next_week, clock=clock,
+                        next_week=next_week,
+                        clock=clock,
                     )
                     main, requested = split_reminders(pending)
                     matches = categories(main)
@@ -399,16 +431,17 @@ def capture_message(
                         uuid4(),
                         f"{lock}{notice}{error}"
                         + (f" · {zone}" if zone != DEFAULT_ZONE else "")
-                        + "\n\nДля другой даты ответьте «28 числа» или ГГГГ-ММ-ДД. Можно добавить время ЧЧ:ММ.",
+                        + "\n\nДля другой даты ответьте «28 числа» или ГГГГ-ММ-ДД. Если день известен, ответьте только временем, например «в 7» или «18:00».",
                         options=error.choices,
                     )
                     db.execute(
                         """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,
-                        category_plan=NULL,day_options=%s,previous_prompt_ids=previous_prompt_ids || prompt_ids,
+                        category_plan=NULL,known_part=%s,day_options=%s,previous_prompt_ids=previous_prompt_ids || prompt_ids,
                         prompt_ids='{}' WHERE note_id=%s""",
                         (
                             question.token,
                             question.text,
+                            error.known or known_part,
                             list(question.options),
                             document_id,
                         ),

@@ -6,8 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import psycopg
 from psycopg.types.json import Jsonb
 
-from second_brain.personal_time import PersonalClock, PARTS
-
+from second_brain.personal_time import PARTS, PersonalClock
 from second_brain.reminder_rules import DEFAULTS, parts, relative_rule
 from second_brain.tasks import DEFAULT_ZONE
 
@@ -56,7 +55,7 @@ def read_preferences(
     ).fetchone()
     return (
         Preferences(str(row[0]), row[1], bool(row[2]), PersonalClock(**row[3]))
-        if row and isinstance(row[1], time) and isinstance(row[3],dict)
+        if row and isinstance(row[1], time) and isinstance(row[3], dict)
         else Preferences(zone, time(10))
     )
 
@@ -111,7 +110,16 @@ def settings(
             db.execute(
                 """INSERT INTO task_preferences(bot_id,owner_id,message_id,sent,zone,digest_time,next_week,personal_clock)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                (bot_id, owner_id, message_id, sent, name, moment, next_week, Jsonb(clock._asdict())),
+                (
+                    bot_id,
+                    owner_id,
+                    message_id,
+                    sent,
+                    name,
+                    moment,
+                    next_week,
+                    Jsonb(clock._asdict()),
+                ),
             )
         current = read_preferences(db, bot_id, owner_id, zone)
     label = "Москва" if current.zone == DEFAULT_ZONE else current.zone
@@ -136,7 +144,11 @@ def reminder_preferences(
         ORDER BY category,sent DESC,message_id DESC""",
         (bot_id, owner_id, at, message_id),
     ):
-        if isinstance(category, str) and isinstance(values, list) and values != ["default"]:
+        if (
+            isinstance(category, str)
+            and isinstance(values, list)
+            and values != ["default"]
+        ):
             rules[category] = values
     return rules
 

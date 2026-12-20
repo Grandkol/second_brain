@@ -23,6 +23,7 @@ from aiogram.types import (
 
 from second_brain.dates import option_label
 from second_brain.delivery import (
+    Cancelled,
     Capture,
     MessageKey,
     PartialPublication,
@@ -341,7 +342,7 @@ def create_dispatcher(
                 await show_view(bot, data)
             return
         if not re.fullmatch(
-            "(skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
+            "(abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
             data,
         ):
             return
@@ -511,6 +512,9 @@ def create_dispatcher(
                 )
                 if outcome is None:
                     return
+                if isinstance(outcome, Cancelled):
+                    await bot.send_message(owner_id, "Создание отменено.")
+                    return
                 if isinstance(outcome, Question):
                     options = (
                         [
@@ -533,6 +537,8 @@ def create_dispatcher(
                             )
                             for label in outcome.categories
                         ]
+                    if not outcome.intent:
+                        options.append(("abort", "Отмена"))
                     rows = [
                         [
                             InlineKeyboardButton(
