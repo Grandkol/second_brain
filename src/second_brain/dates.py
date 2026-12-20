@@ -161,7 +161,9 @@ def with_known_part(text: str, known: str | None) -> str:
     value = normalized(text)
     if not known:
         return text
-    has_day = re.search(NATURAL_DAY, value)
+    has_day = re.search(NATURAL_DAY, value) or re.search(
+        rf"{WITHIN}|{DEADLINE_DAY}|до конца месяца", value
+    )
     has_time = re.search(EVENT, value) or re.search(
         CLOCK, re.sub(NATURAL_DAY, "", value)
     )
@@ -276,14 +278,36 @@ def parse_when(
 
 
 ENDPOINT = r"(?:\d{1,2}:\d{2}|\d{1,2}(?: (?:утра|дня|вечера|ночи))?)"
-EVENT = rf"\b(?:с ({ENDPOINT}) (?:до|по) ({ENDPOINT})|(?<![-\d])({ENDPOINT})\s*[–—-]\s*({ENDPOINT}))\b(?!:)"
+EVENT = rf"\b(?:с ({ENDPOINT}) (?:до|по) ({ENDPOINT})|(\d{{1,2}}:\d{{2}})\s*[–—-]\s*(\d{{1,2}}:\d{{2}}))\b(?!:)"
 
 WITHIN = r"\bв течение (?:\d{1,4}|одного|двух|тр[её]х) (?:дня|дней)\b"
-BOUNDARY = rf"\b(?:до|к|не позднее) (?:{NATURAL_DAY}|{CLOCK}|конца месяца|концу дня|обеда|\d{{1,2}}\b|пятнице\b)"
+DEADLINE_DAYS = {
+    form: day
+    for day, forms in zip(
+        WEEKDAYS,
+        (
+            ("понедельника", "понедельнику"),
+            ("вторника", "вторнику"),
+            ("среды", "среде"),
+            ("четверга", "четвергу"),
+            ("пятницы", "пятнице"),
+            ("субботы", "субботе"),
+            ("воскресенья", "воскресенью"),
+        ),
+        strict=True,
+    )
+    for form in forms
+}
+DEADLINE_DAY = rf"\b(?:до|к|не позднее) ({'|'.join(DEADLINE_DAYS)})\b"
+BOUNDARY = rf"\b(?:до|к|не позднее) (?:{NATURAL_DAY}|{CLOCK}|конца месяца|концу дня|обеда|\d{{1,2}}\b)"
 
 
 def has_deadline(text: str) -> bool:
-    return bool(re.search(rf"{WITHIN}|{BOUNDARY}", normalized(text)))
+    return bool(
+        re.search(
+            rf"{WITHIN}|{BOUNDARY}|{DEADLINE_DAY}", re.sub(EVENT, "", normalized(text))
+        )
+    )
 
 
 def deadline_phrase(text: str, today: date) -> str:
@@ -296,6 +320,7 @@ def deadline_phrase(text: str, today: date) -> str:
         )
         return (today + timedelta(days=count)).isoformat()
 
+    text = re.sub(DEADLINE_DAY, lambda m: DEADLINE_DAYS[m[1]], text)
     text = re.sub(WITHIN, after_days, text)
     text = text.replace("до конца месяца", "последний день месяца")
     return re.sub(

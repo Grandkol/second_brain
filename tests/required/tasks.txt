@@ -347,3 +347,10 @@ tests/integration/test_task_personal_time.py::test_calendar_spelling_needs_conte
 tests/integration/test_task_personal_time.py::test_calendar_spelling_needs_context[no-number]
 tests/integration/test_task_personal_time.py::test_calendar_spelling_needs_context[quoted]
 tests/integration/test_task_personal_time.py::test_typo_does_not_override_invalid_number
+tests/integration/test_task_events.py::test_deadline_forms[until]
+tests/integration/test_task_events.py::test_deadline_forms[by]
+tests/integration/test_task_events.py::test_deadline_forms[latest]
+tests/integration/test_task_events.py::test_deadline_forms[exact]
+tests/integration/test_task_events.py::test_deadline_forms[month]
+tests/integration/test_task_events.py::test_deadline_forms[quantity]
+tests/integration/test_task_events.py::test_move_to_deadline_with_explicit_warning

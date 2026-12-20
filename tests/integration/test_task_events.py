@@ -260,3 +260,46 @@ def test_deadline_survives_clarification_and_offline_edit(tmp_path: Path) -> Non
     assert "Срок завтра" in prior.text and "Крайний срок" in prior.text
     assert "due_kind: deadline" in copy.read_text()
     assert server.read_bytes() == copy.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [
+        ("до пятницы", "2026-10-09"),
+        ("к среде", "2026-10-07"),
+        ("не позднее четверга", "2026-10-08"),
+        ("до 18:30 завтра", "2026-10-06T18:30"),
+        ("до конца месяца", "2026-10-31"),
+        ("без срока, купить 2-3 тетради", None),
+    ],
+    ids=["until", "by", "latest", "exact", "month", "quantity"],
+)
+def test_deadline_forms(tmp_path: Path, phrase: str, expected: str | None) -> None:
+    app = Scenario(tmp_path)
+    card = app.message(f"/task Подготовить доклад {phrase}")
+    assert app.read().get("due") == expected
+    assert ("Крайний срок" in card.text) == bool(expected)
+
+
+def test_move_to_deadline_with_explicit_warning(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    card = app.message("/task Подготовить доклад")
+    identifier = app.read()["id"]
+    app.click(card, "Выбрать дату")
+    app.feed(
+        incoming(
+            text="к пятнице в 15, напомни за час",
+            message_id=4,
+            date=app.now,
+            reply_to_message=incoming(message_id=102).message,
+        )
+    )
+    preview = app.messages[-1]
+    assert "Крайний срок" in preview.text and "09.10.2026 14:00" in preview.text
+    assert "due" not in app.read()
+    app.click(preview, "Применить")
+    assert app.read()["id"] == identifier
+    assert app.read()["reminders"] == ["before 60"]
+    app.restart()
+    assert len(app.tick("2026-10-09T11:00Z")) == 1
+    assert not app.tick("2026-10-09T12:00Z")

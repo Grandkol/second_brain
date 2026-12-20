@@ -20,8 +20,8 @@ from second_brain.dates import (
 from second_brain.event_choices import EventNotice, MovedEvent, pair_buttons
 from second_brain.occurrences import change_occurrence, occurrence_key, selected
 from second_brain.personal_time import PersonalClock
-from second_brain.preferences import read_preferences
-from second_brain.reminder_rules import requested_rules
+from second_brain.preferences import read_preferences, reminder_preferences
+from second_brain.reminder_rules import needs_hour, requested_rules, split_reminders
 from second_brain.reminders import Signal, reconcile
 from second_brain.series import POLICIES, edit_series, series_choices
 from second_brain.task_conflicts import publish, versions
@@ -185,7 +185,8 @@ def date_prompt(
     if not proposal and task.schedule.due:
         proposal = task.schedule.due.isoformat()[:10]
     if text is not None:
-        value = with_known_part(text, proposal)
+        main, requested = split_reminders(text)
+        value = with_known_part(main, proposal)
         try:
             props = parse_schedule(
                 value, sent or now, zone, now, next_week=next_week, clock=clock
@@ -196,8 +197,30 @@ def date_prompt(
             if task.schedule.deadline:
                 props["due_kind"] = "deadline"
             selected = str(props["due"])
-            if "reminders" in task.properties:
+            due = schedule(props).due
+            if requested and due:
+                if task.occurrence:
+                    raise Clarify()
+                props["reminders"] = requested_rules(
+                    requested,
+                    due,
+                    sent or now,
+                    zone,
+                    now,
+                    next_week=next_week,
+                    clock=clock,
+                )
+            elif "reminders" in task.properties:
                 props["reminders"] = list(task.schedule.reminders)
+            elif props.get("due_kind") == "deadline" and not task.schedule.deadline:
+                defaults = reminder_preferences(
+                    db, bot_id, owner_id, sent or now, 2**63 - 1
+                )
+                props["reminders"] = [
+                    rule
+                    for rule in defaults["крайний срок"]
+                    if isinstance(due, datetime) or not needs_hour(rule)
+                ]
             suggestion = (
                 f"Новый срок пока не применён\n\n{schedule(props).describe(now)}\n\n"
             )
@@ -605,7 +628,11 @@ def apply_action(
                 changes.update(move_plan)
             changes["due"] = proposal
             changes["timezone"] = zone
-            if "reminders" not in task.properties and "T" in proposal:
+            if (
+                "reminders" not in changes
+                and "reminders" not in task.properties
+                and "T" in proposal
+            ):
                 changes["reminders"] = ["due"]
         elif action == "tomorrow":
             day = now.astimezone(ZoneInfo(zone)).date() + timedelta(days=1)
