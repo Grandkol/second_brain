@@ -1,6 +1,5 @@
 import asyncio
 import os
-import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,10 +11,13 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from second_brain.dates import EVENT, INTERVAL, NATURAL_DAY
-from second_brain.delivery import Capture, MessageKey, register_capture, reply_key
-from second_brain.intent import ACTION
-from second_brain.personal_time import CLOCK, SPOKEN, WORD_HOUR, normalized, spoken_hour
+from second_brain.delivery import (
+    Capture,
+    MessageKey,
+    draft_reply,
+    protect_draft,
+    register_capture,
+)
 from second_brain.privacy import shareable
 from second_brain.vault import WriteFailure, private_directory, read_audio, store_audio
 
@@ -101,18 +103,29 @@ def register(
                     key,
                 ).fetchone()
             )
+        reply = (
+            draft_reply(db, key.bot_id, key.chat_id, payload.reply_to)
+            if payload.classify and payload.reply_to is not None
+            else None
+        )
+        # The bot's question is not a source document. Recheck the draft's real source.
         try:
-            private = not shareable(
-                db, vault, key.bot_id, key.chat_id, payload.reply_to
+            private = bool(reply and reply.private) or not shareable(
+                db,
+                vault,
+                key.bot_id,
+                key.chat_id,
+                reply.source if reply and reply.token else payload.reply_to,
             )
         except WriteFailure:
             private = True
-        db.execute(
-            """UPDATE telegram_captures SET voice_file=%s,private=private OR %s,
-        voice_mode=(SELECT enabled FROM capture_privacy WHERE bot_id=%s AND owner_id=%s)
-        WHERE bot_id=%s AND chat_id=%s AND message_id=%s""",
-            (file_id, private, key.bot_id, key.chat_id, *key),
-        )
+        stored = db.execute(
+            """UPDATE telegram_captures SET voice_file=%s,private=private OR %s
+        WHERE bot_id=%s AND chat_id=%s AND message_id=%s RETURNING private""",
+            (file_id, private, *key),
+        ).fetchone()
+        if reply and reply.token and stored and stored[0]:
+            protect_draft(db, reply.token)
     return True
 
 
@@ -131,52 +144,36 @@ class VoiceJob:
 class VoicePrompt:
     capture_id: int | None
     token: UUID | None
+    resend: bool = False
 
 
 def voice_prompt(
-    database: str, bot_id: int, owner_id: int, prompt_id: int
+    database: str, bot_id: int, owner_id: int, prompt_id: int, identifier: UUID
 ) -> VoicePrompt | None:
-    reply = reply_key(database, bot_id, owner_id, prompt_id, voice=True)
-    if reply:
-        return VoicePrompt(*reply)
     with psycopg.connect(database) as db:
+        reply = draft_reply(db, bot_id, owner_id, prompt_id)
+        if reply:
+            if reply.token:
+                return VoicePrompt(reply.message_id, reply.token)
+            # A correction can have rotated the prompt just before a Telegram outage.
+            preview = db.execute(
+                """SELECT prompt FROM telegram_captures
+                WHERE bot_id=%s AND chat_id=%s AND message_id=%s
+                AND batch->>'voice_reply'=%s AND cardinality(prompt_ids)=0
+                AND pending_text IS NOT NULL AND plan IS NULL AND prompt IS NOT NULL""",
+                (bot_id, owner_id, reply.message_id, str(identifier)),
+            ).fetchone()
+            return (
+                VoicePrompt(reply.message_id, preview[0], True)
+                if preview
+                else VoicePrompt(reply.message_id, None)
+            )
         row = db.execute(
             """SELECT CASE WHEN NOT finished AND clicked IS NULL AND action IN ('prompt','apply') THEN token END
             FROM task_actions WHERE bot_id=%s AND owner_id=%s AND prompt_id=%s""",
             (bot_id, owner_id, prompt_id),
         ).fetchone()
         return VoicePrompt(None, row[0]) if row else None
-
-
-def spoken_correction(transcript: str) -> str | None:
-    """Interpret a standalone hour with two spoken zeroes only in a prompt reply."""
-    value = " ".join(transcript.lower().split()).rstrip(".!?")
-    match = re.fullmatch(
-        r"(?:в )?([0-9]{1,2}|(?:двадцать )?[а-яё]+)"
-        r"(?: *[-–—:] *| тире | )(?:0|ноль)(?: *[-–—.] *| тире | )?(?:0|ноль)",
-        value,
-    )
-    if match:
-        hour = match[1]
-        if word := WORD_HOUR.fullmatch("в " + hour):
-            hour = spoken_hour(word).removeprefix("в ")
-        if hour.isdigit():
-            return f"{int(hour):02d}:00" if int(hour) < 24 else None
-    if word := WORD_HOUR.fullmatch("в " + value.removeprefix("в ")):
-        return spoken_hour(word)
-    words = normalized(value)
-    if re.fullmatch(
-        rf"(?:{NATURAL_DAY} )?(?:{CLOCK}|в {CLOCK}|{EVENT})|{NATURAL_DAY}|{INTERVAL}",
-        words,
-    ):
-        return value
-    # Spoken numbers can have the same suffix as an infinitive.
-    if any(
-        m[0] not in SPOKEN and not m[0].endswith("дцать")
-        for m in re.finditer(ACTION, words)
-    ):
-        return transcript.strip()
-    return None
 
 
 def can_display(database: str, identifier: UUID, now: datetime) -> bool:

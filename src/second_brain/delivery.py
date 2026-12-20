@@ -165,30 +165,74 @@ def prompt_key(
         return MessageKey(bot_id, owner_id, row[0]) if row else None
 
 
+class DraftReply(NamedTuple):
+    message_id: int
+    token: UUID | None
+    private: bool
+    source: int | None
+
+
+def draft_reply(
+    db: Connection, bot_id: int, owner_id: int, prompt_id: int
+) -> DraftReply | None:
+    row = db.execute(
+        """SELECT message_id,CASE WHEN %s=ANY(prompt_ids) AND plan IS NULL
+          AND (batch IS NULL OR batch->>'editing' IS NOT NULL)
+          AND coalesce((batch->>'mode')::boolean,voice_mode,
+              CASE WHEN p.last_command>message_id THEN private ELSE p.enabled END)=p.enabled
+          THEN prompt END, private, reply_to
+        FROM telegram_captures c LEFT JOIN capture_privacy p ON p.bot_id=c.bot_id AND p.owner_id=c.chat_id
+        WHERE c.bot_id=%s AND c.chat_id=%s AND NOT classify
+        AND %s=ANY(prompt_ids || previous_prompt_ids)""",
+        (prompt_id, bot_id, owner_id, prompt_id),
+    ).fetchone()
+    return DraftReply(*row) if row else None
+
+
+def protect_draft(db: Connection, token: UUID) -> bool:
+    return bool(
+        db.execute(
+            """UPDATE telegram_captures SET private=true
+        WHERE prompt=%s AND pending_text IS NOT NULL AND plan IS NULL""",
+            (token,),
+        ).rowcount
+    )
+
+
 def reply_key(
-    database: str, bot_id: int, owner_id: int, message_id: int, *, voice: bool = False
+    database: str, bot_id: int, owner_id: int, message_id: int, *, text_id: int
 ) -> tuple[int, UUID | None] | None:
     with psycopg.connect(database) as db:
-        row = db.execute(
-            """SELECT message_id,CASE WHEN %s=ANY(prompt_ids) AND plan IS NULL
-            AND (NOT %s OR (
-              (batch IS NULL OR batch->>'editing' IS NOT NULL)
-              AND coalesce((batch->>'mode')::boolean,voice_mode,
-                  CASE WHEN p.last_command>message_id THEN private ELSE p.enabled END)=p.enabled
-            )) THEN prompt END
-            FROM telegram_captures c LEFT JOIN capture_privacy p ON p.bot_id=c.bot_id AND p.owner_id=c.chat_id
-            WHERE c.bot_id=%s AND c.chat_id=%s AND NOT classify
-            AND %s=ANY(prompt_ids || previous_prompt_ids)""",
-            (message_id, voice, bot_id, owner_id, message_id),
-        ).fetchone()
-        return (row[0], row[1]) if row else None
+        _, consume = privacy_mode(db, bot_id, owner_id)
+        reply = draft_reply(db, bot_id, owner_id, message_id)
+        if not reply:
+            return None
+        if consume and reply.token and protect_draft(db, reply.token):
+            db.execute(
+                "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s AND last_command<%s",
+                (bot_id, owner_id, text_id),
+            )
+        return reply.message_id, reply.token
 
 
-def mark_prompt(database: str, question: Question, message_id: int) -> None:
+def mark_prompt(
+    database: str,
+    question: Question,
+    message_ids: list[int],
+    *,
+    incomplete: bool = False,
+) -> None:
     with psycopg.connect(database) as db:
+        # A partial send must stay closed and allow recovery of the complete question.
         db.execute(
-            """UPDATE telegram_captures SET prompt_ids=array_append(prompt_ids,%s) WHERE prompt=%s AND plan IS NULL""",
-            (message_id, question.token),
+            """UPDATE telegram_captures SET prompt_ids=prompt_ids || %s::bigint[],
+                previous_prompt_ids=previous_prompt_ids || %s::bigint[]
+                WHERE prompt=%s AND plan IS NULL""",
+            (
+                [] if incomplete else message_ids,
+                message_ids if incomplete else [],
+                question.token,
+            ),
         )
 
 
@@ -236,8 +280,8 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
             inserted = db.execute(
                 """
                 INSERT INTO telegram_captures
-                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week, personal_clock)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week, personal_clock,voice_mode)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,%s)
                 ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
                 """,
                 (
@@ -247,6 +291,7 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
                     enabled or once,
                     current.next_week,
                     Jsonb(current.clock._asdict()),
+                    enabled,
                 ),
             )
             resume = inserted.rowcount == 0
@@ -285,6 +330,7 @@ def capture_message(
     fast: Fast | None = None,
     transcript: str | None = None,
     spool: Path | None = None,
+    voice_reply: UUID | None = None,
 ) -> Publication | BatchReceipt | Question | Cancelled | None:
     with psycopg.connect(database, autocommit=True) as db:
         # Session close releases the lock, including on failure. Hash collisions
@@ -429,6 +475,15 @@ def capture_message(
             elif correction and editing is not None:
                 entries[editing - 1] = planning.edit(entries[editing - 1], correction)
                 editing = None
+            elif choice == "resend":
+                if (
+                    not batch
+                    or plan
+                    or editing
+                    or prompt_ids
+                    or batch.get("voice_reply") != str(voice_reply)
+                ):
+                    return None
             elif plan or (
                 choice == "create"
                 and editing is None
@@ -450,7 +505,7 @@ def capture_message(
             elif token and not selected_task and choice != "create":
                 return None
             prompt, text, buttons = preview(
-                db, document_id, entries, private, now, editing, mode
+                db, document_id, entries, private, now, editing, mode, voice_reply
             )
             return Question(prompt, text, buttons=tuple(buttons))
         if choice and (choice.startswith("edit") or choice == "create"):

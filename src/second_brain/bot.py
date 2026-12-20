@@ -87,10 +87,10 @@ from second_brain.voice import (
     interrupted_voice,
     register,
     retry_prompt,
-    spoken_correction,
     voice_prompt,
     warn,
 )
+from second_brain.voice_corrections import spoken_correction
 
 NON_TEXT_INPUT = {
     ContentType.ANIMATION,
@@ -271,6 +271,7 @@ def create_dispatcher(
                     bot.id,
                     owner_id,
                     message.reply_to_message.message_id,
+                    text_id=message.message_id,
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
@@ -429,7 +430,7 @@ def create_dispatcher(
             reply = None
             if job.classify and job.reply_to is not None:
                 reply = await asyncio.to_thread(
-                    voice_prompt, database, bot.id, owner_id, job.reply_to
+                    voice_prompt, database, bot.id, owner_id, job.reply_to, identifier
                 )
                 if reply and reply.token is None:
                     await finish()
@@ -438,21 +439,22 @@ def create_dispatcher(
                         "Этот запрос уже закрыт или недоступен в текущем режиме. Ответьте на актуальный вопрос бота.",
                     )
                     return
-            try:
-                transcript = await speech.recognize(
-                    bot, job.file_id, identifier, database, clock
-                )
-                if transcript is None:
-                    await asyncio.to_thread(
-                        speech.clean, database, bot.id, owner_id, clock()
+            if not reply or not reply.resend:
+                try:
+                    transcript = await speech.recognize(
+                        bot, job.file_id, identifier, database, clock
                     )
-                    await bot.send_message(owner_id, "Срок хранения истёк.")
+                    if transcript is None:
+                        await asyncio.to_thread(
+                            speech.clean, database, bot.id, owner_id, clock()
+                        )
+                        await bot.send_message(owner_id, "Срок хранения истёк.")
+                        return
+                except Exception:  # noqa: BLE001 - decoder and Telegram errors can disclose audio or tokens
+                    await warn(
+                        bot, database, MessageKey(bot.id, owner_id, message_id), clock()
+                    )
                     return
-            except Exception:  # noqa: BLE001 - decoder and Telegram errors can disclose audio or tokens
-                await warn(
-                    bot, database, MessageKey(bot.id, owner_id, message_id), clock()
-                )
-                return
             if not await asyncio.to_thread(can_display, database, identifier, clock()):
                 await asyncio.to_thread(
                     speech.clean, database, bot.id, owner_id, clock()
@@ -466,6 +468,18 @@ def create_dispatcher(
                 )
                 return
             try:
+                if reply and reply.resend and reply.capture_id is not None:
+                    await deliver(
+                        bot,
+                        reply.capture_id,
+                        None,
+                        reply.token,
+                        choice="resend",
+                        voice_reply=identifier,
+                    )
+                    await finish()
+                    return
+                assert transcript is not None
                 for start in range(0, len(transcript), 2000):
                     await bot.send_message(
                         owner_id, "Расшифровка\n\n" + transcript[start : start + 2000]
@@ -484,7 +498,12 @@ def create_dispatcher(
                             )
                     elif correction:
                         await deliver(
-                            bot, reply.capture_id, None, reply.token, correction
+                            bot,
+                            reply.capture_id,
+                            None,
+                            reply.token,
+                            correction,
+                            voice_reply=identifier,
                         )
                     else:
                         hint = "Не удалось однозначно разобрать исправление. Ответьте на это сообщение текстом, например «в 15:00»."
@@ -493,7 +512,7 @@ def create_dispatcher(
                             mark_prompt,
                             database,
                             Question(reply.token, hint),
-                            followup.message_id,
+                            [followup.message_id],
                         )
                 if reply or (
                     job.classify
@@ -714,26 +733,44 @@ def create_dispatcher(
                         await listen(bot, message_id)
 
     async def send_pages(
-        bot: Bot, text: str, rows: list[list[InlineKeyboardButton]] | None = None
-    ) -> Message:
-        # Keep each part below Telegram's limit even for non-BMP characters.
-        while len(text) > 2000:
-            await bot.send_message(owner_id, text[:2000])
-            text = text[2000:]
-        while rows and len(rows) > 50:
-            # Keep the final confirmation and cancellation controls together.
-            await bot.send_message(
+        bot: Bot,
+        text: str,
+        rows: list[list[InlineKeyboardButton]] | None = None,
+        *,
+        question: Question | None = None,
+    ) -> None:
+        ids: list[int] = []
+
+        async def send(
+            part: str, buttons: list[list[InlineKeyboardButton]] | None = None
+        ) -> None:
+            sent = await bot.send_message(
                 owner_id,
-                text,
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows[:48]),
+                part,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+                if buttons
+                else None,
             )
-            rows = rows[48:]
-            text = "Действия со списком"
-        return await bot.send_message(
-            owner_id,
-            text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None,
-        )
+            ids.append(sent.message_id)
+
+        complete = False
+        try:
+            # Keep each part below Telegram's limit even for non-BMP characters.
+            while len(text) > 2000:
+                await send(text[:2000])
+                text = text[2000:]
+            while rows and len(rows) > 50:
+                # Keep the final confirmation and cancellation controls together.
+                await send(text, rows[:48])
+                rows = rows[48:]
+                text = "Действия со списком"
+            await send(text, rows)
+            complete = True
+        finally:
+            if database and question and ids:
+                await asyncio.to_thread(
+                    mark_prompt, database, question, ids, incomplete=not complete
+                )
 
     def confirmation(
         kind: DocumentKind, name: str, properties: dict[str, object]
@@ -750,6 +787,7 @@ def create_dispatcher(
         correction: str | None = None,
         choice: str | None = None,
         transcript: str | None = None,
+        voice_reply: UUID | None = None,
     ) -> None:
         try:
             if database is None:
@@ -775,6 +813,7 @@ def create_dispatcher(
                     fast,
                     transcript,
                     speech.directory if speech else None,
+                    voice_reply,
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
@@ -833,10 +872,7 @@ def create_dispatcher(
                         ]
                         for action, label in options
                     ]
-                    reply = await send_pages(bot, outcome.text, rows)
-                    await asyncio.to_thread(
-                        mark_prompt, database, outcome, reply.message_id
-                    )
+                    await send_pages(bot, outcome.text, rows, question=outcome)
                     return
                 (
                     document_id,

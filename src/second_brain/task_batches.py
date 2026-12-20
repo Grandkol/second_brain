@@ -141,6 +141,7 @@ def preview(
     now: datetime,
     editing: int | None,
     mode: bool,
+    voice_reply: UUID | None,
 ) -> tuple[UUID, str, list[tuple[str, str]]]:
     token = uuid4()
     db.execute(
@@ -153,6 +154,7 @@ def preview(
                     "items": [asdict(row) for row in rows],
                     "editing": editing,
                     "mode": mode,
+                    "voice_reply": str(voice_reply) if voice_reply else None,
                 }
             ),
             private,
@@ -166,7 +168,7 @@ def preview(
             token,
             (
                 f"{lock}Строка {editing} · {rows[editing - 1].text}\n\n"
-                "Ответьте на это сообщение новой формулировкой поручения вместе со сроком."
+                "Ответьте на любую часть этого вопроса. Укажите только время или новую формулировку поручения со сроком."
             ),
             [("abort", "Отмена")],
         )
