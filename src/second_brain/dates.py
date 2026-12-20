@@ -161,8 +161,12 @@ def with_known_part(text: str, known: str | None) -> str:
     value = normalized(text)
     if not known:
         return text
-    has_day = re.search(NATURAL_DAY, value)
-    has_time = re.search(CLOCK, re.sub(NATURAL_DAY, "", value))
+    has_day = re.search(NATURAL_DAY, value) or re.search(
+        rf"{WITHIN}|{DEADLINE_DAY}|до конца месяца", value
+    )
+    has_time = re.search(EVENT, value) or re.search(
+        CLOCK, re.sub(NATURAL_DAY, "", value)
+    )
     if len(known) == 5:
         if has_day and not has_time:
             return f"{text} {known}"
@@ -273,6 +277,59 @@ def parse_when(
     return day
 
 
+ENDPOINT = r"(?:\d{1,2}:\d{2}|\d{1,2}(?: (?:утра|дня|вечера|ночи))?)"
+EVENT = rf"\b(?:с ({ENDPOINT}) (?:до|по) ({ENDPOINT})|(\d{{1,2}}:\d{{2}})\s*[–—-]\s*(\d{{1,2}}:\d{{2}}))\b(?!:)"
+
+WITHIN = r"\bв течение (?:\d{1,4}|одного|двух|тр[её]х) (?:дня|дней)\b"
+DEADLINE_DAYS = {
+    form: day
+    for day, forms in zip(
+        WEEKDAYS,
+        (
+            ("понедельника", "понедельнику"),
+            ("вторника", "вторнику"),
+            ("среды", "среде"),
+            ("четверга", "четвергу"),
+            ("пятницы", "пятнице"),
+            ("субботы", "субботе"),
+            ("воскресенья", "воскресенью"),
+        ),
+        strict=True,
+    )
+    for form in forms
+}
+DEADLINE_DAY = rf"\b(?:до|к|не позднее) ({'|'.join(DEADLINE_DAYS)})\b"
+BOUNDARY = rf"\b(?:до|к|не позднее) (?:{NATURAL_DAY}|{CLOCK}|конца месяца|концу дня|обеда|\d{{1,2}}\b)"
+
+
+def has_deadline(text: str) -> bool:
+    return bool(
+        re.search(
+            rf"{WITHIN}|{BOUNDARY}|{DEADLINE_DAY}", re.sub(EVENT, "", normalized(text))
+        )
+    )
+
+
+def deadline_phrase(text: str, today: date) -> str:
+    def after_days(match: re.Match[str]) -> str:
+        value = match[0].split()[2].replace("ё", "е")
+        count = (
+            int(value)
+            if value.isdigit()
+            else {"одного": 1, "двух": 2, "трех": 3}[value]
+        )
+        return (today + timedelta(days=count)).isoformat()
+
+    text = re.sub(DEADLINE_DAY, lambda m: DEADLINE_DAYS[m[1]], text)
+    text = re.sub(WITHIN, after_days, text)
+    text = text.replace("до конца месяца", "последний день месяца")
+    return re.sub(
+        r"\b(?:до|к|не позднее) (\d{1,2})\b(?![.:]|-го| (?:числ[ао]|" + MONTH + r")\b)",
+        r"в \1",
+        text,
+    )
+
+
 def parse_schedule(
     text: str,
     created: datetime,
@@ -287,9 +344,16 @@ def parse_schedule(
         r"\bнапомни(?:ть)?\b", normalized(text).removeprefix("напомни ")
     )
     try:
+        event = re.search(EVENT, main)
+        if event:
+            start, end = event.groups()[:2] if event[1] else event.groups()[2:]
+            main = main[: event.start()] + "в " + start + main[event.end() :]
+        deadline = has_deadline(main)
+        if deadline:
+            main = deadline_phrase(main, created.astimezone(tz).date())
         due = parse_when(main, created, tz, next_week=next_week, clock=clock)
         if due is None:
-            if extra:
+            if extra or deadline:
                 raise Clarify()
             return {}
         day = due.date() if isinstance(due, datetime) else due
@@ -315,7 +379,7 @@ def parse_schedule(
             value = plain.isoformat(timespec="seconds" if plain.second else "minutes")
         else:
             value = due.isoformat()
-            if "к пятнице" in re.findall(DAY, main):
+            if deadline:
                 rules.extend(("prior_digest", "digest"))
         for item in extra:
             reminder = parse_when(
@@ -331,6 +395,23 @@ def parse_schedule(
     except (ValueError, OverflowError):
         raise Clarify() from None
     result: dict[str, object] = {"due": value, "timezone": zone}
+    if event:
+        if deadline or not isinstance(due, datetime):
+            raise Clarify(day)
+        try:
+            finish = local_time(
+                datetime.combine(
+                    day, clock_time(end if ":" in end else "в " + end, clock)
+                ),
+                tz,
+            )
+        except ValueError:
+            raise Clarify(day, reason="Проверьте время окончания события. ") from None
+        if finish <= due:
+            raise Clarify(day, reason="Окончание должно быть позже начала. ")
+        result["event_end"] = finish.replace(tzinfo=None).isoformat(timespec="minutes")
+    if deadline:
+        result["due_kind"] = "deadline"
     if rules:
         result["reminders"] = rules
     return result

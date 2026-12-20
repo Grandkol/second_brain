@@ -23,6 +23,13 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def duration(delta: timedelta) -> str:
+    hours, minutes = divmod(int(delta.total_seconds()) // 60, 60)
+    if not hours:
+        return f"{minutes} мин" if minutes else "менее минуты"
+    return f"{hours} ч" + (f" {minutes} мин" if minutes else "")
+
+
 @dataclass(frozen=True)
 class Schedule:
     due: date | None
@@ -30,6 +37,13 @@ class Schedule:
     reminders: tuple[str, ...]
     snoozed_until: datetime | None
     snoozed_from: datetime | None
+    deadline: bool = False
+    event_end: datetime | None = None
+
+    def event_label(self) -> str:
+        assert isinstance(self.due, datetime) and self.event_end
+        delta = self.event_end.astimezone(UTC) - self.due.astimezone(UTC)
+        return f"{self.due:%d.%m.%Y %H:%M}–{self.event_end:%H:%M} · {duration(delta)}"
 
     @property
     def version(self) -> str:
@@ -45,6 +59,8 @@ class Schedule:
     def signals(self) -> list[tuple[datetime, str]]:
         signals: dict[datetime, str] = {}
         for rule in self.reminders:
+            if rule.startswith("days_before "):
+                continue
             if rule.startswith("before "):
                 if isinstance(self.due, datetime):
                     signals[
@@ -79,11 +95,17 @@ class Schedule:
         zone = ZoneInfo(self.zone)
         suffix = "" if self.zone == DEFAULT_ZONE else f" · {self.zone}"
         if isinstance(self.due, datetime):
-            label = f"Срок · {self.due:%d.%m.%Y %H:%M}{suffix}"
+            label = (
+                f"Событие · {self.event_label()}{suffix}"
+                if self.event_end
+                else f"Срок · {self.due:%d.%m.%Y %H:%M}{suffix}"
+            )
         elif self.due:
             label = f"Срок · {self.due:%d.%m.%Y}"
         else:
             label = "Задача без срока"
+        if self.deadline:
+            label = label.replace("Срок", "Крайний срок")
         if not active:
             return f"{label}\nНапоминания отключены"
         lines = [label]
@@ -97,7 +119,11 @@ class Schedule:
                     lines.append(
                         f"{title} · {moment.astimezone(zone):%d.%m.%Y %H:%M}{suffix}"
                     )
-        days = []
+        days = [
+            f"за {r.split()[1]} дн."
+            for r in self.reminders
+            if r.startswith("days_before ")
+        ]
         if "prior_digest" in self.reminders:
             days.append("накануне")
         if "digest" in self.reminders:
@@ -130,6 +156,18 @@ def schedule(properties: dict[str, object]) -> Schedule:
             due = date.fromisoformat(value)
         else:
             due = local_time(datetime.fromisoformat(value), ZoneInfo(zone))
+    event_end = None
+    if properties.get("event_end") is not None:
+        event_end = local_time(
+            datetime.fromisoformat(str(properties["event_end"])), ZoneInfo(zone)
+        )
+        if (
+            not isinstance(due, datetime)
+            or event_end.date() != due.date()
+            or event_end <= due
+            or properties.get("due_kind") == "deadline"
+        ):
+            raise ValueError("Invalid event interval")
     reminders = properties.get("reminders", [])
     if not isinstance(reminders, list):
         raise TypeError("Invalid reminders")
@@ -141,6 +179,7 @@ def schedule(properties: dict[str, object]) -> Schedule:
             str(item)
             if item in ("due", "prior_digest", "digest")
             or re.fullmatch(r"on_day (?:[01]\d|2[0-3]):[0-5]\d", str(item))
+            or re.fullmatch(r"days_before [1-9]\d{0,3}", str(item))
             or re.fullmatch(r"before [1-9]\d{0,8}", str(item))
             else utc_moment(item).isoformat()
             for item in reminders
@@ -149,6 +188,8 @@ def schedule(properties: dict[str, object]) -> Schedule:
         utc_moment(properties["snoozed_from"])
         if snooze and properties.get("snoozed_from")
         else None,
+        properties.get("due_kind") == "deadline",
+        event_end,
     )
     # Reject an invalid local reminder before accepting a new or edited file.
     if any(rule.startswith(("on_day ", "before ")) for rule in plan.reminders):
