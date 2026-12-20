@@ -118,10 +118,11 @@ class Schedule:
         zone = ZoneInfo(self.zone)
         suffix = "" if self.zone == DEFAULT_ZONE else f" · {self.zone}"
         if isinstance(self.due, datetime):
+            hour = self.due.strftime("%H:%M:%S" if self.due.second else "%H:%M")
             label = (
                 f"Событие · {self.event_label()}{suffix}"
                 if self.event_end
-                else f"Срок · {self.due:%d.%m.%Y %H:%M}{suffix}"
+                else f"Срок · {self.due:%d.%m.%Y} {hour}{suffix}"
             )
         elif self.due:
             label = f"Срок · {self.due:%d.%m.%Y}"
