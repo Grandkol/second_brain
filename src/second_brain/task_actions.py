@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from datetime import UTC, datetime, timedelta
@@ -12,6 +13,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from second_brain.dates import Clarify, option_label, parse_schedule
 from second_brain.occurrences import change_occurrence, occurrence_key, selected
 from second_brain.preferences import read_preferences
+from second_brain.reminder_rules import requested_rules
 from second_brain.reminders import Signal, reconcile
 from second_brain.series import POLICIES, edit_series, series_choices
 from second_brain.task_conflicts import publish, versions
@@ -65,6 +67,8 @@ def card_buttons(
             actions.extend(POLICIES.items())
         if task.properties.get("missed_policy"):
             actions.append(("series", "Вся серия"))
+        if task.schedule.due and "series_id" not in task.properties:
+            actions.append(("reminders", "Напоминания"))
         if signal:
             actions.insert(1, ("snooze", "Отложить на час"))
         return action_buttons(db, bot_id, owner_id, task, actions, signal)
@@ -146,8 +150,10 @@ def date_prompt(
             if "due" not in props:
                 raise Clarify()
             selected = str(props["due"])
+            if "reminders" in task.properties:
+                props["reminders"] = list(task.schedule.reminders)
             suggestion = (
-                f"Новый срок пока не применён\n\n{schedule(props).describe()}\n\n"
+                f"Новый срок пока не применён\n\n{schedule(props).describe(now)}\n\n"
             )
             buttons.insert(
                 0,
@@ -396,7 +402,7 @@ def apply_action(
                 "Вся серия. Выберите новое правило или режим для будущих дат с завтрашнего дня. История, переносы и открытые долги сохранятся. Можно продолжить без новых долгов, оставить один самый ранний или накопить все.",
                 markup,
             )
-        if action == "choose" or text is not None:
+        if action == "choose" or (text is not None and action != "reminders"):
             return date_prompt(
                 db, bot_id, owner_id, task, token, now, text, proposal, zone, sent
             )
@@ -404,7 +410,44 @@ def apply_action(
             return task
         changes: dict[str, object] = {}
         series_edit = bool(occurrence and action in series_choices(task.properties))
-        if series_edit:
+        if action == "reminders" and task.schedule.due:
+            if clicked:
+                changes["reminders"] = json.loads(proposal)
+            elif text and text.strip().lower() == "отключить":
+                changes["reminders"] = []
+            else:
+                try:
+                    if not text:
+                        raise Clarify()
+                    changes["reminders"] = requested_rules(
+                        text.strip(),
+                        task.schedule.due,
+                        sent or now,
+                        zone,
+                        now,
+                        next_week=read_preferences(
+                            db, bot_id, owner_id, zone, at=sent or now
+                        ).next_week,
+                    )
+                    schedule({**task.properties, **changes})
+                except Clarify:
+                    hint = "Проверьте время напоминаний. " if text else ""
+                    buttons = [
+                        InlineKeyboardButton(
+                            text="Отключить", callback_data=f"mute:{token.hex}"
+                        ),
+                        InlineKeyboardButton(
+                            text="Выйти", callback_data=f"exit:{token.hex}"
+                        ),
+                    ]
+                    return DatePrompt(
+                        token,
+                        hint
+                        + "Ответьте новым списком напоминаний, например «за час и в 14:30» или «накануне и в день срока». Срок не изменится.",
+                        InlineKeyboardMarkup(inline_keyboard=[buttons]),
+                    )
+            proposal = json.dumps(changes["reminders"])
+        elif series_edit:
             changes = edit_series(task.properties, action, now)
         elif action == "apply":
             value = proposal.replace("T", " ")
@@ -416,10 +459,8 @@ def apply_action(
                 )
             changes["due"] = proposal
             changes["timezone"] = zone
-            rules = [item for item in task.schedule.reminders if item != "due"]
-            if "T" in proposal:
-                rules.insert(0, "due")
-            changes["reminders"] = rules
+            if "reminders" not in task.properties and "T" in proposal:
+                changes["reminders"] = ["due"]
         elif action == "tomorrow":
             day = now.astimezone(ZoneInfo(zone)).date() + timedelta(days=1)
             if "timezone" not in task.properties:
@@ -462,8 +503,8 @@ def apply_action(
         updated = changed(task, changes)
         if clicked is None:
             db.execute(
-                "UPDATE task_actions SET previous=%s,clicked=%s,target=%s,zone=%s WHERE token=%s",
-                (task.raw, now, updated.version, zone, token),
+                "UPDATE task_actions SET previous=%s,clicked=%s,target=%s,zone=%s,proposal=%s WHERE token=%s",
+                (task.raw, now, updated.version, zone, proposal, token),
             )
         elif target != updated.version:
             raise OSError("Unexpected update")

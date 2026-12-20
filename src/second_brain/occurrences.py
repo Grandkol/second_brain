@@ -88,13 +88,14 @@ def occurrences(
         rules = [
             rule
             for rule in task.schedule.reminders
-            if day == first or rule in ("due", "prior_digest", "digest")
+            if day == first
+            or rule in ("due", "prior_digest", "digest")
+            or rule.startswith(("before ", "on_day "))
         ]
         actual = change.get("moved", stamp(due))
         if "moved" in change:
-            rules = [rule for rule in rules if rule != "due"]
-            if "T" in actual:
-                rules.insert(0, "due")
+            if "T" in actual and "reminders" not in props:
+                rules.append("due")
         elif isinstance(due, datetime):
             try:
                 local_time(due, zone)
@@ -102,15 +103,20 @@ def occurrences(
                 if unclear is not None:
                     unclear.append(day)
                 continue
-        plan = schedule(
-            {
-                "due": actual,
-                "timezone": task.schedule.zone,
-                "reminders": rules,
-                "snoozed_until": change.get("snoozed"),
-                "snoozed_from": change.get("snoozed_from"),
-            }
-        )
+        try:
+            plan = schedule(
+                {
+                    "due": actual,
+                    "timezone": task.schedule.zone,
+                    "reminders": rules,
+                    "snoozed_until": change.get("snoozed"),
+                    "snoozed_from": change.get("snoozed_from"),
+                }
+            )
+        except Clarify:
+            if unclear is not None:
+                unclear.append(day)
+            continue
         effective = date.fromisoformat(actual[:10])
         status = task.status
         closed = ""

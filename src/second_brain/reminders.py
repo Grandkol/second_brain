@@ -15,7 +15,7 @@ from second_brain.occurrences import occurrences, selected
 from second_brain.task_conflicts import Notice, conflict_notice
 from second_brain.task_sync import synchronize
 from second_brain.task_versions import Connection, TaskSession, initialize_versions
-from second_brain.tasks import InvalidTask, Task, read_task
+from second_brain.tasks import InvalidTask, Task, read_task, utc_moment
 
 
 def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
@@ -90,10 +90,16 @@ def reconcile(
         return
     if now is None and "series_id" in task.properties:
         return
+    try:
+        created = utc_moment(task.properties.get("created"))
+    except (ValueError, OverflowError):
+        created = None
     for item in occurrences(task, now) if now else [task]:
         if item.status != "active":
             continue
         for at, kind in item.schedule.signals():
+            if created and at < created and kind == "separate":
+                continue
             db.execute(
                 """INSERT INTO task_signals(bot_id,owner_id,task_id,kind,at,path,version,occurrence)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s)

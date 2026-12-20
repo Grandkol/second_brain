@@ -50,7 +50,7 @@ def test_exact_reminder_survives_restart_and_two_workers(tmp_path: Path) -> None
         (
             "Завтра в 15:00 проверить сервер, напомни в 01:30",
             "2026-10-06T15:00",
-            ["due", "2026-10-05T22:30:00+00:00"],
+            ["2026-10-05T22:30:00+00:00"],
         ),
     ],
     ids=["interval", "independent"],
@@ -150,8 +150,14 @@ def test_obsidian_saves_unquoted_dates_and_edited_body(tmp_path: Path) -> None:
     app.message("/task Завтра в 15:00 проверить сервер, напомни в 01:30")
     (path,) = tmp_path.rglob("*.md")
     path.write_text(
-        path.read_text().replace("'", "").replace("проверить сервер", "обновить отчёт")
+        path.read_text()
+        .replace("reminders:", "reminders:\n  - due")
+        .replace("'", "")
+        .replace("проверить сервер", "обновить отчёт")
     )
+    app.restart()
+    app.tick("2026-10-05T21:40Z")
+    app.tick("2026-10-05T21:40:02Z")
     (early,) = app.tick("2026-10-05T22:30Z")
     assert "обновить отчёт" in early.text
     (due,) = app.tick("2026-10-06T12:00Z")
@@ -211,7 +217,7 @@ def test_markdown_snooze_replaces_due_but_keeps_independent_signal(
     tmp_path: Path,
 ) -> None:
     app = Scenario(tmp_path)
-    app.message("/task Завтра в 15:00 проверить сервер, напомни в 16:00")
+    app.message("/task Завтра в 15:00 проверить сервер, напомни в 16:00 и в срок")
     (path,) = tmp_path.rglob("*.md")
     (digest,) = app.tick("2026-10-06T07:00Z")
     assert "Сводка" in digest.text

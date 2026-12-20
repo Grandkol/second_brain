@@ -66,3 +66,11 @@ def test_settings_are_used_at_capture_and_survive_restart(tmp_path: Path) -> Non
     assert "01:00" in app.message("завтра в 1 позвонить", 9).text
     card = app.message("в 15 позвонить", 10)
     assert "19.12.2026 15:00" in card.text and "Europe/Berlin" in card.text
+
+
+def test_personal_morning_for_birthday(tmp_path: Path) -> None:
+    app = december(tmp_path)
+    app.message("/settings утром 08:15")
+    app.restart()
+    assert "08:15" in app.message("/task 28 декабря день рождения", 3).text
+    assert app.read()["reminders"] == ["prior_digest", "on_day 08:15"]
