@@ -76,6 +76,7 @@ from second_brain.tasks import (
     utc_now,
 )
 from second_brain.telegram_menu import PROMPTS, menu, prompted_kind, register_commands
+from second_brain.voice import Speech, register
 from second_brain.vault import AmbiguousNote, DocumentKind, WriteFailure, save_document
 
 NON_TEXT_INPUT = {
@@ -115,6 +116,7 @@ def create_dispatcher(
     clock: Clock = utc_now,
     zone: str = DEFAULT_ZONE,
     fast: Fast | None = None,
+    speech: Speech | None = None,
 ) -> Dispatcher:
     if database is not None:
         initialize(database)
@@ -129,6 +131,17 @@ def create_dispatcher(
             or message.from_user.id != owner_id
             or message.sender_chat is not None
         ):
+            return
+        if database and speech and message.voice and not (message.forward_origin or message.forward_date):
+            key = MessageKey(bot.id,owner_id,message.message_id)
+            prompted=prompted_kind(message,bot.id)
+            payload=Capture(message.date,"",prompted or "note",zone,prompted is None,
+                    message.reply_to_message.message_id if message.reply_to_message else None)
+            if await asyncio.to_thread(register,database,vault,key,payload,message.voice.file_id):
+                transcript=await speech.recognize(bot,message.voice.file_id)
+                for start in range(0,len(transcript),2000):
+                    await message.answer("Расшифровка\n\n"+transcript[start:start+2000])
+                await deliver(bot,key.message_id,None, transcript=transcript)
             return
         if (
             message.forward_origin
@@ -501,6 +514,7 @@ def create_dispatcher(
         token: UUID | None = None,
         correction: str | None = None,
         choice: str | None = None,
+        transcript: str | None = None,
     ) -> None:
         try:
             if database is None:
@@ -524,6 +538,7 @@ def create_dispatcher(
                     correction,
                     choice,
                     fast,
+                    transcript,
                 )
                 if outcome is None:
                     return

@@ -93,6 +93,7 @@ def initialize(database: str) -> None:
         # Captures registered before /task always represent notes.
         db.execute("""
             ALTER TABLE telegram_captures
+            ADD COLUMN IF NOT EXISTS voice_file text,
             ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'note'
             CHECK (kind IN ('note', 'task')),
             ADD COLUMN IF NOT EXISTS zone text NOT NULL DEFAULT 'Europe/Moscow',
@@ -288,6 +289,7 @@ def capture_message(
     correction: str | None = None,
     choice: str | None = None,
     fast: Fast | None = None,
+    transcript: str | None = None,
 ) -> Publication | BatchReceipt | Question | Cancelled | None:
     with psycopg.connect(database, autocommit=True) as db:
         # Session close releases the lock, including on failure. Hash collisions
@@ -297,6 +299,10 @@ def capture_message(
             (f"{key.bot_id}:{key.chat_id}:{key.message_id}",),
         )
         resume = register_capture(db, key, payload)
+        if transcript is not None:
+            resume = not db.execute("""UPDATE telegram_captures SET pending_text=%s
+               WHERE bot_id=%s AND chat_id=%s AND message_id=%s
+               AND voice_file IS NOT NULL AND pending_text=''""",(transcript,*key)).rowcount
         row = db.execute(
             """
             SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt,batch,prompt_ids FROM telegram_captures
