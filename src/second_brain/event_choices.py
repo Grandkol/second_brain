@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from second_brain.occurrences import occurrences
 from second_brain.task_lists import active_tasks
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import Task, duration
@@ -43,8 +44,8 @@ def pair_buttons(
         token = uuid4()
         db.execute(
             """INSERT INTO task_actions
-        (token,bot_id,owner_id,task_id,path,version,action,decision,peer_id,peer_version)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (token,bot_id,owner_id,task_id,path,version,action,decision,peer_id,peer_version,occurrence,peer_occurrence)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 token,
                 *owner,
@@ -55,6 +56,8 @@ def pair_buttons(
                 group,
                 peer.id,
                 peer.version,
+                task.occurrence,
+                peer.occurrence,
             ),
         )
         rows.append(
@@ -63,12 +66,16 @@ def pair_buttons(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def event_notices(session: TaskSession, changed: set[UUID]) -> list[EventNotice]:
+def event_notices(
+    session: TaskSession, changed: set[UUID], now: datetime
+) -> list[EventNotice]:
     database, vault, bot_id, owner_id = session
     events = [
         t
-        for t in active_tasks(vault, database, bot_id, owner_id)
-        if t.schedule.event_end
+        for source in active_tasks(vault, database, bot_id, owner_id)
+        if source.schedule.event_end
+        for t in occurrences(source, now)
+        if t.status == "active" and t.schedule.event_end and t.schedule.event_end > now
     ]
     notices = []
     with psycopg.connect(database) as db:

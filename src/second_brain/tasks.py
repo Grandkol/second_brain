@@ -1,8 +1,7 @@
 import json
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -11,7 +10,8 @@ from zoneinfo import ZoneInfo
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
-from second_brain.dates import local_time
+from second_brain.dates import Clarify, local_time
+from second_brain.reminder_rules import is_relative_rule
 from second_brain.series import series_hint, validate_series
 from second_brain.vault import read_document
 
@@ -40,10 +40,33 @@ class Schedule:
     deadline: bool = False
     event_end: datetime | None = None
 
-    def event_label(self) -> str:
+    def event_duration(self) -> timedelta:
         assert isinstance(self.due, datetime) and self.event_end
-        delta = self.event_end.astimezone(UTC) - self.due.astimezone(UTC)
-        return f"{self.due:%d.%m.%Y %H:%M}–{self.event_end:%H:%M} · {duration(delta)}"
+        return self.event_end.astimezone(UTC) - self.due.astimezone(UTC)
+
+    def event_finish(self, start: datetime) -> datetime:
+        zone = ZoneInfo(self.zone)
+        moved = local_time(start, zone)
+        finish = (
+            (moved.astimezone(UTC) + self.event_duration())
+            .astimezone(zone)
+            .replace(tzinfo=None)
+        )
+        if finish.date() != start.date():
+            raise Clarify(
+                start.date(), reason="Укажите начало и конец в пределах одного дня. "
+            )
+        local_time(finish, zone)
+        return finish
+
+    def event_label(self, zone: tzinfo | None = None) -> str:
+        assert isinstance(self.due, datetime) and self.event_end
+        start = self.due.astimezone(zone) if zone else self.due
+        end = self.event_end.astimezone(zone) if zone else self.event_end
+        finish = end.strftime(
+            "%H:%M" if end.date() == start.date() else "%d.%m.%Y %H:%M"
+        )
+        return f"{start:%d.%m.%Y %H:%M}–{finish} · {duration(self.event_duration())}"
 
     @property
     def version(self) -> str:
@@ -176,12 +199,7 @@ def schedule(properties: dict[str, object]) -> Schedule:
         due,
         zone,
         tuple(
-            str(item)
-            if item in ("due", "prior_digest", "digest")
-            or re.fullmatch(r"on_day (?:[01]\d|2[0-3]):[0-5]\d", str(item))
-            or re.fullmatch(r"days_before [1-9]\d{0,3}", str(item))
-            or re.fullmatch(r"before [1-9]\d{0,8}", str(item))
-            else utc_moment(item).isoformat()
+            str(item) if is_relative_rule(str(item)) else utc_moment(item).isoformat()
             for item in reminders
         ),
         utc_moment(snooze) if snooze else None,

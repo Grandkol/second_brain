@@ -145,6 +145,18 @@ def deadline_label(task: Task, now: datetime, label: str) -> str:
     return f"Крайний срок · {label} · {status}"
 
 
+def task_label(task: Task, now: datetime, label: str) -> str:
+    if task.status == "paused":
+        return "Серия на паузе"
+    if task.schedule.event_end:
+        label = task.schedule.event_label(now.tzinfo)
+    else:
+        label = deadline_label(task, now, label)
+    if task.occurrence and not task.properties.get("missed_policy"):
+        label += " · Настройка серии не завершена"
+    return label
+
+
 def line(task: Task, now: datetime) -> str:
     due = local_due(task, now)
     label = "без срока"
@@ -152,15 +164,7 @@ def line(task: Task, now: datetime) -> str:
         label = f"{due:%d.%m.%Y %H:%M}"
     elif due:
         label = f"{due:%d.%m.%Y}"
-    if task.status == "paused":
-        label = "Серия на паузе"
-    label = (
-        task.schedule.event_label()
-        if task.schedule.event_end
-        else deadline_label(task, now, label)
-    )
-    if task.occurrence and not task.properties.get("missed_policy"):
-        label += " · Настройка серии не завершена"
+    label = task_label(task, now, label)
     return f"{label} · {' '.join(task.text.split())[:180]}"
 
 
@@ -173,15 +177,7 @@ def telegram_entry(
         label = due.strftime("%H:%M" if today else "%d.%m.%Y %H:%M")
     elif due:
         label = "Без времени" if today else due.strftime("%d.%m.%Y")
-    if task.status == "paused":
-        label = "Серия на паузе"
-    label = (
-        task.schedule.event_label()
-        if task.schedule.event_end
-        else deadline_label(task, now, label)
-    )
-    if task.occurrence and not task.properties.get("missed_policy"):
-        label += " · Настройка серии не завершена"
+    label = task_label(task, now, label)
     body = " ".join(task.text.split())
     if len(body) > 180:
         body = body[:179] + "…"

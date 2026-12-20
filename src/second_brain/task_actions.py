@@ -1,8 +1,9 @@
 import json
 import os
+import re
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TypedDict
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -11,7 +12,10 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from psycopg.types.json import Jsonb
 
 from second_brain.dates import (
+    EVENT,
     Clarify,
+    has_deadline,
+    keep_interval,
     local_time,
     option_label,
     parse_schedule,
@@ -24,9 +28,15 @@ from second_brain.occurrences import (
     occurrence_key,
     selected,
 )
-from second_brain.personal_time import PersonalClock
+from second_brain.personal_time import PersonalClock, normalized
 from second_brain.preferences import read_preferences, reminder_preferences
-from second_brain.reminder_rules import needs_hour, requested_rules, split_reminders
+from second_brain.reminder_rules import (
+    ReminderQuestion,
+    correct_reminder,
+    needs_hour,
+    requested_rules,
+    split_reminders,
+)
 from second_brain.reminders import Signal, reconcile
 from second_brain.series import (
     POLICIES,
@@ -70,6 +80,7 @@ def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
         " ADD COLUMN IF NOT EXISTS decision uuid,"
         " ADD COLUMN IF NOT EXISTS peer_id uuid,"
         " ADD COLUMN IF NOT EXISTS peer_version text,"
+        " ADD COLUMN IF NOT EXISTS peer_occurrence text NOT NULL DEFAULT '',"
         " ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}'"
     )
 
@@ -188,14 +199,24 @@ def move_event(task: Task, changes: dict[str, object]) -> None:
         value += f"T{start:%H:%M}"
         changes["due"] = value
     moved = datetime.fromisoformat(value)
-    finish = moved + (end - start)
-    if moved.date() != finish.date() or changes.get("due_kind") == "deadline":
+    finish = task.schedule.event_finish(moved)
+    if changes.get("due_kind") == "deadline":
         raise Clarify(
             moved.date(), reason="Укажите начало и конец в пределах одного дня. "
         )
-    local_time(moved, ZoneInfo(task.schedule.zone))
-    local_time(finish, ZoneInfo(task.schedule.zone))
-    changes["event_end"] = finish.isoformat(timespec="minutes")
+    changes["event_end"] = finish.isoformat(
+        timespec="seconds" if finish.second else "minutes"
+    )
+
+
+class MoveContext(TypedDict, total=False):
+    requested: str
+    event: str
+    deadline: bool
+    items: list[str]
+    index: int
+    due: str
+    sent: str
 
 
 def date_prompt(
@@ -211,6 +232,7 @@ def date_prompt(
     sent: datetime | None = None,
     clock: PersonalClock | None = None,
     next_week: bool = False,
+    context: MoveContext | None = None,
 ) -> DatePrompt:
     token = uuid4()
     suggestion = ""
@@ -225,7 +247,15 @@ def date_prompt(
         proposal = task.schedule.due.isoformat()[:10]
     if text is not None:
         main, requested = split_reminders(text)
-        value = with_known_part(main, proposal)
+        context = context or {}
+        if "items" in context:
+            requested = correct_reminder(context["items"], context["index"], text)
+            main = context["due"].replace("T", " ")
+        else:
+            requested = requested or context.get("requested", "")
+        if "sent" in context:
+            sent = datetime.fromisoformat(context["sent"])
+        value = keep_interval(context.get("event", ""), with_known_part(main, proposal))
         try:
             props = parse_schedule(
                 value, sent or now, zone, now, next_week=next_week, clock=clock
@@ -233,7 +263,7 @@ def date_prompt(
             if "due" not in props:
                 raise Clarify()
             move_event(task, props)
-            if task.schedule.deadline:
+            if task.schedule.deadline or context.get("deadline"):
                 props["due_kind"] = "deadline"
             selected = str(props["due"])
             due = schedule(props).due
@@ -271,6 +301,18 @@ def date_prompt(
             )
         except Clarify as error:
             selected = None
+            context = {
+                "requested": requested,
+                "deadline": bool(context.get("deadline") or has_deadline(value)),
+            }
+            if isinstance(error, ReminderQuestion):
+                context["items"] = error.items
+                context["index"] = error.index
+                context["due"] = str(props["due"])
+            if error.choices or isinstance(error, ReminderQuestion):
+                context["sent"] = (sent or now).isoformat()
+                if event := re.search(EVENT, normalized(value)):
+                    context["event"] = event[0]
             suggestion = f"{error}. "
             options = error.choices
             if error.known:
@@ -301,21 +343,23 @@ def date_prompt(
             ),
         )
         db.execute(
-            """UPDATE task_actions AS new SET decision=old.decision,peer_id=old.peer_id,peer_version=old.peer_version,move_plan=%s
+            """UPDATE task_actions AS new SET decision=old.decision,peer_id=old.peer_id,peer_version=old.peer_version,peer_occurrence=old.peer_occurrence,move_plan=%s
         FROM task_actions AS old WHERE new.token=%s AND old.token=%s""",
-            (Jsonb(props) if selected else None, token, previous),
+            (Jsonb(props if selected else context), token, previous),
         )
     if task.schedule.event_end:
         suggestion = (
             f"{task.text[:280]}\n{task.schedule.event_label()}\n\n" + suggestion
         )
     question = "Ответьте новым сроком, например «28 числа в 12» или ГГГГ-ММ-ДД ЧЧ:ММ."
-    if zone != DEFAULT_ZONE:
-        question += f" Другой пояс · {zone}"
-    if selected or proposal and len(proposal) >= 10:
+    if not selected and context and "items" in context:
+        question = "Ответьте временем напоминания, например «в 11:00»."
+    elif selected or proposal and len(proposal) >= 10:
         question += (
             "\nЧтобы оставить день, пришлите только время, например «в 7» или «18:00»."
         )
+    if zone != DEFAULT_ZONE:
+        question += f" Другой пояс · {zone}"
     rows = [
         [
             InlineKeyboardButton(
@@ -430,7 +474,7 @@ def apply_action(
             token = prompt[0]
         key = (token, bot_id, owner_id)
         row = db.execute(
-            """SELECT task_id,path,version,action,proposal,occurrence,day_options,personal_clock,next_week,decision,peer_id,peer_version,move_plan FROM task_actions
+            """SELECT task_id,path,version,action,proposal,occurrence,day_options,personal_clock,next_week,decision,peer_id,peer_version,peer_occurrence,move_plan FROM task_actions
             WHERE token=%s AND bot_id=%s AND owner_id=%s""",
             key,
         ).fetchone()
@@ -449,6 +493,7 @@ def apply_action(
             decision,
             peer_id,
             peer_version,
+            peer_occurrence,
             move_plan,
         ) = row
         if day_index is not None:
@@ -475,9 +520,9 @@ def apply_action(
                 if doc.task and doc.task.id in (task_id, peer_id)
             }
             if not clicked:
-                for identifier, expected in (
-                    (task_id, version),
-                    (peer_id, peer_version),
+                for identifier, expected, key_part in (
+                    (task_id, version, occurrence),
+                    (peer_id, peer_version, peer_occurrence),
                 ):
                     item = pair.get(identifier)
                     current_head = head(db, (bot_id, owner_id, identifier))
@@ -489,6 +534,32 @@ def apply_action(
                         or blocked(current_head, item)
                     ):
                         return EventNotice("События изменились. Откройте /tasks.")
+                    item = selected(item, key_part, now)
+                    if (
+                        item.status != "active"
+                        or not item.schedule.event_end
+                        or occurrence_key(item) != key_part
+                    ):
+                        return EventNotice("События изменились. Откройте /tasks.")
+                    pair[identifier] = item
+            if action == "scope":
+                first, second = pair[task_id], pair[peer_id]
+                actions = [("choose", "Этот экземпляр", first, second)]
+                if first.properties.get("missed_policy") and first.properties[
+                    "repeat"
+                ] not in ("completion", "until_done"):
+                    actions.append(("future", "Этот и последующие", first, second))
+                actions.append(("keep", "Оставить оба", first, second))
+                with db.transaction():
+                    db.execute(
+                        "UPDATE task_actions SET finished=true WHERE decision=%s",
+                        (decision,),
+                    )
+                    markup = pair_buttons(db, (bot_id, owner_id), actions)
+                return EventNotice(
+                    f"{first.schedule.event_label()}\nМожно перенести один экземпляр или изменить правило будущих дат в настроенной серии.",
+                    markup,
+                )
             if action == "move":
                 first, second = pair[task_id], pair[peer_id]
                 with db.transaction():
@@ -500,8 +571,18 @@ def apply_action(
                         db,
                         (bot_id, owner_id),
                         [
-                            ("choose", "Событие 1", first, second),
-                            ("choose", "Событие 2", second, first),
+                            (
+                                "scope" if first.occurrence else "choose",
+                                "Событие 1",
+                                first,
+                                second,
+                            ),
+                            (
+                                "scope" if second.occurrence else "choose",
+                                "Событие 2",
+                                second,
+                                first,
+                            ),
                             ("keep", "Оставить оба", first, second),
                         ],
                     )
@@ -656,6 +737,7 @@ def apply_action(
                 sent,
                 PersonalClock(**personal_clock) if personal_clock else None,
                 bool(next_week),
+                move_plan if action == "prompt" else None,
             )
         if action == "prompt":
             return task
@@ -825,6 +907,7 @@ def apply_action(
             for doc in documents(vault)
         ):
             raise OSError("Ambiguous task")
+        event_change = "due" in changes or series_edit
         if occurrence and not series_edit:
             changes = change_occurrence(task, action, changes, now)
         updated = changed(task, changes)
@@ -842,6 +925,6 @@ def apply_action(
         result = selected(
             finish_action(db, bot_id, owner_id, token, saved, now), occurrence, now
         )
-        if result.schedule.event_end and "due" in changes:
+        if result.schedule.event_end and event_change:
             return MovedEvent(result, pair.get(peer_id) if decision else None)
         return result

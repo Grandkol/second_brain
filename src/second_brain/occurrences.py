@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from second_brain.calendar_series import CALENDAR, calendar_dates
 from second_brain.dates import Clarify, local_time
+from second_brain.reminder_rules import is_relative_rule
 from second_brain.series import (
     DAYS,
     completion_chain,
@@ -105,7 +106,7 @@ def occurrences(
                     originals.add(day.isoformat() + suffix)
         if through >= end:
             break
-        since = through + timedelta(days=1)
+        since = max(first, through + timedelta(days=1))
     originals.update(
         key
         for key, entry in exceptions.items()
@@ -120,9 +121,7 @@ def occurrences(
         rules = [
             rule
             for rule in task.schedule.reminders
-            if original == stamp(start)
-            or rule in ("due", "prior_digest", "digest")
-            or rule.startswith(("before ", "on_day "))
+            if original == stamp(start) or is_relative_rule(rule)
         ]
         actual = change.get("moved", stamp(due))
         if "moved" in change:
@@ -136,9 +135,16 @@ def occurrences(
                     unclear.append(day)
                 continue
         try:
+            finish = None
+            if task.schedule.event_end:
+                if "T" not in actual:
+                    raise Clarify(day)
+                finish = task.schedule.event_finish(datetime.fromisoformat(actual))
             plan = schedule(
                 {
                     "due": actual,
+                    "due_kind": props.get("due_kind"),
+                    "event_end": finish,
                     "timezone": task.schedule.zone,
                     "reminders": rules,
                     "snoozed_until": change.get("snoozed"),

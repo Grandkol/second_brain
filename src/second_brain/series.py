@@ -260,7 +260,7 @@ def exception_map(props: dict[str, object]) -> dict[str, dict[str, str]]:
             unclear.add(normalized(original))
         original = normalized(original)
         start = normalized(str(props["due"]))
-        if original < start or (
+        if (original < start and props["repeat"] != "completion") or (
             props["repeat"] not in ("hourly", "completion")
             and original[10:] != start[10:]
         ):
@@ -363,7 +363,10 @@ def validate_series(props: dict[str, object]) -> None:
         validate_calendar(props)
     if props["repeat"] == "hourly":
         hours = props["interval_hours"]
-        start, end = str(props["due"]), str(props["until"])
+        start, end = (
+            value.isoformat() if isinstance(value, datetime) else str(value)
+            for value in (props["due"], props["until"])
+        )
         validate_local(end, ZoneInfo(str(props["timezone"])))
         if (
             type(hours) is not int

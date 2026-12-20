@@ -17,7 +17,7 @@ PARTS = {
     "перед сном": "23:00",
     "в полночь": "00:00",
 }
-HOUR = r"\b\d{1,2}:\d{2}\b"
+HOUR = r"\b\d{1,2}:\d{2}(?: (?:утра|дня|вечера|ночи))?\b"
 SHORT = r"в (?:\d{1,2}|полтретьего)(?: час(?:а|ов)?)?(?: (?:утра|дня|вечера|ночи))?"
 CLOCK = rf"(?:{HOUR}|\b(?:{SHORT}|{'|'.join(PARTS)}|днем)\b(?!:))"
 
@@ -60,18 +60,23 @@ def clock_time(value: str, clock: PersonalClock) -> time:
         value = "днём"
     if value in PARTS:
         return time.fromisoformat(clock.part(value))
-    if ":" in value:
-        return time.fromisoformat(value.zfill(5))
-    _, number, *suffix = value.split()
-    half = number == "полтретьего"
-    hour = 2 if half else int(number)
+    number, *suffix = value.removeprefix("в ").split()
+    if ":" in number:
+        precise = time.fromisoformat(number.zfill(5))
+        if not suffix:
+            return precise
+        hour, minute = precise.hour, precise.minute
+    elif number == "полтретьего":
+        hour, minute = 2, 30
+    else:
+        hour, minute = int(number), 0
     if suffix and suffix[-1] in ("утра", "дня", "вечера", "ночи"):
         if not 1 <= hour <= 12:
             raise ValueError
         hour = hour % 12 + (12 if suffix[-1] in ("дня", "вечера") else 0)
     elif clock.first <= hour <= clock.last and not number.startswith("0"):
         hour += 12
-    return time(hour, 30 if half else 0)
+    return time(hour, minute)
 
 
 MONTHS = (
@@ -160,4 +165,11 @@ def unquoted(text: str) -> str:
 def normalized(text: str) -> str:
     words = " ".join(unquoted(text).lower().split())
     words = re.sub(r"\b(\d{1,2})го\b", r"\1-го", words)
+    words = re.sub(
+        r"\b(?:в|до|к|не позднее) \d+(?:[,.]\d+)?\s*"
+        r"(?:кг|г|мг|л|мл|см|мм|км|шт|руб|килограмм\w*|упаков\w*|пачк\w*|штук\w*|батаре\w*|рубл\w*)\b",
+        "…",
+        words,
+    )
+    words = re.sub(r"\bв (\d{1,2})\.(\d{2})\b(?!\.\d)", r"в \1:\2", words)
     return re.sub(r"\b[а-яё]+\b", calendar_word, words)

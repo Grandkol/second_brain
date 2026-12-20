@@ -318,7 +318,7 @@ def scan(
     if changed_events:
         warnings.extend(
             event_notices(
-                TaskSession(database, vault, bot_id, owner_id), changed_events
+                TaskSession(database, vault, bot_id, owner_id), changed_events, now
             )
         )
     # A partial scan could split one missed summary across several ticks.

@@ -186,7 +186,8 @@ def parse_when(
 ) -> date | None:
     today = created.astimezone(tz).date()
     text = normalized(text)
-    text = re.sub(r"\bв (\d{1,2})\.(\d{2})\b(?!\.\d)", r"в \1:\2", text)
+    if re.search(r"\b\d+\.\d+\.(?!\d{4}\b)\d+\b|\b\d{3,}(?:-го| числ[ао])\b", text):
+        raise Clarify(invalid_date=True)
     if re.search(r"\bв полночь с[о]? ", text):
         names = (
             "понедельника",
@@ -209,12 +210,17 @@ def parse_when(
         )
     days = re.findall(NATURAL_DAY, text)
     without_dates = re.sub(NATURAL_DAY, "", text)
+    without_dates = re.sub(
+        rf"({CLOCK}) или (\d{{1,2}})\b(?!:)", r"\1 или в \2", without_dates
+    )
     times = re.findall(CLOCK, without_dates)
     intervals = re.findall(INTERVAL, text)
     if len(days) + len(intervals) > 1:
         raise Clarify()
     if intervals:
-        if times:
+        if times or re.search(
+            r"\b\d+ (?:час\w*|минут\w*|недел\w*)\b", re.sub(INTERVAL, "", text)
+        ):
             raise Clarify()
         n, unit = intervals[0]
         count = int(n) if n.isdigit() else 2 if n in ("два", "две") else 1
@@ -264,7 +270,9 @@ def parse_when(
         raise Clarify(
             day, reason="Указано несколько вариантов времени. ", choices=tuple(options)
         )
-    if re.search(VAGUE, remaining) or re.search(r"\d:", remaining):
+    if re.search(VAGUE, remaining) or re.search(
+        r"\d:|\b(?:в|до|к) \d{3,}\b", remaining
+    ):
         raise Clarify(day)
     if times and hour is None:
         raise Clarify(day, reason="Такого времени нет. ")
@@ -277,7 +285,7 @@ def parse_when(
     return day
 
 
-ENDPOINT = r"(?:\d{1,2}:\d{2}|\d{1,2}(?: (?:утра|дня|вечера|ночи))?)"
+ENDPOINT = r"\d{1,2}(?::\d{2})?(?: (?:утра|дня|вечера|ночи))?"
 EVENT = rf"\b(?:с ({ENDPOINT}) (?:до|по) ({ENDPOINT})|(\d{{1,2}}:\d{{2}})\s*[–—-]\s*(\d{{1,2}}:\d{{2}}))\b(?!:)"
 
 WITHIN = r"\bв течение (?:\d{1,4}|одного|двух|тр[её]х) (?:дня|дней)\b"
@@ -330,6 +338,24 @@ def deadline_phrase(text: str, today: date) -> str:
     )
 
 
+def keep_interval(original: str, correction: str) -> str:
+    """Retain the event boundaries while choosing a calendar day."""
+    intervals = re.findall(EVENT, normalized(original))
+    value = normalized(correction)
+    if (
+        len(intervals) != 1
+        or re.search(EVENT, value)
+        or not re.search(NATURAL_DAY, value)
+    ):
+        return correction
+    start, end = [part for part in intervals[0] if part]
+    if selected := re.fullmatch(r"(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})", value):
+        return f"{selected[1]} с {selected[2]} до {end}"
+    if not re.search(CLOCK, value):
+        return f"{correction} с {start} до {end}"
+    return correction
+
+
 def parse_schedule(
     text: str,
     created: datetime,
@@ -346,6 +372,15 @@ def parse_schedule(
     try:
         event = re.search(EVENT, main)
         if event:
+            if re.search(EVENT, main[event.end() :]):
+                known_day = parse_when(
+                    re.sub(EVENT, "", main),
+                    created,
+                    tz,
+                    next_week=next_week,
+                    clock=clock,
+                )
+                raise Clarify(known_day, reason="Указано несколько интервалов. ")
             start, end = event.groups()[:2] if event[1] else event.groups()[2:]
             main = main[: event.start()] + "в " + start + main[event.end() :]
         deadline = has_deadline(main)

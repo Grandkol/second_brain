@@ -48,8 +48,35 @@ def parts(text: str) -> list[str]:
     ]
 
 
+def is_relative_rule(rule: str) -> bool:
+    return rule in ("due", "prior_digest", "digest") or bool(
+        re.fullmatch(
+            r"on_day (?:[01]\d|2[0-3]):[0-5]\d|days_before [1-9]\d{0,3}|before [1-9]\d{0,8}",
+            rule,
+        )
+    )
+
+
 def needs_hour(rule: str) -> bool:
     return rule == "due" or rule.startswith("before ")
+
+
+class ReminderQuestion(Clarify):
+    def __init__(
+        self, items: list[str], index: int, choices: tuple[str, ...] = ()
+    ) -> None:
+        self.items = items
+        self.index = index
+        super().__init__(
+            prompt=f"Уточните напоминание №{index + 1}. Срок задачи сохраню.",
+            choices=choices,
+        )
+
+
+def correct_reminder(items: list[str], index: int, answer: str) -> str:
+    main, replacement = split_reminders(answer)
+    items[index] = replacement or main
+    return ", ".join(items)
 
 
 def requested_rules(
@@ -64,26 +91,24 @@ def requested_rules(
 ) -> list[str]:
     day = due.date() if isinstance(due, datetime) else due
     rules = []
-    try:
-        for part in parts(text):
+    items = parts(text)
+    for index, part in enumerate(items):
+        try:
             rule = relative_rule(part)
-            if rule:
-                if needs_hour(rule) and not isinstance(due, datetime):
-                    raise Clarify(day)
-                rules.append(rule)
-            else:
+            if rule is None:
                 moment = parse_when(
                     part, created, ZoneInfo(zone), day, next_week=next_week, clock=clock
                 )
-                if not isinstance(moment, datetime):
-                    raise Clarify(day)
-                if moment.astimezone(UTC) < now:
-                    raise Clarify(day, past=True)
-                rules.append(moment.astimezone(UTC).isoformat())
-    except Clarify:
-        raise
-    except (ValueError, OverflowError):
-        raise Clarify(day) from None
+                if not isinstance(moment, datetime) or moment.astimezone(UTC) < now:
+                    raise ValueError
+                rule = moment.astimezone(UTC).isoformat()
+        except Clarify as error:
+            raise ReminderQuestion(items, index, error.choices) from None
+        except (ValueError, OverflowError):
+            raise ReminderQuestion(items, index) from None
+        if needs_hour(rule) and not isinstance(due, datetime):
+            raise Clarify(day)
+        rules.append(rule)
     return list(dict.fromkeys(rules))
 
 

@@ -34,6 +34,8 @@ LINKED = {
     "reminders",
     "snoozed_until",
     "snoozed_from",
+}
+SERIES_FIELDS = {
     "series_id",
     "repeat",
     "weekdays",
@@ -48,11 +50,11 @@ LINKED = {
 }
 
 
-def schedule_fields(task: Task) -> tuple[object, ...]:
+def schedule_fields(task: Task, linked: set[str]) -> tuple[object, ...]:
     return task.schedule, {
         k: v
         for k, v in task.properties.items()
-        if k in LINKED - {"due", "timezone", "reminders", "snoozed_until"}
+        if k in linked - {"due", "timezone", "reminders", "snoozed_until"}
     }
 
 
@@ -100,9 +102,10 @@ class Versions(NamedTuple):
             disputed = True
             return choice == "telegram"
 
-        take_plan = use_local(
-            schedule_fields(base), schedule_fields(local), schedule_fields(incoming)
-        )
+        linked = LINKED
+        if any("series_id" in task.properties for task in self):
+            linked = linked | SERIES_FIELDS
+        take_plan = use_local(*(schedule_fields(task, linked) for task in self))
         take_body = use_local(base.text, local.text, incoming.text)
         missing = object()
         names = local.properties.keys() | incoming.properties.keys()
@@ -123,7 +126,7 @@ class Versions(NamedTuple):
                 continue
             if (
                 take_plan
-                if name in LINKED
+                if name in linked
                 else use_local(base.properties.get(name, missing), left, right)
             ):
                 fields.add(name)

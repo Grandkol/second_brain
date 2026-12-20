@@ -645,7 +645,9 @@ def create_dispatcher(
     async def warn_overlaps(bot: Bot, document_id: UUID) -> None:
         assert database is not None
         session = TaskSession(database, vault, bot.id, owner_id)
-        for overlap in await asyncio.to_thread(event_notices, session, {document_id}):
+        for overlap in await asyncio.to_thread(
+            event_notices, session, {document_id}, clock()
+        ):
             await bot.send_message(owner_id, overlap.text, reply_markup=overlap.markup)
 
     async def registration_failed(bot: Bot) -> Never:

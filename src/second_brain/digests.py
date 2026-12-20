@@ -10,6 +10,7 @@ from aiogram import Bot
 from second_brain.digest_file import initialize_file, update_file
 from second_brain.notifications import notify
 from second_brain.preferences import preferences, read_preferences
+from second_brain.series import paused
 from second_brain.summary_pages import Entry, initialize_pages, paginate
 from second_brain.task_lists import (
     active_tasks,
@@ -47,6 +48,12 @@ def daily_lines(
     recovered: bool = False,
 ) -> list[Entry]:
     def timely(task: Task) -> bool:
+        if task.occurrence:
+            zone = ZoneInfo(task.schedule.zone)
+            if paused(task.properties, morning.astimezone(zone)) or paused(
+                task.properties, local.astimezone(zone)
+            ):
+                return False
         created = task.properties.get("created")
         if not created:
             return True
@@ -82,6 +89,7 @@ def daily_lines(
                 "⚠ Срок сегодня · "
                 if "digest" in task.schedule.reminders
                 and due_day(task, local) == local.date()
+                and timely(task)
                 else ""
             )
             lines.append(
