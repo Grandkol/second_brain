@@ -28,6 +28,7 @@ from second_brain.reminder_rules import (
 from second_brain.reminders import initialize_queue, reconcile
 from second_brain.series import parse_task_schedule
 from second_brain.task_actions import initialize_actions
+from second_brain.task_context import initialize_context
 from second_brain.task_versions import Connection, remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import (
@@ -59,6 +60,7 @@ def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
         initialize_queue(db)
         initialize_actions(db)
+        initialize_context(db)
         initialize_preferences(db)
         initialize_privacy(db)
         db.execute("""

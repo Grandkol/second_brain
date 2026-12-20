@@ -524,6 +524,32 @@ def apply_action(
         if not state:
             return None
         finished, clicked, target, zone = state
+        if action == "context":
+            # Never initiate a write or replay private cards during recovery.
+            if finished or not clicked:
+                return None
+            current = head(db, (bot_id, owner_id, task_id))
+            task = next(
+                (doc.task for doc in documents(vault) if doc.identifier == task_id),
+                None,
+            )
+            if (
+                task
+                and task.version == target
+                and current
+                and not current.conflict
+                and current.version in (version, target)
+            ):
+                with document_directory(vault, task.path) as directory:
+                    os.fsync(directory)
+                if read_task(vault, task.path).version != target:
+                    raise OSError("Task changed")
+                finish_action(db, bot_id, owner_id, token, task, clicked)
+            else:
+                db.execute(
+                    "UPDATE task_actions SET finished=true WHERE token=%s", (token,)
+                )
+            return None
         if decision:
             if cancel and not clicked:
                 closed = db.execute(

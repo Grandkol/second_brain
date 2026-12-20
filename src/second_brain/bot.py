@@ -56,6 +56,7 @@ from second_brain.task_actions import (
     remember_prompt,
 )
 from second_brain.task_conflicts import repeat_choice
+from second_brain.task_context import context_request
 from second_brain.task_lists import (
     OPEN,
     VIEWS,
@@ -249,6 +250,13 @@ def create_dispatcher(
                 else "Пришлите текст заметки отдельно или после /note."
             )
             return
+        if (
+            database
+            and not command
+            and not prompted
+            and await handle_context(bot, message)
+        ):
+            return
         await deliver(
             bot,
             message.message_id,
@@ -263,6 +271,37 @@ def create_dispatcher(
                 else None,
             ),
         )
+
+    async def handle_context(bot: Bot, message: Message, callback: str = "") -> bool:
+        assert database
+        try:
+            result = await asyncio.to_thread(
+                context_request,
+                TaskSession(database, vault, bot.id, owner_id),
+                clock(),
+                zone,
+                text="" if callback else message.text or "",
+                message_id=message.message_id,
+                sent=message.date,
+                callback=callback,
+            )
+        except psycopg.Error:
+            await registration_failed(bot)
+        except (ValueError, OSError, OverflowError):
+            await message.answer("Проверьте срок и актуальные версии задач в /tasks.")
+            return True
+        if not result:
+            return False
+        for start in range(0, len(result.text), 2000):
+            await message.answer(
+                result.text[start : start + 2000],
+                reply_markup=result.markup
+                if start + 2000 >= len(result.text)
+                else None,
+            )
+        for event_id in result.events:
+            await warn_overlaps(bot, event_id)
+        return True
 
     async def show_view(bot: Bot, text: str) -> None:
         assert database is not None
@@ -322,6 +361,14 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch(
+            r"ctx:[0-9a-f]{32}:(?:yes|cancel|single|future|rule:[A-Za-z0-9]+|[1-9][0-9]{0,8})",
+            data,
+        ):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await handle_context(bot, message, data)
+            return
         if data in VIEWS or OPEN.fullmatch(data) or data in ("/menu", "/settings"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
