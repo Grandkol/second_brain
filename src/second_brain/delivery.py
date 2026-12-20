@@ -44,6 +44,7 @@ from second_brain.task_batches import (
     preview,
     publish,
 )
+from second_brain.task_context import initialize_context
 from second_brain.task_versions import Connection, remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import (
@@ -75,6 +76,7 @@ def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
         initialize_queue(db)
         initialize_actions(db)
+        initialize_context(db)
         initialize_preferences(db)
         initialize_privacy(db)
         db.execute("""
