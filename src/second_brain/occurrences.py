@@ -76,17 +76,17 @@ def occurrences(
     candidates = []
     originals = {stamp(start)}
     suffix = stamp(start)[10:]
+    moment = datetime.fromisoformat(stamp(start))
     since = first
     for through, policy, repeat in calendar:
         if repeat == "completion":
             originals = completion_chain(props, exceptions)
-        elif repeat == "hourly":
+        elif repeat.startswith("hourly "):
             end_at = datetime.fromisoformat(str(props["until"]))
-            moment = datetime.fromisoformat(stamp(start))
             while moment < end_at and moment.date() <= through:
                 if moment.date() >= since:
                     originals.add(stamp(moment))
-                moment += timedelta(hours=int(str(props["interval_hours"])))
+                moment += timedelta(hours=int(repeat.split()[1]))
         elif repeat in CALENDAR:
             for day in calendar_dates(repeat, first, since, props):
                 if day > through:

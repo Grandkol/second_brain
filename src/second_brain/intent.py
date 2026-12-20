@@ -2,6 +2,7 @@ import re
 
 from second_brain.dates import EVENT, INTERVAL, NATURAL_DAY, has_deadline
 from second_brain.personal_time import CLOCK, normalized
+from second_brain.series import AFTER_COMPLETION, HOURLY
 from second_brain.vault import DocumentKind
 
 ACTION = r"\b[а-яё]{2,}(?:ать|ять|еть|ить|ыть|уть|сти|зти)(?:ся)?\b"
@@ -25,6 +26,8 @@ def local_intent(text: str) -> DocumentKind | None:
     if (
         has_deadline(words)
         or re.search(EVENT, words)
+        or re.search(HOURLY, words)
+        or re.search(AFTER_COMPLETION, words)
         or (re.search(WHEN, words) and re.search(r"\bвстреча\b", words))
     ):
         return "task"

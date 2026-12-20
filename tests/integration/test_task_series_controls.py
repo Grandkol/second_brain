@@ -190,3 +190,63 @@ def test_future_rule_keeps_history_and_missing_day(tmp_path: Path) -> None:
     data = YAML(typ="safe").load(source.read_text()[4:].split("\n---")[0])
     assert data["missing_date"] == "last" and data["series_id"] == task_id
     assert data["series_history"] == ["2026-11-29 all monthly"]
+
+
+def test_hourly_rule_change_preserves_anchor_and_limit(tmp_path: Path) -> None:
+    app = monday(tmp_path)
+    card = app.message("/task Читать каждые 8 часов в течение недели с 09:00")
+    app.click(card, "Накопить все")
+    app.click(app.open_task(app.message("/week"), 3), "Этот и последующие")
+    app.click(app.messages[-1], "Каждые 12 ч")
+    app.click(app.messages[-1], "Подтвердить")
+    app.restart()
+    assert app.message("/today").text.count("Читать") == 2
+    week = app.message("/week").text
+    assert "06.10.2026 01:00" in week and "06.10.2026 13:00" in week
+    assert "06.10.2026 09:00" not in week
+    app.now = datetime.fromisoformat("2026-10-12T01:00+03:00")
+    last = app.open_task(app.message("/today"))
+    app.click(last, "На завтра")
+    assert "границ" in app.messages[-1].text
+    assert "13.10.2026" not in app.message("/week").text
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    ["Каждые 8 часов в течение недели", "Через три дня после выполнения"],
+    ids=["hourly", "completion"],
+)
+def test_interval_without_an_anchor_needs_a_choice(tmp_path: Path, phrase: str) -> None:
+    app = monday(tmp_path)
+    prompt = app.message(phrase)
+    assert "начало" in prompt.text and not list(tmp_path.rglob("*.md"))
+    app.click(prompt, "Пн 05.10 · 18:00")
+    assert app.read()["due"] == "2026-10-05T18:00"
+
+
+def test_pause_preserves_earlier_hourly_debts(tmp_path: Path) -> None:
+    app = monday(tmp_path)
+    card = app.message("Читать каждые 8 часов в течение недели с 09:00")
+    app.click(card, "Накопить все")
+    app.tick("2026-10-05T06:00Z")
+    app.now = datetime.fromisoformat("2026-10-05T09:30+03:00")
+    app.click(app.open_task(app.message("/today"), 2), "Пауза")
+    app.click(app.messages[-1], "До 06.10.2026")
+    app.restart()
+    assert "05.10.2026 09:00" in app.message("/overdue").text
+    assert not app.tick("2026-10-05T14:00Z")
+
+
+def test_ordinary_task_keeps_unrelated_pause_metadata(tmp_path: Path) -> None:
+    app = monday(tmp_path)
+    app.message("Читать сегодня в 9")
+    (path,) = tmp_path.rglob("*.md")
+    app.message(proof(path), 4)
+    path.write_text(
+        path.read_text().replace("status: active", "status: active\npauses: 3")
+    )
+    app.tick("2026-10-05T05:10Z")
+    app.tick("2026-10-05T05:11Z")
+    (signal,) = app.tick("2026-10-05T06:00Z")
+    app.click(signal, "Выполнено")
+    assert app.read()["pauses"] == 3

@@ -28,7 +28,14 @@ from second_brain.personal_time import PersonalClock
 from second_brain.preferences import read_preferences, reminder_preferences
 from second_brain.reminder_rules import needs_hour, requested_rules, split_reminders
 from second_brain.reminders import Signal, reconcile
-from second_brain.series import POLICIES, edit_series, pauses, series_choices, strings
+from second_brain.series import (
+    POLICIES,
+    edit_series,
+    pauses,
+    series_choices,
+    strings,
+    within_series,
+)
 from second_brain.task_conflicts import publish, versions
 from second_brain.task_files import documents
 from second_brain.task_versions import (
@@ -88,9 +95,14 @@ def card_buttons(
         ]
         if "series_id" in task.properties and not task.properties.get("missed_policy"):
             actions.extend(POLICIES.items())
-        if task.properties.get("missed_policy") and task.properties["repeat"] not in (
-            "completion",
-            "until_done",
+        if (
+            "series_id" in task.properties
+            and task.properties.get("missed_policy")
+            and task.properties["repeat"]
+            not in (
+                "completion",
+                "until_done",
+            )
         ):
             actions.extend(
                 [
@@ -534,7 +546,8 @@ def apply_action(
         if finished:
             if cancel:
                 db.execute(
-                    "UPDATE task_actions SET finished=true WHERE panel=%s", (token,)
+                    "UPDATE task_actions SET finished=true WHERE panel=%s AND clicked IS NULL",
+                    (token,),
                 )
             return selected(task, occurrence, now)
         now = clicked or now
@@ -601,15 +614,19 @@ def apply_action(
                 choices = [("resumed", "Подтвердить")]
             if action == "pause":
                 day = max(
-                    now.astimezone(ZoneInfo(zone)).date(),
+                    local.date(),
                     datetime.fromisoformat(str(task.schedule.due)).date(),
                 )
-                description = f"Пауза с {day:%d.%m.%Y} до начала выбранного дня. Не будет сигналов и новых долгов. Потом расписание продолжится."
-                choices = [
-                    (f"pause {day} {end}", f"До {end:%d.%m.%Y}")
-                    for length in (1, 3, 7)
-                    if (end := day + timedelta(days=length))
-                ]
+                begin = (
+                    "момента подтверждения"
+                    if day == local.date() and isinstance(task.schedule.due, datetime)
+                    else f"{day:%d.%m.%Y}"
+                )
+                description = f"Пауза с {begin} до начала выбранного дня. Не будет сигналов и новых долгов. Потом расписание продолжится."
+                choices = []
+                for length in (1, 3, 7):
+                    until = day + timedelta(days=length)
+                    choices.append((f"pause {day} {until}", f"До {until:%d.%m.%Y}"))
             if action == "single":
                 description = f"Этот экземпляр · {task.schedule.due:%d.%m.%Y}. Перенос или пропуск изменит только его, остальные даты сохранятся."
                 choices = [
@@ -691,9 +708,14 @@ def apply_action(
                 if start < local
             ]
         elif action.startswith("pause "):
-            period = action.removeprefix("pause ")
-            if period[:10] < now.astimezone(ZoneInfo(zone)).date().isoformat():
+            _, beginning, end = action.split()
+            if beginning < local.date().isoformat():
                 return task
+            if beginning == local.date().isoformat() and isinstance(
+                task.schedule.due, datetime
+            ):
+                beginning = local.isoformat()
+            period = f"{beginning} {end}"
             series_edit = True
             changes["pauses"] = [*strings(task.properties, "pauses"), period]
         elif action.startswith("change "):
@@ -771,6 +793,29 @@ def apply_action(
             changes["status"] = action
             if action == "completed":
                 changes["completed_at"] = now.astimezone(UTC).isoformat()
+        if task.properties.get("repeat") == "hourly" and (
+            "due" in changes or changes.get("snoozed_until")
+        ):
+            target_time = str(changes.get("due") or changes.get("snoozed_until"))
+            moved_at = datetime.fromisoformat(target_time)
+            if moved_at.tzinfo:
+                moved_at = moved_at.astimezone(ZoneInfo(zone))
+            if "T" not in target_time or not within_series(task.properties, moved_at):
+                db.execute(
+                    "UPDATE task_actions SET finished=true WHERE token=%s", (token,)
+                )
+                return DatePrompt(
+                    token,
+                    "Выберите время в границах серии. Изменения не сохранены.",
+                    action_buttons(
+                        db,
+                        bot_id,
+                        owner_id,
+                        task,
+                        [("choose", "Выбрать дату")],
+                        panel=token,
+                    ),
+                )
         if not series_edit and action != "snooze" and task.schedule.snoozed_until:
             changes["snoozed_until"] = None
             if task.schedule.snoozed_from:

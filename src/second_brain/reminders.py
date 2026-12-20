@@ -13,7 +13,7 @@ from second_brain.dates import Clarify, local_time
 from second_brain.digests import initialize_digests, send_digest
 from second_brain.notifications import notify
 from second_brain.occurrences import occurrences, selected
-from second_brain.series import paused
+from second_brain.series import paused, within_series
 from second_brain.task_conflicts import Notice, conflict_notice
 from second_brain.task_sync import synchronize
 from second_brain.task_versions import Connection, TaskSession, initialize_versions
@@ -62,6 +62,8 @@ def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
 
 
 def signals(task: Task, now: datetime | None) -> list[tuple[datetime, str]]:
+    if not task.occurrence:
+        return task.schedule.signals()
     plan = task.schedule
     result = dict(plan.signals())
     due = plan.due
@@ -88,6 +90,7 @@ def signals(task: Task, now: datetime | None) -> list[tuple[datetime, str]]:
         (at, kind)
         for at, kind in result.items()
         if not paused(task.properties, at.astimezone(zone))
+        and within_series(task.properties, at.astimezone(zone))
     )
 
 

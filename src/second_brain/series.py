@@ -33,6 +33,11 @@ WEEKDAY = (
     r"суббот(?:у|ам)",
     r"воскресень(?:е|ям)",
 )
+HOURLY = r"\bкаждые (\d{1,3}) час(?:а|ов)? в течение недели\b"
+AFTER_COMPLETION = (
+    r"\bчерез (\d{1,3}|три|два|один) (?:день|дня|дней) после выполнения\b"
+)
+
 POLICIES = {
     "skip": "Продолжить расписание",
     "one": "Оставить один",
@@ -53,10 +58,8 @@ def parse_task_schedule(
     phrase = (correction or text).lower()
     today = created.astimezone(ZoneInfo(zone)).date()
     source = normalize_text(text)
-    interval = re.search(r"\bкаждые (\d{1,3}) час(?:а|ов)? в течение недели\b", source)
-    completion = re.search(
-        r"\bчерез (\d{1,3}|три|два|один) (?:день|дня|дней) после выполнения\b", source
-    )
+    interval = re.search(HOURLY, source)
+    completion = re.search(AFTER_COMPLETION, source)
     until_done = re.search(r"\bпока не выполню\b", source)
     if match := interval or completion or until_done:
         if until_done:
@@ -113,7 +116,7 @@ def parse_task_schedule(
             until=(start + timedelta(days=7)).isoformat(timespec="minutes"),
         )
         return props
-    if calendar := calendar_start(normalize_text(text), today, correction):
+    if calendar := calendar_start(source, today, correction):
         fields, remaining = calendar
         rule = str(fields["repeat"])
         properties = parse_schedule(
@@ -315,6 +318,12 @@ def completion_chain(
     return chain
 
 
+def within_series(props: dict[str, object], local: datetime) -> bool:
+    return props.get("repeat") != "hourly" or datetime.fromisoformat(
+        str(props["due"])
+    ) <= local.replace(tzinfo=None) < datetime.fromisoformat(str(props["until"]))
+
+
 def pauses(props: dict[str, object]) -> list[tuple[datetime, datetime]]:
     result = []
     for line in strings(props, "pauses"):
@@ -367,6 +376,13 @@ def validate_series(props: dict[str, object]) -> None:
         ):
             raise ValueError("Invalid hourly series")
     changes = exception_map(props)
+    if props["repeat"] == "hourly":
+        for key, entry in changes.items():
+            for value in (key, entry.get("moved", key)):
+                if "T" not in value or not within_series(
+                    props, datetime.fromisoformat(value)
+                ):
+                    raise ValueError("Occurrence outside interval")
     if props["repeat"] == "completion":
         count = props["interval_days"]
         if (
@@ -386,7 +402,7 @@ DAY_NAMES = dict(zip(DAYS, ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "В�
 def series_choices(props: dict[str, object]) -> dict[str, str]:
     days = strings(props, "weekdays")
     if props["repeat"] == "hourly":
-        return POLICIES.copy()
+        return {**POLICIES, **{f"hours{n}": f"Каждые {n} ч" for n in (4, 6, 8, 12, 24)}}
     choices = {**POLICIES, "daily": "Ежедневно"}
     for code, label in DAY_NAMES.items():
         choices[code] = f"Только {label}"
@@ -402,6 +418,8 @@ def edit_series(
     changes: dict[str, object] = {}
     if action in POLICIES:
         changes["missed_policy"] = action
+    elif action.startswith("hours"):
+        changes["interval_hours"] = int(action[5:])
     else:
         changes["repeat"] = "daily" if action == "daily" else "weekly"
         changes["weekdays"] = (
@@ -432,7 +450,11 @@ def periods(props: dict[str, object]) -> list[tuple[date, str, str]]:
             or policy not in POLICIES
             or not days
             or (
-                " ".join(days) not in ("daily", "hourly", *CALENDAR)
+                " ".join(days) not in ("daily", *CALENDAR)
+                and not (
+                    props["repeat"] == "hourly"
+                    and re.fullmatch(r"hourly [1-9]\d{0,2}", " ".join(days))
+                )
                 and any(day not in DAYS for day in days)
             )
         ):
@@ -443,7 +465,9 @@ def periods(props: dict[str, object]) -> list[tuple[date, str, str]]:
         (
             date.max,
             str(props.get("missed_policy", "")),
-            " ".join(strings(props, "weekdays")) or str(props["repeat"]),
+            f"hourly {props['interval_hours']}"
+            if props["repeat"] == "hourly"
+            else " ".join(strings(props, "weekdays")) or str(props["repeat"]),
         )
     )
     return result
