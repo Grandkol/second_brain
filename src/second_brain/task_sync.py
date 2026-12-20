@@ -9,6 +9,7 @@ import psycopg
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 
+from second_brain.event_choices import EventNotice, event_notices
 from second_brain.notifications import notify
 from second_brain.occurrences import occurrences
 from second_brain.task_conflicts import (
@@ -22,6 +23,7 @@ from second_brain.task_conflicts import (
 from second_brain.task_files import documents, with_id
 from second_brain.task_versions import (
     Connection,
+    TaskSession,
     archive,
     blocked,
     head,
@@ -59,7 +61,7 @@ def absent(
     path: Path,
     vault: Path,
     now: datetime,
-    warnings: list[str | Notice],
+    warnings: list[str | Notice | EventNotice],
 ) -> None:
     if not stable(db, owner, path, "missing", now):
         return
@@ -91,7 +93,9 @@ def absent(
         )
 
 
-def outage(database: str, owner: tuple[int, int], now: datetime) -> list[str | Notice]:
+def outage(
+    database: str, owner: tuple[int, int], now: datetime
+) -> list[str | Notice | EventNotice]:
     with psycopg.connect(database) as db:
         result = db.execute(
             """INSERT INTO task_observations(bot_id,owner_id,path,version,since)
@@ -111,11 +115,12 @@ def outage(database: str, owner: tuple[int, int], now: datetime) -> list[str | N
 
 def scan(
     database: str, vault: Path, bot_id: int, owner_id: int, now: datetime, rebuild: bool
-) -> tuple[set[UUID], bool, list[str | Notice]]:
+) -> tuple[set[UUID], bool, list[str | Notice | EventNotice]]:
     from second_brain.reminders import reconcile
 
     owner = bot_id, owner_id
-    warnings: list[str | Notice] = []
+    warnings: list[str | Notice | EventNotice] = []
+    changed_events: set[UUID] = set()
     allowed: set[UUID] = set()
     settling = False
     with psycopg.connect(database, autocommit=True) as db:
@@ -255,6 +260,8 @@ def scan(
                                 continue
                             remember(db, key, merged, local_edit=True)
                             reconcile(db, bot_id, owner_id, merged, now)
+                            if merged.schedule.event_end:
+                                changed_events.add(merged.id)
                             allowed.add(task.id)
                             continue
                     if current.conflict in (None, "deleted") and ready:
@@ -287,6 +294,8 @@ def scan(
                         db, key, task, local_edit=bool(current and current.local_edit)
                     )
                     reconcile(db, bot_id, owner_id, task, now)
+                    if task.schedule.event_end:
+                        changed_events.add(task.id)
                 if "series_id" in task.properties and task.status == "active":
                     unclear: list[date] = []
                     occurrences(task, now, unclear)
@@ -305,6 +314,12 @@ def scan(
         db.execute(
             "DELETE FROM task_observations WHERE bot_id=%s AND owner_id=%s AND path=''",
             owner,
+        )
+    if changed_events:
+        warnings.extend(
+            event_notices(
+                TaskSession(database, vault, bot_id, owner_id), changed_events, now
+            )
         )
     # A partial scan could split one missed summary across several ticks.
     return allowed, settling, warnings
@@ -328,7 +343,11 @@ async def synchronize(
         warnings = await asyncio.to_thread(outage, database, (bot.id, owner_id), now)
     for warning in warnings:
         with suppress(TelegramAPIError, OSError):
-            if isinstance(warning, Notice):
+            if isinstance(warning, EventNotice):
+                await bot.send_message(
+                    owner_id, warning.text, reply_markup=warning.markup
+                )
+            elif isinstance(warning, Notice):
                 _, retry = await notify(
                     bot, owner_id, now, warning.text, warning.markup
                 )

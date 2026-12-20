@@ -1,14 +1,16 @@
 import re
 
-from second_brain.dates import DAY, HOUR, INTERVAL
+from second_brain.dates import EVENT, INTERVAL, NATURAL_DAY, has_deadline
+from second_brain.personal_time import CLOCK, normalized
+from second_brain.series import AFTER_COMPLETION, HOURLY
 from second_brain.vault import DocumentKind
 
 ACTION = r"\b[а-яё]{2,}(?:ать|ять|еть|ить|ыть|уть|сти|зти)(?:ся)?\b"
-WHEN = rf"(?:{DAY}|{INTERVAL}|{HOUR}|\bкажд(?:ый|ую|ое|ые)\b)"
+WHEN = rf"(?:{NATURAL_DAY}|{INTERVAL}|{CLOCK}|\b(?:по будням|ежедневно)\b|\bкажд(?:ый|ую|ое|ые)\b)"
 
 
 def local_intent(text: str) -> DocumentKind | None:
-    words = text.strip().lower()
+    words = normalized(text)
     if re.match(r"(?:идея|мысль|заметка)\b", words):
         return "note"
     if re.search(r"https?://", words) and re.search(ACTION, words):
@@ -17,8 +19,22 @@ def local_intent(text: str) -> DocumentKind | None:
         r"(?:может|возможно|стоит|хорошо бы|неплохо бы)\b", words
     ):
         return None
-    if re.match(r"(?:нужно|надо|напомни|задача)\b", words) or re.match(ACTION, words):
+    if re.match(r"(?:нужно|надо|напомни|напоминай|задача)\b", words) or re.match(
+        ACTION, words
+    ):
+        return "task"
+    if (
+        has_deadline(words)
+        or re.search(EVENT, words)
+        or re.search(HOURLY, words)
+        or re.search(AFTER_COMPLETION, words)
+        or (re.search(WHEN, words) and re.search(r"\bвстреча\b", words))
+    ):
         return "task"
     if re.search(WHEN, words):
-        return "task" if re.search(ACTION, words) else None
+        return (
+            "task"
+            if re.search(ACTION, words) or re.search(r"\bнапомни\b", words)
+            else None
+        )
     return "note"

@@ -50,7 +50,7 @@ def test_exact_reminder_survives_restart_and_two_workers(tmp_path: Path) -> None
         (
             "Завтра в 15:00 проверить сервер, напомни в 01:30",
             "2026-10-06T15:00",
-            ["due", "2026-10-05T22:30:00+00:00"],
+            ["2026-10-05T22:30:00+00:00"],
         ),
     ],
     ids=["interval", "independent"],
@@ -71,7 +71,7 @@ def test_signal_after_midnight(
 @pytest.mark.parametrize(
     ("phrase", "zone", "warning"),
     [
-        ("Завтра вечером", "Europe/Moscow", "06.10.2026"),
+        ("Завтра ночью", "Europe/Moscow", "06.10.2026"),
         ("Завтра в 15:00 или 16:00", "Europe/Moscow", "06.10.2026"),
         ("Сегодня в 14:00", "Europe/Moscow", "прош"),
         ("2027-03-28 в 02:30", "Europe/Berlin", "28.03.2027"),
@@ -102,7 +102,7 @@ def test_clarify_after_restart_only_owner_can_skip(
 def test_reply_keeps_task_and_original_zone(tmp_path: Path) -> None:
 
     app = Scenario(tmp_path)
-    question = app.message("/task Завтра вечером перезвонить")
+    question = app.message("/task Завтра ночью перезвонить")
     app.zone = "Europe/Berlin"
     app.restart()
     correction = incoming(
@@ -111,7 +111,7 @@ def test_reply_keeps_task_and_original_zone(tmp_path: Path) -> None:
         reply_to_message=incoming(message_id=101).message,
     )
     app.feed(correction)
-    assert app.read()["body"] == "Завтра вечером перезвонить"
+    assert app.read()["body"] == "Завтра ночью перезвонить"
     assert app.read()["timezone"] == "Europe/Moscow"
     app.feed(correction)
     app.click(question, "Без срока")
@@ -150,8 +150,14 @@ def test_obsidian_saves_unquoted_dates_and_edited_body(tmp_path: Path) -> None:
     app.message("/task Завтра в 15:00 проверить сервер, напомни в 01:30")
     (path,) = tmp_path.rglob("*.md")
     path.write_text(
-        path.read_text().replace("'", "").replace("проверить сервер", "обновить отчёт")
+        path.read_text()
+        .replace("reminders:", "reminders:\n  - due")
+        .replace("'", "")
+        .replace("проверить сервер", "обновить отчёт")
     )
+    app.restart()
+    app.tick("2026-10-05T21:40Z")
+    app.tick("2026-10-05T21:40:02Z")
     (early,) = app.tick("2026-10-05T22:30Z")
     assert "обновить отчёт" in early.text
     (due,) = app.tick("2026-10-06T12:00Z")
@@ -211,7 +217,7 @@ def test_markdown_snooze_replaces_due_but_keeps_independent_signal(
     tmp_path: Path,
 ) -> None:
     app = Scenario(tmp_path)
-    app.message("/task Завтра в 15:00 проверить сервер, напомни в 16:00")
+    app.message("/task Завтра в 15:00 проверить сервер, напомни в 16:00 и в срок")
     (path,) = tmp_path.rglob("*.md")
     (digest,) = app.tick("2026-10-06T07:00Z")
     assert "Сводка" in digest.text

@@ -84,7 +84,7 @@ def test_choice_is_durable_and_only_owner_can_choose(
 
 def test_type_precedes_date_question(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    question = app.message("Может, завтра вечером позвонить?")
+    question = app.message("Может, завтра в 15:00 или 16:00 позвонить?")
     app.click(question, "Создать задачу")
     date = app.messages[-1]
     assert "Уточните дату" in date.text

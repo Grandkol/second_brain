@@ -2,15 +2,29 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from second_brain.dates import Clarify
+from second_brain.dates import Clarify, has_deadline, keep_interval, with_known_part
 from second_brain.intent import local_intent
-from second_brain.preferences import initialize_preferences, read_preferences
+from second_brain.personal_time import DEFAULT_CLOCK, PersonalClock
+from second_brain.preferences import (
+    initialize_preferences,
+    read_preferences,
+    reminder_preferences,
+)
 from second_brain.privacy import initialize_privacy, privacy_mode, shareable
 from second_brain.recognition import Fast, Proposal, recognize
+from second_brain.reminder_rules import (
+    ReminderQuestion,
+    categories,
+    correct_reminder,
+    needs_hour,
+    requested_rules,
+    split_reminders,
+)
 from second_brain.reminders import initialize_queue, reconcile
 from second_brain.series import parse_task_schedule
 from second_brain.task_actions import initialize_actions
@@ -67,8 +81,15 @@ def initialize(database: str) -> None:
             CHECK (kind IN ('note', 'task')),
             ADD COLUMN IF NOT EXISTS zone text NOT NULL DEFAULT 'Europe/Moscow',
             ADD COLUMN IF NOT EXISTS plan jsonb,
+            ADD COLUMN IF NOT EXISTS personal_clock jsonb NOT NULL DEFAULT '{}',
+            ADD COLUMN IF NOT EXISTS category_plan jsonb,
+            ADD COLUMN IF NOT EXISTS reminder_prompt jsonb,
+            ADD COLUMN IF NOT EXISTS next_week boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS prompt uuid,
+            ADD COLUMN IF NOT EXISTS known_part text,
+            ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS prompt_text text,
+            ADD COLUMN IF NOT EXISTS previous_prompt_ids bigint[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS prompt_ids bigint[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS chosen_at timestamptz,
             ADD COLUMN IF NOT EXISTS classify boolean NOT NULL DEFAULT false,
@@ -92,10 +113,16 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
         return [row[0] for row in rows]
 
 
+class Cancelled:
+    pass
+
+
 class Question(NamedTuple):
     token: UUID
     text: str
     intent: bool = False
+    categories: tuple[str, ...] = ()
+    options: tuple[str, ...] = ()
 
 
 def prompt_key(
@@ -112,12 +139,13 @@ def prompt_key(
 
 def reply_key(
     database: str, bot_id: int, owner_id: int, message_id: int
-) -> tuple[int, UUID] | None:
+) -> tuple[int, UUID | None] | None:
     with psycopg.connect(database) as db:
         row = db.execute(
-            """SELECT message_id,prompt FROM telegram_captures
-            WHERE bot_id=%s AND chat_id=%s AND NOT classify AND %s=ANY(prompt_ids)""",
-            (bot_id, owner_id, message_id),
+            """SELECT message_id,CASE WHEN %s=ANY(prompt_ids) THEN prompt END
+            FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND NOT classify
+            AND %s=ANY(prompt_ids || previous_prompt_ids)""",
+            (message_id, bot_id, owner_id, message_id),
         ).fetchone()
         return (row[0], row[1]) if row else None
 
@@ -165,7 +193,7 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
     resume = True
     if payload is not None:
         current = read_preferences(
-            db, key.bot_id, key.chat_id, payload.zone, payload.created
+            db, key.bot_id, key.chat_id, payload.zone, payload.created, key.message_id
         )
         payload = payload._replace(zone=current.zone)
         # Commit the original payload before any file operation.
@@ -174,11 +202,18 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
             inserted = db.execute(
                 """
                 INSERT INTO telegram_captures
-                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week, personal_clock)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
                 """,
-                (*key, uuid4(), *payload, enabled or once),
+                (
+                    *key,
+                    uuid4(),
+                    *payload,
+                    enabled or once,
+                    current.next_week,
+                    Jsonb(current.clock._asdict()),
+                ),
             )
             resume = inserted.rowcount == 0
             if once and not resume:
@@ -196,12 +231,27 @@ def choose_schedule(
     now: datetime,
     correction: str | None,
     proposal: Proposal | None,
+    *,
+    next_week: bool = False,
+    clock: PersonalClock = DEFAULT_CLOCK,
 ) -> dict[str, object]:
-    properties = parse_task_schedule(pending, created, zone, now, correction)
+    main, _ = split_reminders(pending)
+    if correction:
+        correction = keep_interval(main, correction)
+    properties = parse_task_schedule(
+        main, created, zone, now, correction, next_week=next_week, clock=clock
+    )
     if not properties and proposal and proposal.when:
         if proposal.when == "unclear":
             raise Clarify()
         properties = parse_task_schedule(proposal.when, created, zone, now)
+    if (
+        correction
+        and "due" in properties
+        and "event_end" not in properties
+        and has_deadline(main)
+    ):
+        properties["due_kind"] = "deadline"
     if correction and not properties:
         raise Clarify()
     return properties
@@ -217,7 +267,7 @@ def capture_message(
     correction: str | None = None,
     choice: str | None = None,
     fast: Fast | None = None,
-) -> Publication | Question | None:
+) -> Publication | Question | Cancelled | None:
     with psycopg.connect(database, autocommit=True) as db:
         # Session close releases the lock, including on failure. Hash collisions
         # only serialize unrelated messages. The complete key identifies each row.
@@ -228,7 +278,7 @@ def capture_message(
         resume = register_capture(db, key, payload)
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -249,12 +299,40 @@ def capture_message(
             source_name,
             private,
             reply_to,
+            category_plan,
+            next_week,
+            options,
+            personal_clock,
+            known_part,
+            reminder_prompt,
         ) = row
+        clock = PersonalClock(**personal_clock)
+        if (
+            token
+            and token == prompt
+            and choice == "abort"
+            and plan is None
+            and pending is not None
+        ):
+            db.execute(
+                """UPDATE telegram_captures
+                SET pending_text=NULL,prompt=NULL,answered=true,category_plan=NULL,reminder_prompt=NULL
+                WHERE note_id=%s""",
+                (document_id,),
+            )
+            return Cancelled()
+        if token and choice and choice.startswith("day"):
+            index = int(choice[3:])
+            if not 0 <= index < len(options):
+                return None
+            correction, choice = options[index], None
         if token and (
             token != prompt or plan is not None or classify != (choice is not None)
         ):
             return None
         if pending is None:
+            if kind == "task" and plan is None:
+                return None
             return Publication(
                 document_id, kind, None, {"private": private}, source_id, source_name
             )
@@ -301,29 +379,139 @@ def capture_message(
         properties: dict[str, object] = plan or {}
         if kind == "task" and plan is None:
             if token is None or correction is not None:
-                if prompt and token is None:
-                    return Question(prompt, prompt_text)
+                if prompt and token is None and category_plan is None:
+                    return Question(prompt, prompt_text, options=tuple(options))
                 try:
-                    properties = choose_schedule(
-                        pending, created, zone, now, correction, proposal
+                    main, requested = split_reminders(pending)
+                    if reminder_prompt and correction:
+                        requested = correct_reminder(
+                            reminder_prompt["items"],
+                            reminder_prompt["index"],
+                            correction,
+                        )
+                        properties = reminder_prompt["plan"]
+                    elif correction and known_part and not category_plan:
+                        correction = with_known_part(correction, known_part)
+                    properties = (
+                        properties
+                        or category_plan
+                        or choose_schedule(
+                            pending,
+                            created,
+                            zone,
+                            now,
+                            correction,
+                            proposal,
+                            next_week=next_week,
+                            clock=clock,
+                        )
                     )
+                    matches = (
+                        ["крайний срок"]
+                        if properties.get("due_kind") == "deadline"
+                        else categories(main)
+                    )
+                    if category_plan or reminder_prompt:
+                        saved_due = schedule(properties).due
+                        if isinstance(saved_due, datetime) and saved_due < now:
+                            raise Clarify(saved_due.date(), past=True)
+                        if (
+                            saved_due
+                            and not isinstance(saved_due, datetime)
+                            and saved_due < now.astimezone(ZoneInfo(zone)).date()
+                        ):
+                            raise Clarify(saved_due, past=True)
+                    if requested:
+                        due = schedule(properties).due
+                        if not due:
+                            raise Clarify()
+                        properties["reminders"] = requested_rules(
+                            requested,
+                            due,
+                            created,
+                            zone,
+                            now,
+                            next_week=next_week,
+                            clock=clock,
+                        )
+                    elif (
+                        "due" in properties
+                        and matches
+                        and properties.get("repeat") != "until_done"
+                    ):
+                        category = matches[0]
+                        if len(matches) > 1:
+                            category = (
+                                (correction or "").strip().lower()
+                                if category_plan
+                                else ""
+                            )
+                            if category not in matches:
+                                question = Question(
+                                    prompt if category_plan else uuid4(),
+                                    lock + "Выберите категорию напоминаний",
+                                    categories=tuple(matches),
+                                )
+                                db.execute(
+                                    """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,
+                                    category_plan=%s,day_options='{}',previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
+                                    (
+                                        question.token,
+                                        question.text,
+                                        Jsonb(properties),
+                                        document_id,
+                                    ),
+                                )
+                                return question
+                        defaults = reminder_preferences(
+                            db, key.bot_id, key.chat_id, created, key.message_id
+                        )
+                        exact = isinstance(schedule(properties).due, datetime)
+                        properties["reminders"] = [
+                            rule
+                            for rule in defaults[category]
+                            if exact or not needs_hour(rule)
+                        ]
+                    schedule(properties)
                     if proposal and "series_id" in properties:
                         notice += proposal.suggestion()
                 except Clarify as error:
                     question = Question(
-                        prompt or uuid4(),
+                        uuid4(),
                         f"{lock}{notice}{error}"
                         + (f" · {zone}" if zone != DEFAULT_ZONE else "")
-                        + "\n\nОтветьте датой ГГГГ-ММ-ДД. Можно добавить время ЧЧ:ММ.",
+                        + (
+                            "\n\nОтветьте временем напоминания, например «в 11:00»."
+                            if isinstance(error, ReminderQuestion)
+                            else "\n\nДля другой даты ответьте «28 числа» или ГГГГ-ММ-ДД. Если день известен, ответьте только временем, например «в 7» или «18:00»."
+                        ),
+                        options=error.choices,
                     )
                     db.execute(
-                        """UPDATE telegram_captures SET prompt=%s,prompt_text=%s WHERE note_id=%s""",
-                        (question.token, question.text, document_id),
+                        """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,
+                        category_plan=NULL,reminder_prompt=%s,known_part=%s,day_options=%s,previous_prompt_ids=previous_prompt_ids || prompt_ids,
+                        prompt_ids='{}' WHERE note_id=%s""",
+                        (
+                            question.token,
+                            question.text,
+                            Jsonb(
+                                {
+                                    "plan": properties,
+                                    "items": error.items,
+                                    "index": error.index,
+                                }
+                            )
+                            if isinstance(error, ReminderQuestion)
+                            else None,
+                            error.known or known_part,
+                            list(question.options),
+                            document_id,
+                        ),
                     )
                     return question
             # Preserve the selected schedule across a crash between file and database commits.
             db.execute(
-                """UPDATE telegram_captures SET plan=%s,chosen_at=%s WHERE note_id=%s""",
+                """UPDATE telegram_captures SET plan=%s,category_plan=NULL,reminder_prompt=NULL,chosen_at=%s WHERE note_id=%s""",
                 (Jsonb(properties), now, document_id),
             )
         if private:

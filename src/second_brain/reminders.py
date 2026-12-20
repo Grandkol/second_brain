@@ -9,13 +9,15 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup
 
+from second_brain.dates import Clarify, local_time
 from second_brain.digests import initialize_digests, send_digest
 from second_brain.notifications import notify
 from second_brain.occurrences import occurrences, selected
+from second_brain.series import paused, within_series
 from second_brain.task_conflicts import Notice, conflict_notice
 from second_brain.task_sync import synchronize
 from second_brain.task_versions import Connection, TaskSession, initialize_versions
-from second_brain.tasks import InvalidTask, Task, read_task
+from second_brain.tasks import InvalidTask, Task, read_task, utc_moment
 
 
 def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
@@ -59,6 +61,39 @@ def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
     """)
 
 
+def signals(task: Task, now: datetime | None) -> list[tuple[datetime, str]]:
+    if not task.occurrence:
+        return task.schedule.signals()
+    plan = task.schedule
+    result = dict(plan.signals())
+    due = plan.due
+    if (
+        now
+        and task.properties.get("repeat") == "until_done"
+        and isinstance(due, datetime)
+        and "due" in plan.reminders
+    ):
+        zone = ZoneInfo(plan.zone)
+        today = now.astimezone(zone).date()
+        for offset in range(-1, 2):
+            day = today + timedelta(days=offset)
+            if day <= due.date():
+                continue
+            try:
+                at = local_time(datetime.combine(day, due.time()), zone)
+            except Clarify:
+                continue
+            if at != plan.snoozed_from:
+                result.setdefault(at, "separate")
+    zone = ZoneInfo(plan.zone)
+    return sorted(
+        (at, kind)
+        for at, kind in result.items()
+        if not paused(task.properties, at.astimezone(zone))
+        and within_series(task.properties, at.astimezone(zone))
+    )
+
+
 def reconcile(
     db: psycopg.Connection[tuple[object, ...]],
     bot_id: int,
@@ -90,10 +125,16 @@ def reconcile(
         return
     if now is None and "series_id" in task.properties:
         return
+    try:
+        created = utc_moment(task.properties.get("created"))
+    except (ValueError, OverflowError):
+        created = None
     for item in occurrences(task, now) if now else [task]:
         if item.status != "active":
             continue
-        for at, kind in item.schedule.signals():
+        for at, kind in signals(item, now):
+            if created and at < created and kind == "separate":
+                continue
             db.execute(
                 """INSERT INTO task_signals(bot_id,owner_id,task_id,kind,at,path,version,occurrence)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
@@ -172,7 +213,7 @@ def current_task(vault: Path, signal: Signal, now: datetime) -> Task | None:
             task.id != signal.task_id
             or task.status != "active"
             or task.schedule.version != signal.version
-            or (signal.at, signal.kind) not in task.schedule.signals()
+            or (signal.at, signal.kind) not in signals(task, signal.at)
         ):
             return None
     except (OSError, InvalidTask):

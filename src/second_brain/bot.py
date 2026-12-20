@@ -3,6 +3,7 @@ import logging
 import os
 import re
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Never
 from uuid import UUID
@@ -20,7 +21,9 @@ from aiogram.types import (
     Message,
 )
 
+from second_brain.calendar_series import choice_label
 from second_brain.delivery import (
+    Cancelled,
     Capture,
     MessageKey,
     PartialPublication,
@@ -35,11 +38,13 @@ from second_brain.delivery import (
 )
 from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
+from second_brain.event_choices import EventNotice, MovedEvent, event_notices
 from second_brain.notifications import heading
 from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
 from second_brain.privacy import privacy_command
 from second_brain.recognition import Fast
+from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
 from second_brain.series import series_hint
 from second_brain.summary_pages import read_page
@@ -207,7 +212,10 @@ def create_dispatcher(
         elif database and message.reply_to_message and text.strip():
             try:
                 if await handle_action(
-                    bot, message.reply_to_message.message_id, text=text
+                    bot,
+                    message.reply_to_message.message_id,
+                    text=text,
+                    sent=message.date,
                 ):
                     return
                 reply = await asyncio.to_thread(
@@ -220,7 +228,8 @@ def create_dispatcher(
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
             if reply:
-                await deliver(bot, reply[0], None, reply[1], text)
+                if reply[1] is not None:
+                    await deliver(bot, reply[0], None, reply[1], text)
                 return
         if not text.strip():
             if database and command:
@@ -334,7 +343,8 @@ def create_dispatcher(
                 await show_view(bot, data)
             return
         if not re.fullmatch(
-            "(skip|act|exit|task|note|both|retry|page):[0-9a-f]{32}", data
+            "(abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
+            data,
         ):
             return
         prefix, value = query.data.split(":")
@@ -359,8 +369,14 @@ def create_dispatcher(
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             return
-        if prefix in ("act", "exit"):
-            await handle_action(bot, token, cancel=prefix == "exit")
+        if prefix in ("act", "mute", "exit") or prefix.startswith("move"):
+            await handle_action(
+                bot,
+                token,
+                text="отключить" if prefix == "mute" else None,
+                cancel=prefix == "exit",
+                day_index=int(prefix[4:]) if prefix.startswith("move") else None,
+            )
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             return
@@ -369,18 +385,31 @@ def create_dispatcher(
         except (psycopg.Error, OSError):
             await registration_failed(bot)
         if key:
+            category = None
+            if prefix.startswith("category"):
+                index = int(prefix[-1])
+                if index >= len(CATEGORIES):
+                    return
+                category = tuple(CATEGORIES)[index]
             await deliver(
                 bot,
                 key.message_id,
                 None,
                 token,
-                choice=None if prefix == "skip" else prefix,
+                correction=category,
+                choice=None if category or prefix == "skip" else prefix,
             )
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
 
     async def handle_action(
-        bot: Bot, token: UUID | int, *, text: str | None = None, cancel: bool = False
+        bot: Bot,
+        token: UUID | int,
+        *,
+        text: str | None = None,
+        sent: datetime | None = None,
+        day_index: int | None = None,
+        cancel: bool = False,
     ) -> bool:
         assert database is not None
         now = clock()
@@ -391,12 +420,18 @@ def create_dispatcher(
                 token,
                 now,
                 text=text,
+                sent=sent,
+                day_index=day_index,
                 cancel=cancel,
                 default_zone=zone,
             )
             if result is None:
                 return False
-            if isinstance(result, DatePrompt):
+            if isinstance(result, EventNotice):
+                await bot.send_message(
+                    owner_id, result.text, reply_markup=result.markup
+                )
+            elif isinstance(result, DatePrompt):
                 reply = await bot.send_message(
                     owner_id, result.text, reply_markup=result.markup
                 )
@@ -407,13 +442,22 @@ def create_dispatcher(
                     reply.message_id,
                 )
             else:
-                markup = await asyncio.to_thread(
-                    card_buttons, database, bot.id, owner_id, result
+                cards = (
+                    [result.task, result.peer]
+                    if isinstance(result, MovedEvent)
+                    else [result]
                 )
-                card = result.card(now)
-                await bot.send_message(
-                    owner_id, card, entities=heading(card), reply_markup=markup
-                )
+                for task_card in cards:
+                    if task_card:
+                        markup = await asyncio.to_thread(
+                            card_buttons, database, bot.id, owner_id, task_card
+                        )
+                        card = task_card.card(now)
+                        await bot.send_message(
+                            owner_id, card, entities=heading(card), reply_markup=markup
+                        )
+                if isinstance(result, MovedEvent):
+                    await warn_overlaps(bot, result.task.id)
         except psycopg.Error:
             await registration_failed(bot)
         except (InvalidTask, OSError):
@@ -446,7 +490,7 @@ def create_dispatcher(
         kind: DocumentKind, name: str, properties: dict[str, object]
     ) -> str:
         if kind == "task":
-            return f"Задача сохранена на сервере\n\n{schedule(properties).describe()}{series_hint(properties)}\n\n{name}"
+            return f"Задача сохранена на сервере\n\n{schedule(properties).describe(clock())}{series_hint(properties)}\n\n{name}"
         return f"Заметка сохранена на сервере\n{name}"
 
     async def deliver(
@@ -482,6 +526,9 @@ def create_dispatcher(
                 )
                 if outcome is None:
                     return
+                if isinstance(outcome, Cancelled):
+                    await bot.send_message(owner_id, "Создание отменено.")
+                    return
                 if isinstance(outcome, Question):
                     options = (
                         [
@@ -490,8 +537,22 @@ def create_dispatcher(
                             ("both", "Создать оба"),
                         ]
                         if outcome.intent
-                        else [("skip", "Без срока")]
+                        else [
+                            (f"day{i}", choice_label(value))
+                            for i, value in enumerate(outcome.options)
+                        ]
+                        + [("skip", "Без срока")]
                     )
+                    if outcome.categories:
+                        options = [
+                            (
+                                f"category{tuple(CATEGORIES).index(label)}",
+                                label.capitalize(),
+                            )
+                            for label in outcome.categories
+                        ]
+                    if not outcome.intent:
+                        options.append(("abort", "Отмена"))
                     rows = [
                         [
                             InlineKeyboardButton(
@@ -577,7 +638,17 @@ def create_dispatcher(
             await bot.send_message(
                 owner_id, answer, entities=heading(answer), reply_markup=markup
             )
+            if kind == "task" and properties.get("event_end"):
+                await warn_overlaps(bot, document_id)
         await asyncio.to_thread(mark_answered, database, document_id)
+
+    async def warn_overlaps(bot: Bot, document_id: UUID) -> None:
+        assert database is not None
+        session = TaskSession(database, vault, bot.id, owner_id)
+        for overlap in await asyncio.to_thread(
+            event_notices, session, {document_id}, clock()
+        ):
+            await bot.send_message(owner_id, overlap.text, reply_markup=overlap.markup)
 
     async def registration_failed(bot: Bot) -> Never:
         with suppress(TelegramAPIError, OSError):

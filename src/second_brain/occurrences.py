@@ -4,8 +4,18 @@ from typing import NamedTuple
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from second_brain.calendar_series import CALENDAR, calendar_dates
 from second_brain.dates import Clarify, local_time
-from second_brain.series import DAYS, exception_map, normalized, periods, strings
+from second_brain.reminder_rules import is_relative_rule
+from second_brain.series import (
+    DAYS,
+    completion_chain,
+    exception_map,
+    normalized,
+    paused,
+    periods,
+    strings,
+)
 from second_brain.tasks import Task, schedule
 
 
@@ -59,42 +69,64 @@ def occurrences(
     exceptions = exception_map(props)
     calendar = periods(props)
 
-    def rule(day: date) -> tuple[str, list[str]]:
+    def rule(day: date) -> tuple[str, str]:
         return next(
             (policy, days) for through, policy, days in calendar if day <= through
         )
 
     candidates = []
-    dates = {date.fromordinal(n) for n in range(first.toordinal(), end.toordinal() + 1)}
-    dates.update(
-        date.fromisoformat(key[:10])
+    originals = {stamp(start)}
+    suffix = stamp(start)[10:]
+    moment = datetime.fromisoformat(stamp(start))
+    since = first
+    for through, policy, repeat in calendar:
+        if repeat == "completion":
+            originals = completion_chain(props, exceptions)
+        elif repeat.startswith("hourly "):
+            end_at = datetime.fromisoformat(str(props["until"]))
+            while moment < end_at and moment.date() <= through:
+                if moment.date() >= since:
+                    originals.add(stamp(moment))
+                moment += timedelta(hours=int(repeat.split()[1]))
+        elif repeat in CALENDAR:
+            for day in calendar_dates(repeat, first, since, props):
+                if day > through:
+                    break
+                originals.add(day.isoformat() + suffix)
+                if (
+                    day > end
+                    and not paused(props, day)
+                    and not exceptions.get(day.isoformat() + stamp(start)[10:])
+                ):
+                    break
+        else:
+            for n in range(since.toordinal(), min(end, through).toordinal() + 1):
+                day = date.fromordinal(n)
+                if repeat == "daily" or DAYS[day.weekday()] in repeat.split():
+                    originals.add(day.isoformat() + suffix)
+        if through >= end:
+            break
+        since = max(first, through + timedelta(days=1))
+    originals.update(
+        key
         for key, entry in exceptions.items()
-        if "moved" in entry and date.fromisoformat(entry["moved"][:10]) <= end
+        if date.fromisoformat(entry.get("moved", key)[:10]) <= end
     )
-    for day in sorted(dates):
-        policy, days = rule(day)
-        due: date = day
-        if isinstance(start, datetime):
-            due = datetime.combine(day, start.time())
-        if (
-            day != first
-            and days
-            and DAYS[day.weekday()] not in days
-            and stamp(due) not in exceptions
-        ):
-            continue
+    for original in sorted(originals):
+        day = date.fromisoformat(original[:10])
+        policy, _ = rule(day)
+        due: date = datetime.fromisoformat(original) if "T" in original else day
         key = identity(task, due)
         change = exceptions.get(stamp(due), {})
         rules = [
             rule
             for rule in task.schedule.reminders
-            if day == first or rule in ("due", "prior_digest", "digest")
+            if original == stamp(start) or is_relative_rule(rule)
         ]
         actual = change.get("moved", stamp(due))
         if "moved" in change:
-            rules = [rule for rule in rules if rule != "due"]
-            if "T" in actual:
-                rules.insert(0, "due")
+            if "T" in actual and "reminders" not in props:
+                rules.append("due")
         elif isinstance(due, datetime):
             try:
                 local_time(due, zone)
@@ -102,22 +134,36 @@ def occurrences(
                 if unclear is not None:
                     unclear.append(day)
                 continue
-        plan = schedule(
-            {
-                "due": actual,
-                "timezone": task.schedule.zone,
-                "reminders": rules,
-                "snoozed_until": change.get("snoozed"),
-                "snoozed_from": change.get("snoozed_from"),
-            }
-        )
+        try:
+            finish = None
+            if task.schedule.event_end:
+                if "T" not in actual:
+                    raise Clarify(day)
+                finish = task.schedule.event_finish(datetime.fromisoformat(actual))
+            plan = schedule(
+                {
+                    "due": actual,
+                    "due_kind": props.get("due_kind"),
+                    "event_end": finish,
+                    "timezone": task.schedule.zone,
+                    "reminders": rules,
+                    "snoozed_until": change.get("snoozed"),
+                    "snoozed_from": change.get("snoozed_from"),
+                }
+            )
+        except Clarify:
+            if unclear is not None:
+                unclear.append(day)
+            continue
         effective = date.fromisoformat(actual[:10])
         status = task.status
         closed = ""
-        for state in ("completed", "cancelled"):
+        for state in ("completed", "cancelled", "skipped"):
             if state in change:
                 status = state
                 closed = change[state]
+        if status == "active" and paused(props, datetime.fromisoformat(actual)):
+            status = "paused"
         item = replace(task, status=status, occurrence=key, schedule=plan)
         candidates.append((effective, item, closed))
         if not policy:
@@ -128,14 +174,14 @@ def occurrences(
     for day, item, closed in sorted(candidates, key=lambda x: str(x[1].schedule.due)):
         policy, _ = rule(day)
         status = item.status
-        if policy == "one" and day <= occupied:
+        if policy == "one" and day <= occupied and status != "paused":
             continue
         if status == "active" and day < today and policy == "skip":
             continue
         if day < today and policy:
             if status == "active":
                 occupied = date.max
-            elif closed:
+            elif closed and status != "skipped" and props["repeat"] != "completion":
                 occupied = max(
                     occupied, datetime.fromisoformat(closed).astimezone(zone).date()
                 )

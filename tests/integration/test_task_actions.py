@@ -52,7 +52,7 @@ def test_close_once_before_deadline(
 
 def test_snooze_one_signal_from_click_until_completion(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    app.message("/task Завтра в 15:00 проверить сервер, напомни в 14:30")
+    app.message("/task Завтра в 15:00 проверить сервер, напомни в 14:30 и в срок")
     (card,) = app.tick("2026-10-06T11:30Z")
     app.now = datetime.fromisoformat("2026-10-06T11:35Z")
     app.click(card, "Отложить на час")
@@ -88,7 +88,7 @@ def test_tomorrow_uses_click_and_keeps_independent_signal(
     assert not app.tick("2026-10-06T21:00Z")
     app.click(card, "На завтра", query="retry")
     assert "07.10.2026" in app.messages[-1].text
-    assert len(app.tick("2026-10-07T12:00Z")) == int(hour)
+    assert not app.tick("2026-10-07T12:00Z")
     assert len(app.tick("2026-10-08T06:00Z")) == 1
     assert not app.tick("2026-10-10T12:00Z")
 
