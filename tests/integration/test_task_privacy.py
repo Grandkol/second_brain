@@ -18,8 +18,9 @@ pytestmark = pytest.mark.usefixtures("database")
 class Recognizer:
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.requests: list[tuple[str, datetime, str]] = []
         self.percent = 0
-        self.response: object = {"kind": "task", "when": "через два часа"}
+        self.response: object = {"kind": "task"}
         self.on_usage: Callable[[], None] | None = None
         self.on_retry: Callable[[], object] | None = None
 
@@ -31,6 +32,7 @@ class Recognizer:
 
     def submit(self, text: str, created: datetime, zone: str) -> Future[object]:
         self.calls.append(text)
+        self.requests.append((text, created, zone))
         response: Future[object] = Future()
         if self.on_retry and len(self.calls) == 1:
             self.on_retry()
@@ -86,9 +88,11 @@ def test_mode_survives_restart_and_keeps_context_local(tmp_path: Path) -> None:
     app.restart()
     app.message("/private_on", 1)
     app.message("/note Исходный текст", 4)
-    app.message("Материал", 5)
-    app.message("Материал", 5)
-    assert fast.calls == ["Материал"]
+    fast.response = {"kind": "task", "when": "через два часа"}
+    question = app.message("/task Материал черреез два часа", 5)
+    app.click(question, "Подтвердить срок")
+    app.message("/task Материал черреез два часа", 5)
+    assert fast.calls == ["Материал черреез два часа"]
     (private,) = [p for p in tmp_path.rglob("*.md") if "Приватная" in p.read_text()]
     assert "private: true" in private.read_text()
     assert "01:30" in app.messages[-2].text
@@ -115,7 +119,8 @@ def test_budget_changes_after_preflight(tmp_path: Path) -> None:
     fast = Recognizer()
     fast.on_usage = lambda: setattr(fast, "percent", 100)
     app = Scenario(tmp_path, fast=fast)
-    assert "100%" in app.message("Завтра позвонить").text
+    assert "100%" in app.message("Может, завтра позвонить?").text
+    app.click(app.messages[-1], "Создать задачу")
     assert fast.calls == []
     assert app.read()["due"] == "2026-10-06"
 
@@ -244,7 +249,7 @@ def test_invalid_or_unavailable_provider_has_no_write_authority(
     app.click(app.message("Текст", 5), "Сохранить заметку")
     assert "Заметка" in app.messages[-1].text
     assert task.read_bytes() == original
-    assert len(fast.calls) == 5
+    assert fast.calls == ["request-marker", "Дата", "Может, завтра позвонить?", "Текст"]
     assert isinstance(ask.reply_markup, InlineKeyboardMarkup)
     data = ask.reply_markup.inline_keyboard[0][0].callback_data
     assert data and data not in caplog.text

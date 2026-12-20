@@ -551,8 +551,7 @@ def create_dispatcher(
                             )
                             for label in outcome.categories
                         ]
-                    if not outcome.intent:
-                        options.append(("abort", "Отмена"))
+                    options.append(("abort", "Отмена"))
                     rows = [
                         [
                             InlineKeyboardButton(

@@ -16,7 +16,14 @@ from second_brain.preferences import (
     reminder_preferences,
 )
 from second_brain.privacy import initialize_privacy, privacy_mode, shareable
-from second_brain.recognition import Fast, Proposal, recognize
+from second_brain.recognition import (
+    Fast,
+    Proposal,
+    confirm_time,
+    needs_recognition,
+    recognize,
+    time_candidate,
+)
 from second_brain.reminder_rules import (
     ReminderQuestion,
     categories,
@@ -231,20 +238,23 @@ def choose_schedule(
     now: datetime,
     correction: str | None,
     proposal: Proposal | None,
+    candidate: str | None,
     *,
     next_week: bool = False,
     clock: PersonalClock = DEFAULT_CLOCK,
 ) -> dict[str, object]:
     main, _ = split_reminders(pending)
+    if candidate and not correction:
+        raise confirm_time(
+            main, candidate, proposal, created, zone, now, next_week, clock
+        )
     if correction:
         correction = keep_interval(main, correction)
     properties = parse_task_schedule(
         main, created, zone, now, correction, next_week=next_week, clock=clock
     )
     if not properties and proposal and proposal.when:
-        if proposal.when == "unclear":
-            raise Clarify()
-        properties = parse_task_schedule(proposal.when, created, zone, now)
+        raise Clarify()
     if (
         correction
         and "due" in properties
@@ -331,7 +341,7 @@ def capture_message(
         ):
             return None
         if pending is None:
-            if kind == "task" and plan is None:
+            if classify or kind == "task" and plan is None:
                 return None
             return Publication(
                 document_id, kind, None, {"private": private}, source_id, source_name
@@ -340,11 +350,26 @@ def capture_message(
         def allowed() -> bool:
             return shareable(db, vault, key.bot_id, key.chat_id, reply_to)
 
+        local_kind = local_intent(pending) if classify else kind
+        candidate = (
+            time_candidate(split_reminders(pending)[0])
+            if fast and (classify or kind == "task")
+            else None
+        )
+        if candidate and classify and local_kind == "note":
+            local_kind = local_intent(candidate)
         notice = ""
         proposal = None
         if not private:
-            if fast and not resume and (classify or kind == "task"):
-                proposal, notice = recognize(fast, pending, created, zone, now, allowed)
+            if (
+                fast
+                and not resume
+                and (classify or kind == "task")
+                and needs_recognition(pending, local_kind, candidate)
+            ):
+                proposal, notice = recognize(
+                    fast, pending, created, zone, now, allowed, next_week, clock
+                )
             if not allowed():
                 proposal = None
                 private = True
@@ -354,8 +379,8 @@ def capture_message(
                 )
         lock = "🔒 " if private else ""
         if classify:
-            kind = choice or (None if prompt else local_intent(pending))
-            if proposal:
+            kind = choice or (None if prompt else local_kind)
+            if proposal and local_kind == "note":
                 kind = None if proposal.kind == "unclear" else proposal.kind
             if kind is None:
                 if not prompt:
@@ -402,6 +427,7 @@ def capture_message(
                             now,
                             correction,
                             proposal,
+                            candidate,
                             next_week=next_week,
                             clock=clock,
                         )

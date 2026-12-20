@@ -36,6 +36,8 @@ MISSING = {
 
 
 def choice_label(value: str) -> str:
+    if value.startswith("через "):
+        return "Подтвердить срок"
     return MISSING.get(value.partition(" ")[0]) or option_label(value)
 
 
