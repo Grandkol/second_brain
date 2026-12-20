@@ -5,6 +5,7 @@ from shutil import copyfile
 import pytest
 
 from tests.integration.scenario import Scenario
+from tests.integration.test_task_batches import task_files
 from tests.test_capture import incoming
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -270,15 +271,45 @@ def test_deadline_survives_clarification_and_offline_edit(tmp_path: Path) -> Non
         ("не позднее четверга", "2026-10-08"),
         ("до 18:30 завтра", "2026-10-06T18:30"),
         ("до конца месяца", "2026-10-31"),
-        ("без срока, купить 2-3 тетради", None),
+        (
+            "без срока, купить 2-3 тетради",
+            ("Подготовить доклад без срока", "купить 2-3 тетради"),
+        ),
     ],
     ids=["until", "by", "latest", "exact", "month", "quantity"],
 )
-def test_deadline_forms(tmp_path: Path, phrase: str, expected: str | None) -> None:
+def test_deadline_forms(
+    tmp_path: Path, phrase: str, expected: str | tuple[str, str]
+) -> None:
     app = Scenario(tmp_path)
     card = app.message(f"/task Подготовить доклад {phrase}")
-    assert app.read().get("due") == expected
-    assert ("Крайний срок" in card.text) == bool(expected)
+    if isinstance(expected, str):
+        assert app.read()["due"] == expected
+        assert "Крайний срок" in card.text
+        return
+
+    assert "Крайний срок" not in card.text
+    for number, body in enumerate(expected, 1):
+        assert f"{number}. {body}\nЗадача без срока и напоминаний" in card.text
+    assert not list(tmp_path.rglob("*.md"))
+    app.click(card, "Создать все")
+    files = task_files(tmp_path)
+    assert set(files) == set(expected)
+    assert len({fields["id"] for fields in files.values()}) == 2
+    for fields in files.values():
+        assert "due" not in fields and "due_kind" not in fields
+        assert not fields.get("reminders")
+    assert not app.tick("2026-10-06T00:00Z")
+
+
+def test_quantity_range_in_single_purchase_has_no_deadline(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    card = app.message("/task Купить 2-3 тетради")
+    assert "Задача без срока и напоминаний" in card.text
+    task = app.read()
+    assert task["body"] == "Купить 2-3 тетради"
+    assert "due" not in task and "due_kind" not in task
+    assert not task.get("reminders")
 
 
 def test_move_to_deadline_with_explicit_warning(tmp_path: Path) -> None:

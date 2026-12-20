@@ -374,6 +374,7 @@ tests/integration/test_task_events.py::test_deadline_forms[latest]
 tests/integration/test_task_events.py::test_deadline_forms[exact]
 tests/integration/test_task_events.py::test_deadline_forms[month]
 tests/integration/test_task_events.py::test_deadline_forms[quantity]
+tests/integration/test_task_events.py::test_quantity_range_in_single_purchase_has_no_deadline
 tests/integration/test_task_events.py::test_move_to_deadline_with_explicit_warning
 tests/integration/test_task_series_controls.py::test_bounded_interval
 tests/integration/test_task_series_controls.py::test_after_completion_keeps_one_open_across_crash_and_sync
