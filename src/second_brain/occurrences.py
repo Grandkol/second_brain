@@ -4,6 +4,7 @@ from typing import NamedTuple
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from second_brain.calendar_series import CALENDAR, calendar_dates
 from second_brain.dates import Clarify, local_time
 from second_brain.series import DAYS, exception_map, normalized, periods, strings
 from second_brain.tasks import Task, schedule
@@ -59,30 +60,42 @@ def occurrences(
     exceptions = exception_map(props)
     calendar = periods(props)
 
-    def rule(day: date) -> tuple[str, list[str]]:
+    def rule(day: date) -> tuple[str, str]:
         return next(
             (policy, days) for through, policy, days in calendar if day <= through
         )
 
     candidates = []
-    dates = {date.fromordinal(n) for n in range(first.toordinal(), end.toordinal() + 1)}
+    dates = {first}
+    since = first
+    for through, policy, repeat in calendar:
+        if repeat in CALENDAR:
+            for day in calendar_dates(repeat, first, since, props):
+                if day > through:
+                    break
+                dates.add(day)
+                if day > end and not exceptions.get(
+                    day.isoformat() + stamp(start)[10:]
+                ):
+                    break
+        else:
+            for n in range(since.toordinal(), min(end, through).toordinal() + 1):
+                day = date.fromordinal(n)
+                if repeat == "daily" or DAYS[day.weekday()] in repeat.split():
+                    dates.add(day)
+        if through >= end:
+            break
+        since = through + timedelta(days=1)
     dates.update(
         date.fromisoformat(key[:10])
         for key, entry in exceptions.items()
-        if "moved" in entry and date.fromisoformat(entry["moved"][:10]) <= end
+        if date.fromisoformat(entry.get("moved", key)[:10]) <= end
     )
     for day in sorted(dates):
-        policy, days = rule(day)
+        policy, _ = rule(day)
         due: date = day
         if isinstance(start, datetime):
             due = datetime.combine(day, start.time())
-        if (
-            day != first
-            and days
-            and DAYS[day.weekday()] not in days
-            and stamp(due) not in exceptions
-        ):
-            continue
         key = identity(task, due)
         change = exceptions.get(stamp(due), {})
         rules = [

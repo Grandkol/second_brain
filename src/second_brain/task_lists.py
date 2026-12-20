@@ -8,6 +8,7 @@ from uuid import UUID
 import psycopg
 
 from second_brain import task_files
+from second_brain.calendar_series import CALENDAR
 from second_brain.occurrences import occurrences
 from second_brain.summary_pages import Entry, render, split_pages
 from second_brain.tasks import Task
@@ -79,6 +80,7 @@ def views(tasks: list[Task], now: datetime) -> dict[str, list[Task]]:
         for item in occurrences(task, now)
         if item.status == "active"
     ]
+    upcoming: set[UUID] = set()
     for task in sorted(items, key=lambda t: str(local_due(t, now) or "9999")):
         day = due_day(task, now)
         if (
@@ -86,8 +88,11 @@ def views(tasks: list[Task], now: datetime) -> dict[str, list[Task]]:
             and day
             and day >= today + timedelta(days=7)
             and day.isoformat() != str(task.properties["due"])[:10]
+            and (task.properties["repeat"] not in CALENDAR or task.id in upcoming)
         ):
             continue
+        if day and day >= today:
+            upcoming.add(task.id)
         result["/tasks"].append(task)
         if day is None:
             result["/undated"].append(task)

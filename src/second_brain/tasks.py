@@ -179,7 +179,7 @@ class Task:
             "skipped": "пропущена",
         }[self.status]
         details = self.schedule.describe(at, active=self.status == "active")
-        return f"Задача {state}\n\n{self.text[:3500]}\n\n{details}{series_hint(self.properties)}"
+        return f"Задача {state}\n\n{self.text[:3500]}\n\n{details}{series_hint(self.properties, self.schedule.due)}"
 
 
 class InvalidTask(ValueError):

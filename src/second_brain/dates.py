@@ -13,8 +13,12 @@ class Clarify(ValueError):
         repeat: bool = False,
         invalid_date: bool = False,
         choices: tuple[str, ...] = (),
+        prompt: str = "",
     ) -> None:
         self.choices = choices
+        if prompt:
+            super().__init__(prompt)
+            return
         if repeat:
             super().__init__(
                 "Уточните повтор в ответе, например «каждый день» или «по понедельникам в 09:00»"
@@ -79,7 +83,7 @@ WEEKDAY_NUMBER = {
 WEEKDAY = rf"(?:в |во )?(?:(?:ближайш(?:ий|ую|ее)|следующ(?:ий|ую|ее)|эт(?:у|от|о)) )?(?:{'|'.join(WEEKDAY_NUMBER)})"
 WEEK_EDGE = r"в (?:начале|конце) следующей недели"
 PERIOD = r"на следующей неделе|в выходные"
-NATURAL_DAY = rf"(?:{DAY}|\b(?:{MONTH_DAY}|{ORDINAL}|последний день месяца|{WEEK_EDGE}|{WEEKDAY}|{PERIOD})\b)"
+NATURAL_DAY = rf"(?:{DAY}|\b(?:{MONTH_DAY}|{ORDINAL}|последний день (?:этого )?месяца|{WEEK_EDGE}|{WEEKDAY}|{PERIOD})\b)"
 HOUR = r"\b\d{1,2}:\d{2}\b"
 CLOCK = rf"(?:{HOUR}|\bв \d{{1,2}}\b(?!:))"
 INTERVAL = r"\bчерез\s+(?:(\d{1,5}|два|две|один|одну)\s+)?(час(?:а|ов)?|минут[уы]?|недел[июь]|пол\s?часа|полтора часа)\b"
@@ -119,7 +123,7 @@ def calendar_day(value: str, today: date, *, next_week: bool) -> date | None:
         return today + timedelta(days=distance)
     if value == "к пятнице":
         return today + timedelta(days=(4 - today.weekday()) % 7)
-    if value == "последний день месяца":
+    if value.startswith("последний день "):
         return today.replace(day=monthrange(today.year, today.month)[1])
     if re.fullmatch(ORDINAL, value):
         if "месяца" not in value:
