@@ -28,6 +28,8 @@ def parse_task_schedule(
     zone: str,
     now: datetime,
     correction: str | None = None,
+    *,
+    next_week: bool = False,
 ) -> dict[str, object]:
     phrase = (correction or text).lower()
     repeat = r"\b(?:кажд\w+|еже\w+|раз в \w+|по (?:" + "|".join(WEEKDAY) + r"))\b"
@@ -35,7 +37,7 @@ def parse_task_schedule(
         original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
         phrase = re.sub(HOUR, "", re.sub(DAY, "", original)) + " " + phrase
     if not re.search(repeat, phrase):
-        return parse_schedule(phrase, created, zone, now)
+        return parse_schedule(phrase, created, zone, now, next_week=next_week)
     if correction:
         original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
         for pattern in (DAY, HOUR):
@@ -58,7 +60,9 @@ def parse_task_schedule(
             0 if daily else min((DAYS.index(d) - today.weekday()) % 7 for d in days)
         )
         phrase = f"{today + timedelta(days=offset)} {phrase}"
-    properties = parse_schedule(phrase, created, zone, now)
+    # The repeat rule already supplied its weekday(s) to the starting date.
+    phrase = re.sub(r"\b(?:" + "|".join(WEEKDAY) + r")\b", "", phrase)
+    properties = parse_schedule(phrase, created, zone, now, next_week=next_week)
     properties.update(series_id=str(uuid4()), repeat="daily" if daily else "weekly")
     if days:
         properties["weekdays"] = days

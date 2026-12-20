@@ -48,7 +48,13 @@ def needs_hour(rule: str) -> bool:
 
 
 def requested_rules(
-    text: str, due: date, created: datetime, zone: str, now: datetime
+    text: str,
+    due: date,
+    created: datetime,
+    zone: str,
+    now: datetime,
+    *,
+    next_week: bool = False,
 ) -> list[str]:
     day = due.date() if isinstance(due, datetime) else due
     rules = []
@@ -60,7 +66,9 @@ def requested_rules(
                     raise Clarify(day)
                 rules.append(rule)
             else:
-                moment = parse_when(part, created, ZoneInfo(zone), day)
+                moment = parse_when(
+                    part, created, ZoneInfo(zone), day, next_week=next_week
+                )
                 if not isinstance(moment, datetime):
                     raise Clarify(day)
                 if moment.astimezone(UTC) < now:

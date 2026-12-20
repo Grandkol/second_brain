@@ -3,6 +3,7 @@ import logging
 import os
 import re
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Never
 from uuid import UUID
@@ -20,6 +21,7 @@ from aiogram.types import (
     Message,
 )
 
+from second_brain.dates import option_label
 from second_brain.delivery import (
     Capture,
     MessageKey,
@@ -208,7 +210,10 @@ def create_dispatcher(
         elif database and message.reply_to_message and text.strip():
             try:
                 if await handle_action(
-                    bot, message.reply_to_message.message_id, text=text
+                    bot,
+                    message.reply_to_message.message_id,
+                    text=text,
+                    sent=message.date,
                 ):
                     return
                 reply = await asyncio.to_thread(
@@ -221,7 +226,8 @@ def create_dispatcher(
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
             if reply:
-                await deliver(bot, reply[0], None, reply[1], text)
+                if reply[1] is not None:
+                    await deliver(bot, reply[0], None, reply[1], text)
                 return
         if not text.strip():
             if database and command:
@@ -335,7 +341,7 @@ def create_dispatcher(
                 await show_view(bot, data)
             return
         if not re.fullmatch(
-            "(skip|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
+            "(skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
             data,
         ):
             return
@@ -361,12 +367,13 @@ def create_dispatcher(
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             return
-        if prefix in ("act", "mute", "exit"):
+        if prefix in ("act", "mute", "exit") or prefix.startswith("move"):
             await handle_action(
                 bot,
                 token,
                 text="отключить" if prefix == "mute" else None,
                 cancel=prefix == "exit",
+                day_index=int(prefix[4:]) if prefix.startswith("move") else None,
             )
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -394,7 +401,13 @@ def create_dispatcher(
                 await query.answer()
 
     async def handle_action(
-        bot: Bot, token: UUID | int, *, text: str | None = None, cancel: bool = False
+        bot: Bot,
+        token: UUID | int,
+        *,
+        text: str | None = None,
+        sent: datetime | None = None,
+        day_index: int | None = None,
+        cancel: bool = False,
     ) -> bool:
         assert database is not None
         now = clock()
@@ -405,6 +418,8 @@ def create_dispatcher(
                 token,
                 now,
                 text=text,
+                sent=sent,
+                day_index=day_index,
                 cancel=cancel,
                 default_zone=zone,
             )
@@ -504,7 +519,11 @@ def create_dispatcher(
                             ("both", "Создать оба"),
                         ]
                         if outcome.intent
-                        else [("skip", "Без срока")]
+                        else [
+                            (f"day{i}", option_label(value))
+                            for i, value in enumerate(outcome.options)
+                        ]
+                        + [("skip", "Без срока")]
                     )
                     if outcome.categories:
                         options = [
