@@ -301,3 +301,19 @@ def test_named_move_after_lost_context_preserves_event_duration(tmp_path: Path) 
     assert "06.10.2026 17:00–19:00" in preview.text
     app.click(preview, "Подтвердить")
     assert "06.10.2026 17:00–19:00" in app.message("/tasks").text
+
+
+def test_cancelled_group_move_delivers_both_original_reminders(tmp_path: Path) -> None:
+    app = monday(tmp_path)
+    app.message("/task Читать в 12, напомни в срок")
+    app.message("/task Купить хлеб в 13, напомни в срок", 3)
+    preview = app.message("Перенеси всё невыполненное на завтра", 4)
+    assert "Читать" in preview.text and "Купить хлеб" in preview.text
+    app.click(preview, "Отмена")
+    app.restart()
+    (first,) = app.tick("2026-10-05T09:00Z")
+    assert "Читать" in first.text
+    (second,) = app.tick("2026-10-05T10:00Z")
+    assert "Купить хлеб" in second.text
+    assert not app.tick("2026-10-06T09:00Z")
+    assert not app.tick("2026-10-06T10:00Z")
