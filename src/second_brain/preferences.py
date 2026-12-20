@@ -11,6 +11,7 @@ from second_brain.tasks import DEFAULT_ZONE
 class Preferences(NamedTuple):
     zone: str
     digest_time: time
+    next_week: bool = False
 
 
 def initialize_preferences(db: psycopg.Connection[tuple[object, ...]]) -> None:
@@ -21,6 +22,9 @@ def initialize_preferences(db: psycopg.Connection[tuple[object, ...]]) -> None:
             PRIMARY KEY(bot_id,owner_id,message_id)
         )
     """)
+    db.execute(
+        "ALTER TABLE task_preferences ADD COLUMN IF NOT EXISTS next_week boolean NOT NULL DEFAULT false"
+    )
 
 
 def read_preferences(
@@ -31,13 +35,13 @@ def read_preferences(
     at: datetime | None = None,
 ) -> Preferences:
     row = db.execute(
-        """SELECT zone,digest_time FROM task_preferences
+        """SELECT zone,digest_time,next_week FROM task_preferences
         WHERE bot_id=%s AND owner_id=%s AND sent<=coalesce(%s,'infinity'::timestamptz)
         ORDER BY sent DESC,message_id DESC LIMIT 1""",
         (bot_id, owner_id, at),
     ).fetchone()
     return (
-        Preferences(str(row[0]), row[1])
+        Preferences(str(row[0]), row[1], bool(row[2]))
         if row and isinstance(row[1], time)
         else Preferences(zone, time(10))
     )
@@ -63,23 +67,29 @@ def settings(
     hint = "Изменить время · /settings 10:00"
     with psycopg.connect(database) as db:
         if len(fields) > 1:
-            try:
-                if len(fields) == 2:
-                    fields.append(read_preferences(db, bot_id, owner_id, zone).zone)
-                _, hour, name = fields
-                if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", hour) or not re.fullmatch(
-                    r"[A-Za-z0-9_+/-]{1,100}", name
-                ):
-                    raise ValueError
-                moment = time.fromisoformat(hour)
-                ZoneInfo(name)
-            except (ValueError, ZoneInfoNotFoundError, OSError):
-                return f"Проверьте время и имя часового пояса. {hint}"
+            current = read_preferences(db, bot_id, owner_id, zone, sent)
+            name, moment, next_week = current
+            if fields[1:] in (["неделя"], ["вторая"]):
+                next_week = fields[1] == "неделя"
+            else:
+                try:
+                    if len(fields) == 2:
+                        fields.append(name)
+                    _, hour, name = fields
+                    if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", hour) or not re.fullmatch(
+                        r"[A-Za-z0-9_+/-]{1,100}", name
+                    ):
+                        raise ValueError
+                    moment = time.fromisoformat(hour)
+                    ZoneInfo(name)
+                except (ValueError, ZoneInfoNotFoundError, OSError):
+                    return f"Проверьте время и имя часового пояса. {hint}"
             db.execute(
-                """INSERT INTO task_preferences(bot_id,owner_id,message_id,sent,zone,digest_time)
-                VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                (bot_id, owner_id, message_id, sent, name, moment),
+                """INSERT INTO task_preferences(bot_id,owner_id,message_id,sent,zone,digest_time,next_week)
+                VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                (bot_id, owner_id, message_id, sent, name, moment, next_week),
             )
         current = read_preferences(db, bot_id, owner_id, zone)
     label = "Москва" if current.zone == DEFAULT_ZONE else current.zone
-    return f"Ежедневная сводка\n\n{current.digest_time:%H:%M} {label}\n\n{hint}\nСменить пояс · /settings ЧЧ:ММ пояс"
+    rule = "на следующей календарной неделе" if current.next_week else "вторая по счёту"
+    return f"Ежедневная сводка\n\n{current.digest_time:%H:%M} {label}\n\n{hint}\nСменить пояс · /settings ЧЧ:ММ пояс\n\n«В следующую пятницу» · {rule}\n/settings неделя — на следующей неделе\n/settings вторая — через неделю после ближайшей"

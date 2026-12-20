@@ -67,8 +67,11 @@ def initialize(database: str) -> None:
             CHECK (kind IN ('note', 'task')),
             ADD COLUMN IF NOT EXISTS zone text NOT NULL DEFAULT 'Europe/Moscow',
             ADD COLUMN IF NOT EXISTS plan jsonb,
+            ADD COLUMN IF NOT EXISTS next_week boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS prompt uuid,
+            ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS prompt_text text,
+            ADD COLUMN IF NOT EXISTS previous_prompt_ids bigint[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS prompt_ids bigint[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS chosen_at timestamptz,
             ADD COLUMN IF NOT EXISTS classify boolean NOT NULL DEFAULT false,
@@ -96,6 +99,7 @@ class Question(NamedTuple):
     token: UUID
     text: str
     intent: bool = False
+    options: tuple[str, ...] = ()
 
 
 def prompt_key(
@@ -112,12 +116,13 @@ def prompt_key(
 
 def reply_key(
     database: str, bot_id: int, owner_id: int, message_id: int
-) -> tuple[int, UUID] | None:
+) -> tuple[int, UUID | None] | None:
     with psycopg.connect(database) as db:
         row = db.execute(
-            """SELECT message_id,prompt FROM telegram_captures
-            WHERE bot_id=%s AND chat_id=%s AND NOT classify AND %s=ANY(prompt_ids)""",
-            (bot_id, owner_id, message_id),
+            """SELECT message_id,CASE WHEN %s=ANY(prompt_ids) THEN prompt END
+            FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND NOT classify
+            AND %s=ANY(prompt_ids || previous_prompt_ids)""",
+            (message_id, bot_id, owner_id, message_id),
         ).fetchone()
         return (row[0], row[1]) if row else None
 
@@ -174,11 +179,11 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
             inserted = db.execute(
                 """
                 INSERT INTO telegram_captures
-                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
                 """,
-                (*key, uuid4(), *payload, enabled or once),
+                (*key, uuid4(), *payload, enabled or once, current.next_week),
             )
             resume = inserted.rowcount == 0
             if once and not resume:
@@ -196,8 +201,12 @@ def choose_schedule(
     now: datetime,
     correction: str | None,
     proposal: Proposal | None,
+    *,
+    next_week: bool = False,
 ) -> dict[str, object]:
-    properties = parse_task_schedule(pending, created, zone, now, correction)
+    properties = parse_task_schedule(
+        pending, created, zone, now, correction, next_week=next_week
+    )
     if not properties and proposal and proposal.when:
         if proposal.when == "unclear":
             raise Clarify()
@@ -228,7 +237,7 @@ def capture_message(
         resume = register_capture(db, key, payload)
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,next_week,day_options FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -249,7 +258,14 @@ def capture_message(
             source_name,
             private,
             reply_to,
+            next_week,
+            options,
         ) = row
+        if token and choice and choice.startswith("day"):
+            index = int(choice[3:])
+            if not 0 <= index < len(options):
+                return None
+            correction, choice = options[index], None
         if token and (
             token != prompt or plan is not None or classify != (choice is not None)
         ):
@@ -302,23 +318,37 @@ def capture_message(
         if kind == "task" and plan is None:
             if token is None or correction is not None:
                 if prompt and token is None:
-                    return Question(prompt, prompt_text)
+                    return Question(prompt, prompt_text, options=tuple(options))
                 try:
                     properties = choose_schedule(
-                        pending, created, zone, now, correction, proposal
+                        pending,
+                        created,
+                        zone,
+                        now,
+                        correction,
+                        proposal,
+                        next_week=next_week,
                     )
                     if proposal and "series_id" in properties:
                         notice += proposal.suggestion()
                 except Clarify as error:
                     question = Question(
-                        prompt or uuid4(),
+                        uuid4(),
                         f"{lock}{notice}{error}"
                         + (f" · {zone}" if zone != DEFAULT_ZONE else "")
-                        + "\n\nОтветьте датой ГГГГ-ММ-ДД. Можно добавить время ЧЧ:ММ.",
+                        + "\n\nДля другой даты ответьте «28 числа» или ГГГГ-ММ-ДД. Можно добавить время ЧЧ:ММ.",
+                        options=error.choices,
                     )
                     db.execute(
-                        """UPDATE telegram_captures SET prompt=%s,prompt_text=%s WHERE note_id=%s""",
-                        (question.token, question.text, document_id),
+                        """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,
+                        day_options=%s,previous_prompt_ids=previous_prompt_ids || prompt_ids,
+                        prompt_ids='{}' WHERE note_id=%s""",
+                        (
+                            question.token,
+                            question.text,
+                            list(question.options),
+                            document_id,
+                        ),
                     )
                     return question
             # Preserve the selected schedule across a crash between file and database commits.

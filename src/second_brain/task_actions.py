@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from second_brain.dates import Clarify, parse_schedule
+from second_brain.dates import Clarify, option_label, parse_schedule
 from second_brain.occurrences import change_occurrence, occurrence_key, selected
 from second_brain.preferences import read_preferences
 from second_brain.reminders import Signal, reconcile
@@ -40,7 +40,8 @@ def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
         )
     """)
     db.execute(
-        "ALTER TABLE task_actions ADD COLUMN IF NOT EXISTS occurrence text NOT NULL DEFAULT ''"
+        "ALTER TABLE task_actions ADD COLUMN IF NOT EXISTS occurrence text NOT NULL DEFAULT '',"
+        " ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}'"
     )
 
 
@@ -126,19 +127,24 @@ def date_prompt(
     text: str | None,
     proposal: str | None,
     zone: str,
+    sent: datetime | None = None,
 ) -> DatePrompt:
     token = uuid4()
     suggestion = ""
     selected = None
+    options: tuple[str, ...] = ()
     buttons = [InlineKeyboardButton(text="Выйти", callback_data=f"exit:{token.hex}")]
     if text is not None:
         value = text.strip()
         if proposal and re.fullmatch(r"\d{1,2}:\d{2}", value):
             value = proposal[:10] + " " + value
         try:
-            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?: \d{1,2}:\d{2})?", value):
+            current = read_preferences(db, bot_id, owner_id, zone, at=sent or now)
+            props = parse_schedule(
+                value, sent or now, zone, now, next_week=current.next_week
+            )
+            if "due" not in props:
                 raise Clarify()
-            props = parse_schedule(value, now, zone, now)
             selected = str(props["due"])
             suggestion = (
                 f"Новый срок пока не применён\n\n{schedule(props).describe()}\n\n"
@@ -151,12 +157,13 @@ def date_prompt(
             )
         except Clarify as error:
             suggestion = f"{error}. "
+            options = error.choices
     with db.transaction():
         db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (previous,))
         db.execute(
             """INSERT INTO task_actions
-        (token,bot_id,owner_id,task_id,path,version,action,proposal,zone,occurrence)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (token,bot_id,owner_id,task_id,path,version,action,proposal,zone,occurrence,day_options)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 token,
                 bot_id,
@@ -168,15 +175,26 @@ def date_prompt(
                 selected or proposal,
                 zone,
                 task.occurrence,
+                list(options),
             ),
         )
-    question = "Ответьте датой ГГГГ-ММ-ДД. Можно добавить время ЧЧ:ММ."
+    question = "Ответьте новым сроком, например «28 числа в 12» или ГГГГ-ММ-ДД ЧЧ:ММ."
     if zone != DEFAULT_ZONE:
         question += f" Другой пояс · {zone}"
     if selected or proposal:
         question += "\nЧтобы уточнить время, пришлите только ЧЧ:ММ."
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=option_label(value), callback_data=f"move{i}:{token.hex}"
+            )
+        ]
+        for i, value in enumerate(options)
+    ]
     return DatePrompt(
-        token, suggestion + question, InlineKeyboardMarkup(inline_keyboard=[buttons])
+        token,
+        suggestion + question,
+        InlineKeyboardMarkup(inline_keyboard=[*rows, buttons]),
     )
 
 
@@ -261,6 +279,8 @@ def apply_action(
     now: datetime,
     *,
     text: str | None = None,
+    sent: datetime | None = None,
+    day_index: int | None = None,
     cancel: bool = False,
     default_zone: str,
 ) -> Task | DatePrompt | None:
@@ -277,13 +297,17 @@ def apply_action(
             token = prompt[0]
         key = (token, bot_id, owner_id)
         row = db.execute(
-            """SELECT task_id,path,version,action,proposal,occurrence FROM task_actions
+            """SELECT task_id,path,version,action,proposal,occurrence,day_options FROM task_actions
             WHERE token=%s AND bot_id=%s AND owner_id=%s""",
             key,
         ).fetchone()
         if not row:
             return None
-        task_id, path, version, action, proposal, occurrence = row
+        task_id, path, version, action, proposal, occurrence, options = row
+        if day_index is not None:
+            if not 0 <= day_index < len(options):
+                return None
+            text = options[day_index]
         db.execute("SELECT pg_advisory_lock(hashtextextended(%s,0))", (str(task_id),))
         state = db.execute(
             "SELECT finished,clicked,target,zone FROM task_actions WHERE token=%s",
@@ -374,7 +398,7 @@ def apply_action(
             )
         if action == "choose" or text is not None:
             return date_prompt(
-                db, bot_id, owner_id, task, token, now, text, proposal, zone
+                db, bot_id, owner_id, task, token, now, text, proposal, zone, sent
             )
         if action == "prompt":
             return task
