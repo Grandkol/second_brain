@@ -28,6 +28,15 @@ from second_brain.reminder_rules import (
 from second_brain.reminders import initialize_queue, reconcile
 from second_brain.series import parse_task_schedule
 from second_brain.task_actions import initialize_actions
+from second_brain.task_batches import (
+    BatchReceipt,
+    Entry,
+    Planning,
+    Progress,
+    instructions,
+    preview,
+    publish,
+)
 from second_brain.task_versions import Connection, remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import (
@@ -81,6 +90,7 @@ def initialize(database: str) -> None:
             CHECK (kind IN ('note', 'task')),
             ADD COLUMN IF NOT EXISTS zone text NOT NULL DEFAULT 'Europe/Moscow',
             ADD COLUMN IF NOT EXISTS plan jsonb,
+            ADD COLUMN IF NOT EXISTS batch jsonb,
             ADD COLUMN IF NOT EXISTS personal_clock jsonb NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS category_plan jsonb,
             ADD COLUMN IF NOT EXISTS reminder_prompt jsonb,
@@ -123,6 +133,7 @@ class Question(NamedTuple):
     intent: bool = False
     categories: tuple[str, ...] = ()
     options: tuple[str, ...] = ()
+    buttons: tuple[tuple[str, str], ...] = ()
 
 
 def prompt_key(
@@ -267,7 +278,7 @@ def capture_message(
     correction: str | None = None,
     choice: str | None = None,
     fast: Fast | None = None,
-) -> Publication | Question | Cancelled | None:
+) -> Publication | BatchReceipt | Question | Cancelled | None:
     with psycopg.connect(database, autocommit=True) as db:
         # Session close releases the lock, including on failure. Hash collisions
         # only serialize unrelated messages. The complete key identifies each row.
@@ -278,7 +289,7 @@ def capture_message(
         resume = register_capture(db, key, payload)
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt,batch,prompt_ids FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -305,6 +316,8 @@ def capture_message(
             personal_clock,
             known_part,
             reminder_prompt,
+            batch,
+            prompt_ids,
         ) = row
         clock = PersonalClock(**personal_clock)
         if (
@@ -316,11 +329,85 @@ def capture_message(
         ):
             db.execute(
                 """UPDATE telegram_captures
-                SET pending_text=NULL,prompt=NULL,answered=true,category_plan=NULL,reminder_prompt=NULL
+                SET pending_text=NULL,prompt=NULL,batch=NULL,answered=true,category_plan=NULL,reminder_prompt=NULL
                 WHERE note_id=%s""",
                 (document_id,),
             )
             return Cancelled()
+        parts = (
+            instructions(pending)
+            if pending
+            and (classify or kind == "task")
+            and not prompt
+            and plan is None
+            and source_id is None
+            else []
+        )
+        if batch or parts:
+            if (token and token != prompt) or (not token and prompt_ids):
+                return None
+            if plan and pending is None:
+                return Progress(**plan).receipt(document_id, private)
+            mode, _ = privacy_mode(db, key.bot_id, key.chat_id)
+            if batch and not plan and mode != batch["mode"]:
+                return BatchReceipt(
+                    document_id,
+                    "Для работы со списком вернитесь в прежний режим приватности.",
+                    False,
+                )
+            private = private or not shareable(
+                db, vault, key.bot_id, key.chat_id, reply_to
+            )
+            planning = Planning(
+                created,
+                zone,
+                now,
+                next_week,
+                clock,
+                reminder_preferences(
+                    db, key.bot_id, key.chat_id, created, key.message_id
+                ),
+            )
+            entries = (
+                [Entry(**item) for item in batch["items"]]
+                if batch
+                else planning.entries(parts)
+            )
+            if not plan:
+                planning.check_deadlines(entries)
+            editing = batch["editing"] if batch else None
+            if choice and choice.startswith("edit"):
+                editing = int(choice[4:])
+                if not 1 <= editing <= len(entries):
+                    return None
+            elif correction and editing is not None:
+                entries[editing - 1] = planning.edit(entries[editing - 1], correction)
+                editing = None
+            elif plan or (
+                choice == "create"
+                and editing is None
+                and not any(row.warning for row in entries)
+            ):
+                return publish(
+                    db,
+                    vault,
+                    (key.bot_id, key.chat_id),
+                    document_id,
+                    pending,
+                    entries,
+                    private,
+                    created,
+                    now,
+                    Progress(**plan) if plan else None,
+                )
+            elif token and choice != "create":
+                return None
+            prompt, text, buttons = preview(
+                db, document_id, entries, private, now, editing, mode
+            )
+            return Question(prompt, text, buttons=tuple(buttons))
+        if choice and (choice.startswith("edit") or choice == "create"):
+            return None
         if token and choice and choice.startswith("day"):
             index = int(choice[3:])
             if not 0 <= index < len(options):

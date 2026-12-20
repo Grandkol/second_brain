@@ -55,6 +55,7 @@ from second_brain.task_actions import (
     pending_actions,
     remember_prompt,
 )
+from second_brain.task_batches import BatchReceipt
 from second_brain.task_conflicts import repeat_choice
 from second_brain.task_lists import (
     OPEN,
@@ -343,7 +344,7 @@ def create_dispatcher(
                 await show_view(bot, data)
             return
         if not re.fullmatch(
-            "(abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
+            "(create|edit[0-9]+|abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
             data,
         ):
             return
@@ -526,6 +527,13 @@ def create_dispatcher(
                 )
                 if outcome is None:
                     return
+                if isinstance(outcome, BatchReceipt):
+                    await bot.send_message(owner_id, outcome.text)
+                    if outcome.complete:
+                        await asyncio.to_thread(
+                            mark_answered, database, outcome.identifier
+                        )
+                    return
                 if isinstance(outcome, Cancelled):
                     await bot.send_message(owner_id, "Создание отменено.")
                     return
@@ -553,6 +561,8 @@ def create_dispatcher(
                         ]
                     if not outcome.intent:
                         options.append(("abort", "Отмена"))
+                    if outcome.buttons:
+                        options = list(outcome.buttons)
                     rows = [
                         [
                             InlineKeyboardButton(
