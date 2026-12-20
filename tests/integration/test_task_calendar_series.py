@@ -266,3 +266,14 @@ def test_correct_hour_keeps_calendar_and_reminders(tmp_path: Path) -> None:
     app.click(app.messages[-1], "Выполнено")
     assert len(app.tick("2027-02-05T08:30Z", workers=2)) == 1
     assert not app.tick("2027-02-05T09:30Z")
+
+
+def test_personal_clock_for_series(tmp_path: Path) -> None:
+    app = saturday(tmp_path)
+    app.message("/settings вечером 21:00")
+    app.restart()
+    prompt = app.message("/task Каждое 31-е вечером встреча", 3)
+    app.click(prompt, "Последний день месяца")
+    data = app.read()
+    assert data["due"] == "2026-12-31T21:00"
+    assert data["reminders"] == ["before 1440", "before 60", "due"]

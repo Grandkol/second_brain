@@ -14,13 +14,14 @@ from second_brain.calendar_series import (
     validate_calendar,
 )
 from second_brain.dates import (
-    CLOCK,
     DAY,
     NATURAL_DAY,
     Clarify,
     local_time,
     parse_schedule,
 )
+from second_brain.personal_time import CLOCK, DEFAULT_CLOCK, PersonalClock
+from second_brain.personal_time import normalized as normalize_text
 
 DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 WEEKDAY = (
@@ -47,13 +48,16 @@ def parse_task_schedule(
     correction: str | None = None,
     *,
     next_week: bool = False,
+    clock: PersonalClock = DEFAULT_CLOCK,
 ) -> dict[str, object]:
     phrase = (correction or text).lower()
     today = created.astimezone(ZoneInfo(zone)).date()
-    if calendar := calendar_start(text.lower(), today, correction):
+    if calendar := calendar_start(normalize_text(text), today, correction):
         fields, remaining = calendar
         rule = str(fields["repeat"])
-        properties = parse_schedule(remaining, created, zone, now, next_week=next_week)
+        properties = parse_schedule(
+            remaining, created, zone, now, next_week=next_week, clock=clock
+        )
         due = date.fromisoformat(str(properties["due"])[:10])
         if rule == "biweekly" and due.weekday():
             raise ask_start(rule, today)
@@ -70,7 +74,9 @@ def parse_task_schedule(
         original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
         phrase = re.sub(CLOCK, "", re.sub(DAY, "", original)) + " " + phrase
     if not re.search(repeat, phrase):
-        return parse_schedule(phrase, created, zone, now, next_week=next_week)
+        return parse_schedule(
+            phrase, created, zone, now, next_week=next_week, clock=clock
+        )
     if correction:
         original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
         for pattern in (DAY, CLOCK):
@@ -100,7 +106,9 @@ def parse_task_schedule(
             0 if daily else min((DAYS.index(d) - today.weekday()) % 7 for d in days)
         )
         phrase = f"{today + timedelta(days=offset)} {phrase}"
-    properties = parse_schedule(phrase, created, zone, now, next_week=next_week)
+    properties = parse_schedule(
+        phrase, created, zone, now, next_week=next_week, clock=clock
+    )
     properties.update(series_id=str(uuid4()), repeat="daily" if daily else "weekly")
     if days:
         properties["weekdays"] = days

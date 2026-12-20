@@ -6,7 +6,8 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
-from second_brain.dates import DAY, HOUR, INTERVAL, parse_schedule
+from second_brain.dates import DAY, INTERVAL, parse_schedule
+from second_brain.personal_time import HOUR
 from second_brain.series import POLICIES
 
 

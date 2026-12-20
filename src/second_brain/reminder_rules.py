@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 from second_brain.dates import Clarify, parse_when
+from second_brain.personal_time import DEFAULT_CLOCK, PersonalClock
 
 
 def split_reminders(text: str) -> tuple[str, str]:
@@ -55,6 +56,7 @@ def requested_rules(
     now: datetime,
     *,
     next_week: bool = False,
+    clock: PersonalClock = DEFAULT_CLOCK,
 ) -> list[str]:
     day = due.date() if isinstance(due, datetime) else due
     rules = []
@@ -67,7 +69,7 @@ def requested_rules(
                 rules.append(rule)
             else:
                 moment = parse_when(
-                    part, created, ZoneInfo(zone), day, next_week=next_week
+                    part, created, ZoneInfo(zone), day, next_week=next_week, clock=clock
                 )
                 if not isinstance(moment, datetime):
                     raise Clarify(day)

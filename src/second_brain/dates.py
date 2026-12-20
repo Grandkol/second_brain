@@ -3,6 +3,14 @@ from calendar import monthrange
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from second_brain.personal_time import (
+    CLOCK,
+    DEFAULT_CLOCK,
+    PersonalClock,
+    clock_time,
+    normalized,
+)
+
 
 class Clarify(ValueError):
     def __init__(
@@ -12,10 +20,13 @@ class Clarify(ValueError):
         past: bool = False,
         repeat: bool = False,
         invalid_date: bool = False,
+        hour: time | None = None,
         choices: tuple[str, ...] = (),
+        reason: str = "",
         prompt: str = "",
     ) -> None:
         self.choices = choices
+        self.known = day.isoformat() if day else (f"{hour:%H:%M}" if hour else None)
         if prompt:
             super().__init__(prompt)
             return
@@ -24,10 +35,13 @@ class Clarify(ValueError):
                 "Уточните повтор в ответе, например «каждый день» или «по понедельникам в 09:00»"
             )
             return
-        reason = "Срок или напоминание уже прошли. " if past else ""
+        if past:
+            reason = "Срок или напоминание уже прошли. "
         if invalid_date:
             reason = "Такой даты нет. "
-        if choices and not past:
+            if hour:
+                reason += f"Сохраню время {hour:%H:%M}. "
+        if choices and not reason:
             reason = "Выберите день. "
         label = f" ({day:%d.%m.%Y})" if day else ""
         super().__init__(f"{reason}Уточните дату или время задачи{label}")
@@ -37,7 +51,10 @@ def local_time(value: datetime, zone: ZoneInfo) -> datetime:
     local = value.replace(tzinfo=zone, fold=0)
     if value.tzinfo or local.utcoffset() != local.replace(fold=1).utcoffset():
         # Both gaps and folds have different offsets for the two choices.
-        raise Clarify(value.date())
+        raise Clarify(
+            value.date(),
+            reason="При переводе часов это время пропущено или встречается дважды. ",
+        )
     return local
 
 
@@ -84,8 +101,6 @@ WEEKDAY = rf"(?:в |во )?(?:(?:ближайш(?:ий|ую|ее)|следующ
 WEEK_EDGE = r"в (?:начале|конце) следующей недели"
 PERIOD = r"на следующей неделе|в выходные"
 NATURAL_DAY = rf"(?:{DAY}|\b(?:{MONTH_DAY}|{ORDINAL}|последний день (?:этого )?месяца|{WEEK_EDGE}|{WEEKDAY}|{PERIOD})\b)"
-HOUR = r"\b\d{1,2}:\d{2}\b"
-CLOCK = rf"(?:{HOUR}|\bв \d{{1,2}}\b(?!:))"
 INTERVAL = r"\bчерез\s+(?:(\d{1,5}|два|две|один|одну)\s+)?(час(?:а|ов)?|минут[уы]?|недел[июь]|пол\s?часа|полтора часа)\b"
 VAGUE = r"\b(?:вечером|утром|днём|днем|ночью|позже|через|скоро|на днях|в \d{1,2}(?!:)|\d{1,2}[./]\d{1,2})\b"
 
@@ -162,6 +177,20 @@ def period_options(value: str, today: date, hour: time | None) -> tuple[str, ...
     )
 
 
+def with_known_part(text: str, known: str | None) -> str:
+    value = normalized(text)
+    if not known:
+        return text
+    has_day = re.search(NATURAL_DAY, value)
+    has_time = re.search(CLOCK, re.sub(NATURAL_DAY, "", value))
+    if len(known) == 5:
+        if has_day and not has_time:
+            return f"{text} {known}"
+    elif has_time and not has_day:
+        return f"{known[:10]} {text}"
+    return text
+
+
 def parse_when(
     text: str,
     created: datetime,
@@ -169,11 +198,34 @@ def parse_when(
     default_day: date | None = None,
     *,
     next_week: bool = False,
+    clock: PersonalClock = DEFAULT_CLOCK,
 ) -> date | None:
     today = created.astimezone(tz).date()
+    text = normalized(text)
     text = re.sub(r"\bв (\d{1,2})\.(\d{2})\b(?!\.\d)", r"в \1:\2", text)
+    if re.search(r"\bв полночь с[о]? ", text):
+        names = (
+            "понедельника",
+            "вторника",
+            "среды",
+            "четверга",
+            "пятницы",
+            "субботы",
+            "воскресенья",
+        )
+        match = re.search(r"\bв полночь со? (" + "|".join(names) + r")\b", text)
+        if not match:
+            raise Clarify(reason="Неясно, какие сутки имеются в виду. ")
+        start = today + timedelta(days=(names.index(match[1]) - today.weekday()) % 7)
+        end = start + timedelta(days=1)
+        midnight = clock_time("в полночь", clock)
+        raise Clarify(
+            reason=f"Полночь в начале {start:%d.%m.%Y} или {end:%d.%m.%Y}? ",
+            choices=(day_option(start, midnight), day_option(end, midnight)),
+        )
     days = re.findall(NATURAL_DAY, text)
-    times = re.findall(CLOCK, text)
+    without_dates = re.sub(NATURAL_DAY, "", text)
+    times = re.findall(CLOCK, without_dates)
     intervals = re.findall(INTERVAL, text)
     if len(days) + len(intervals) > 1:
         raise Clarify()
@@ -194,45 +246,68 @@ def parse_when(
         moment = (created.astimezone(UTC) + delta).astimezone(tz)
         return local_time(moment.replace(tzinfo=None), tz)
     day = default_day
+    hour = None
+    if len(times) == 1:
+        try:
+            hour = clock_time(times[0], clock)
+        except ValueError:
+            pass
     period = days and re.fullmatch(PERIOD, days[0])
     if days and not period:
         try:
             day = calendar_day(days[0], today, next_week=next_week)
+            if day is None:
+                day = nearest_day(
+                    int(re.findall(r"\d+", days[0])[0]), created.astimezone(tz), hour
+                )
         except (ValueError, OverflowError):
-            raise Clarify(invalid_date=True) from None
-    remaining = re.sub(CLOCK, "", re.sub(NATURAL_DAY, "", text))
-    if len(times) > 1 or re.search(VAGUE, remaining) or re.search(r"\d:", remaining):
+            raise Clarify(invalid_date=True, hour=hour) from None
+    remaining = re.sub(CLOCK, "", without_dates)
+    if len(times) > 1:
+        options = []
+        if not period and len(times) == 2 and "или" in remaining:
+            sent = created.astimezone(tz)
+            for value in times:
+                try:
+                    candidate = clock_time(value, clock)
+                    target = day or today + timedelta(days=candidate <= sent.time())
+                    moment = local_time(datetime.combine(target, candidate), tz)
+                except ValueError:
+                    continue
+                option = day_option(target, candidate)
+                if moment >= sent and option not in options:
+                    options.append(option)
+        raise Clarify(
+            day, reason="Указано несколько вариантов времени. ", choices=tuple(options)
+        )
+    if re.search(VAGUE, remaining) or re.search(r"\d:", remaining):
         raise Clarify(day)
-    hour = None
-    if times:
-        if day is None and not days:
-            raise Clarify()
-        try:
-            hour = (
-                time(int(times[0][2:]))
-                if times[0].startswith("в ")
-                else time.fromisoformat(times[0].zfill(5))
-            )
-        except ValueError:
-            raise Clarify(day) from None
+    if times and hour is None:
+        raise Clarify(day, reason="Такого времени нет. ")
+    if hour and day is None and not days:
+        day = today + timedelta(days=hour <= created.astimezone(tz).time())
     if period:
         raise Clarify(choices=period_options(days[0], today, hour))
-    if days and re.fullmatch(ORDINAL, days[0]) and "месяца" not in days[0]:
-        day = nearest_day(
-            int(re.findall(r"\d+", days[0])[0]), created.astimezone(tz), hour
-        )
     if day and hour:
         return local_time(datetime.combine(day, hour), tz)
     return day
 
 
 def parse_schedule(
-    text: str, created: datetime, zone: str, now: datetime, *, next_week: bool = False
+    text: str,
+    created: datetime,
+    zone: str,
+    now: datetime,
+    *,
+    next_week: bool = False,
+    clock: PersonalClock = DEFAULT_CLOCK,
 ) -> dict[str, object]:
     tz = ZoneInfo(zone)
-    main, *extra = re.split(r"\bнапомни(?:ть)?\b", text.lower())
+    main, *extra = re.split(
+        r"\bнапомни(?:ть)?\b", normalized(text).removeprefix("напомни ")
+    )
     try:
-        due = parse_when(main, created, tz, next_week=next_week)
+        due = parse_when(main, created, tz, next_week=next_week, clock=clock)
         if due is None:
             if extra:
                 raise Clarify()
@@ -263,7 +338,9 @@ def parse_schedule(
             if "к пятнице" in re.findall(DAY, main):
                 rules.extend(("prior_digest", "digest"))
         for item in extra:
-            reminder = parse_when(item, created, tz, day, next_week=next_week)
+            reminder = parse_when(
+                item, created, tz, day, next_week=next_week, clock=clock
+            )
             if not isinstance(reminder, datetime):
                 raise Clarify(day)
             if reminder.astimezone(UTC) < now.astimezone(UTC):

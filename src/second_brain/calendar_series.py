@@ -4,13 +4,13 @@ from collections.abc import Iterator
 from datetime import date, timedelta
 
 from second_brain.dates import (
-    CLOCK,
     MONTH,
     MONTH_NUMBER,
     NATURAL_DAY,
     Clarify,
     option_label,
 )
+from second_brain.personal_time import CLOCK
 
 CALENDAR = {
     "biweekly": "каждый второй понедельник",
