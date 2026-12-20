@@ -165,9 +165,13 @@ def create_dispatcher(
                 if message.external_reply
                 else None,
             )
-            if await asyncio.to_thread(
-                register, database, vault, key, payload, message.voice.file_id
-            ):
+            try:
+                registered = await asyncio.to_thread(
+                    register, database, vault, key, payload, message.voice.file_id
+                )
+            except (psycopg.Error, OSError):
+                await registration_failed(bot)
+            if registered:
                 await listen(bot, key.message_id)
             return
         if (
@@ -726,6 +730,9 @@ def create_dispatcher(
                     transcript,
                     speech.directory if speech else None,
                 )
+            except (psycopg.Error, OSError):
+                await registration_failed(bot)
+            try:
                 if outcome is None:
                     return
                 if speech and not isinstance(outcome, Question):
