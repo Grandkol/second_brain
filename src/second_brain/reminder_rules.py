@@ -3,10 +3,11 @@ from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 from second_brain.dates import Clarify, parse_when
-from second_brain.personal_time import DEFAULT_CLOCK, PersonalClock
+from second_brain.personal_time import DEFAULT_CLOCK, PersonalClock, unquoted
 
 
 def split_reminders(text: str) -> tuple[str, str]:
+    text = unquoted(text)
     match = re.search(r"\bнапомни(?:ть)?\b", text, re.IGNORECASE)
     if not match or not text[: match.start()].strip():
         return text, ""

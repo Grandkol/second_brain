@@ -21,7 +21,7 @@ from aiogram.types import (
     Message,
 )
 
-from second_brain.dates import option_label
+from second_brain.calendar_series import choice_label
 from second_brain.delivery import (
     Cancelled,
     Capture,
@@ -538,7 +538,7 @@ def create_dispatcher(
                         ]
                         if outcome.intent
                         else [
-                            (f"day{i}", option_label(value))
+                            (f"day{i}", choice_label(value))
                             for i, value in enumerate(outcome.options)
                         ]
                         + [("skip", "Без срока")]

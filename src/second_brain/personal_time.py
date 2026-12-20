@@ -74,15 +74,90 @@ def clock_time(value: str, clock: PersonalClock) -> time:
     return time(hour, 30 if half else 0)
 
 
+MONTHS = (
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
+WEEKDAYS = (
+    "понедельник",
+    "вторник",
+    "среду",
+    "четверг",
+    "пятницу",
+    "субботу",
+    "воскресенье",
+)
+
 SPELLING = {
+    "завт": "завтра",
     "завтро": "завтра",
     "сегодян": "сегодня",
-    "понеделник": "понедельник",
-    "декобря": "декабря",
     "черз": "через",
 }
 
 
+def single_typo(word: str, target: str) -> bool:
+    if abs(len(word) - len(target)) > 1:
+        return False
+    if len(word) != len(target):
+        short, long = sorted((word, target), key=len)
+        # Exclude suffixes such as the final letter of "завтрак".
+        if word.startswith(target):
+            return False
+        return any(long[:i] + long[i + 1 :] == short for i in range(len(long)))
+    differences = [i for i, char in enumerate(word) if char != target[i]]
+    if len(differences) == 1:
+        return True
+    if len(differences) == 2:
+        i, j = differences
+        return j == i + 1 and word[i] == target[j] and word[j] == target[i]
+    return False
+
+
+def calendar_word(match: re.Match[str]) -> str:
+    word = match[0]
+    if word in SPELLING:
+        return SPELLING[word]
+    if not 5 <= len(word) <= 12:
+        return word
+
+    before = match.string[max(0, match.start() - 24) : match.start()]
+    after = match.string[match.end() : match.end() + 24]
+    candidates: tuple[str, ...]
+    if re.search(r"\b\d{1,2}(?:-го)? $", before):
+        candidates = MONTHS
+    elif re.search(r"\bво? (?:(?:следующ|ближайш)(?:ий|ую|ее) )?$", before):
+        candidates = WEEKDAYS
+    elif re.match(CLOCK, after.lstrip()):
+        candidates = ("завтра", "сегодня", "послезавтра")
+    else:
+        return word
+    if word in candidates:
+        return word
+    options = [
+        name for name in candidates if len(name) >= 6 and single_typo(word, name)
+    ]
+    return options[0] if len(options) == 1 else word
+
+
+def unquoted(text: str) -> str:
+    # A placeholder keeps surrounding tokens apart in the parsing copy.
+    return re.sub(
+        r"""«[^»]*»|“[^”]*”|„[^“]*“|"[^"]*"|(?<!\w)'[^']*'(?!\w)|`[^`]*`""", "…", text
+    )
+
+
 def normalized(text: str) -> str:
-    words = " ".join(text.lower().split())
-    return re.sub(r"\b[а-яё]+\b", lambda m: SPELLING.get(m[0], m[0]), words)
+    words = " ".join(unquoted(text).lower().split())
+    words = re.sub(r"\b(\d{1,2})го\b", r"\1-го", words)
+    return re.sub(r"\b[а-яё]+\b", calendar_word, words)

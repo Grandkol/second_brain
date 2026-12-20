@@ -37,6 +37,8 @@ LINKED = {
     "series_id",
     "repeat",
     "weekdays",
+    "missing_date",
+    "month_day",
     "series_history",
     "missed_policy",
 }

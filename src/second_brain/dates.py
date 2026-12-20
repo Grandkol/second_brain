@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo
 from second_brain.personal_time import (
     CLOCK,
     DEFAULT_CLOCK,
+    MONTHS,
+    WEEKDAYS,
     PersonalClock,
     clock_time,
     normalized,
@@ -23,9 +25,13 @@ class Clarify(ValueError):
         hour: time | None = None,
         choices: tuple[str, ...] = (),
         reason: str = "",
+        prompt: str = "",
     ) -> None:
         self.choices = choices
         self.known = day.isoformat() if day else (f"{hour:%H:%M}" if hour else None)
+        if prompt:
+            super().__init__(prompt)
+            return
         if repeat:
             super().__init__(
                 "Уточните повтор в ответе, например «каждый день» или «по понедельникам в 09:00»"
@@ -55,20 +61,6 @@ def local_time(value: datetime, zone: ZoneInfo) -> datetime:
 
 
 DAY = r"\b(?:к пятнице|послезавтра|завтра|сегодня|вчера|\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b"
-MONTHS = (
-    "января",
-    "февраля",
-    "марта",
-    "апреля",
-    "мая",
-    "июня",
-    "июля",
-    "августа",
-    "сентября",
-    "октября",
-    "ноября",
-    "декабря",
-)
 MONTH_NUMBER = {
     alias: number for number, name in enumerate(MONTHS, 1) for alias in (name, name[:3])
 }
@@ -81,22 +73,14 @@ WEEKDAY_NUMBER = {
     name: index
     for names in (
         SHORT_DAYS,
-        (
-            "понедельник",
-            "вторник",
-            "среду",
-            "четверг",
-            "пятницу",
-            "субботу",
-            "воскресенье",
-        ),
+        WEEKDAYS,
     )
     for index, name in enumerate(names)
 }
 WEEKDAY = rf"(?:в |во )?(?:(?:ближайш(?:ий|ую|ее)|следующ(?:ий|ую|ее)|эт(?:у|от|о)) )?(?:{'|'.join(WEEKDAY_NUMBER)})"
 WEEK_EDGE = r"в (?:начале|конце) следующей недели"
 PERIOD = r"на следующей неделе|в выходные"
-NATURAL_DAY = rf"(?:{DAY}|\b(?:{MONTH_DAY}|{ORDINAL}|последний день месяца|{WEEK_EDGE}|{WEEKDAY}|{PERIOD})\b)"
+NATURAL_DAY = rf"(?:{DAY}|\b(?:{MONTH_DAY}|{ORDINAL}|последний день (?:этого )?месяца|{WEEK_EDGE}|{WEEKDAY}|{PERIOD})\b)"
 INTERVAL = r"\bчерез\s+(?:(\d{1,5}|два|две|один|одну)\s+)?(час(?:а|ов)?|минут[уы]?|недел[июь]|пол\s?часа|полтора часа)\b"
 VAGUE = r"\b(?:вечером|утром|днём|днем|ночью|позже|через|скоро|на днях|в \d{1,2}(?!:)|\d{1,2}[./]\d{1,2})\b"
 
@@ -134,7 +118,7 @@ def calendar_day(value: str, today: date, *, next_week: bool) -> date | None:
         return today + timedelta(days=distance)
     if value == "к пятнице":
         return today + timedelta(days=(4 - today.weekday()) % 7)
-    if value == "последний день месяца":
+    if value.startswith("последний день "):
         return today.replace(day=monthrange(today.year, today.month)[1])
     if re.fullmatch(ORDINAL, value):
         if "месяца" not in value:

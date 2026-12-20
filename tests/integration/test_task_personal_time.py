@@ -266,3 +266,120 @@ def test_choose_one_of_two_hours_after_restart(tmp_path: Path) -> None:
     app.click(prompt, "Пн 28.12 · 16:00")
     app.click(prompt, "Пн 28.12 · 15:00")
     assert app.read()["due"] == "2026-12-28T16:00"
+
+
+@pytest.mark.parametrize(
+    ("text", "due"),
+    [
+        ("28го в 12 позвонить", "2026-12-28T12:00"),
+        ("завт в 10 позвонить", "2026-12-20T10:00"),
+        ("в пт в 18 позвонить", "2026-12-25T18:00"),
+        ("28го декабря позвонить", "2026-12-28"),
+        ("28го этого месяца позвонить", "2026-12-28"),
+        ("28 числа в 12, мне нужно сделать то-то", "2026-12-28T12:00"),
+        ("28го июля позвонить", "2026-07-28"),
+    ],
+    ids=[
+        "ordinal",
+        "tomorrow",
+        "weekday",
+        "month",
+        "this-month",
+        "comma",
+        "explicit-month",
+    ],
+)
+def test_informal_calendar_input(tmp_path: Path, text: str, due: str) -> None:
+    app = december(tmp_path)
+    if "июля" in text:
+        app.sent = app.now = datetime.fromisoformat("2026-01-04T16:00+03:00")
+    else:
+        app.sent = app.now = datetime.fromisoformat("2026-12-19T09:00+03:00")
+    card = app.message(text)
+    assert "Задача сохранена" in card.text
+    assert app.read()["due"] == due and app.read()["body"] == text
+
+
+@pytest.mark.parametrize(
+    ("text", "due"),
+    [
+        ("Прочитать «Завтро в 7»", None),
+        ("Проверить 'завт в 10'", None),
+        ('Переписать "28го декабря"', None),
+        ("Проверить «Напомни завтра в 19:00» в пт", "2026-12-25"),
+        ("Исправить `в понеделник` завтра", "2026-12-20"),
+        ("Записать «Каждый понедельник в 7»", None),
+        ("Завтрак в 10 приготовить", "2026-12-19T10:00"),
+        ("Купить 12 батареек", None),
+        ("Подготовить отчёт о декабре", None),
+    ],
+    ids=[
+        "book",
+        "single-quotes",
+        "quoted-ordinal",
+        "quoted-reminder",
+        "code",
+        "quoted-repeat",
+        "breakfast",
+        "quantity",
+        "unrelated",
+    ],
+)
+def test_literal_calendar_words(tmp_path: Path, text: str, due: str | None) -> None:
+    app = december(tmp_path)
+    app.sent = app.now = datetime.fromisoformat("2026-12-19T09:00+03:00")
+    card = app.message("/task " + text)
+    assert "Задача сохранена" in card.text
+    saved = app.read()
+    assert saved.get("due") == due and "repeat" not in saved
+    assert saved["body"] == text
+
+
+@pytest.mark.parametrize(
+    ("text", "due"),
+    [
+        ("в понедельнки позвонить", "2026-12-21"),
+        ("в следующую пятнцу позвонить", "2027-01-01"),
+        ("во вторнник позвонить", "2026-12-22"),
+        ("В понедельни позвонить", "2026-12-21"),
+        ("28 декарзя позвонить", None),
+        ("28 деакбря позвонить", "2026-12-28"),
+        ("28го декаьря позвонить", "2026-12-28"),
+        ("заврта в 18 позвонить", "2026-12-20T18:00"),
+        ("послезавтро в 7 позвонить", "2026-12-21T19:00"),
+        ("Проверить пятнцу", None),
+        ("Исправить декарбря", None),
+        ("Проверить в «понедельнки»", None),
+    ],
+    ids=[
+        "swap",
+        "missing",
+        "extra",
+        "missing-final",
+        "two-edits",
+        "month-swap",
+        "month-substitution",
+        "tomorrow",
+        "after-tomorrow",
+        "no-preposition",
+        "no-number",
+        "quoted",
+    ],
+)
+def test_calendar_spelling_needs_context(
+    tmp_path: Path, text: str, due: str | None
+) -> None:
+    app = december(tmp_path)
+    if "28го" in text:
+        app.sent = app.now = datetime.fromisoformat("2026-11-19T16:00+03:00")
+    card = app.message("/task " + text)
+    assert "Задача сохранена" in card.text
+    assert app.read().get("due") == due
+    assert app.read()["body"] == text
+
+
+def test_typo_does_not_override_invalid_number(tmp_path: Path) -> None:
+    app = december(tmp_path)
+    prompt = app.message("32 деакбря в 7 позвонить")
+    assert "Такой даты нет" in prompt.text
+    assert not list(tmp_path.rglob("*.md"))

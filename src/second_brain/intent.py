@@ -5,7 +5,7 @@ from second_brain.personal_time import CLOCK, normalized
 from second_brain.vault import DocumentKind
 
 ACTION = r"\b[а-яё]{2,}(?:ать|ять|еть|ить|ыть|уть|сти|зти)(?:ся)?\b"
-WHEN = rf"(?:{NATURAL_DAY}|{INTERVAL}|{CLOCK}|\bкажд(?:ый|ую|ое|ые)\b)"
+WHEN = rf"(?:{NATURAL_DAY}|{INTERVAL}|{CLOCK}|\b(?:по будням|ежедневно)\b|\bкажд(?:ый|ую|ое|ые)\b)"
 
 
 def local_intent(text: str) -> DocumentKind | None:
