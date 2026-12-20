@@ -162,8 +162,46 @@ def unquoted(text: str) -> str:
     )
 
 
+SPOKEN = [
+    "ноль",
+    "один",
+    "два",
+    "три",
+    "четыре",
+    "пять",
+    "шесть",
+    "семь",
+    "восемь",
+    "девять",
+    "десять",
+    "одиннадцать",
+    "двенадцать",
+    "тринадцать",
+    "четырнадцать",
+    "пятнадцать",
+    "шестнадцать",
+    "семнадцать",
+    "восемнадцать",
+    "девятнадцать",
+    "двадцать",
+]
+WORD_HOUR = re.compile(
+    r"\bв (двадцать (?:"
+    + "|".join(SPOKEN[1:10])
+    + ")|"
+    + "|".join(SPOKEN)
+    + r")\b(?! раз[а]?\b)"
+)
+
+
+def spoken_hour(match: re.Match[str]) -> str:
+    hour = sum(SPOKEN.index(word) for word in match[1].split())
+    return f"в {hour}"
+
+
 def normalized(text: str) -> str:
     words = " ".join(unquoted(text).lower().split())
+    words = WORD_HOUR.sub(spoken_hour, words)
     words = re.sub(r"\b(\d{1,2})го\b", r"\1-го", words)
     words = re.sub(
         r"\b(?:в|до|к|не позднее) \d+(?:[,.]\d+)?\s*"

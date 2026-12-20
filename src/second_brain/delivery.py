@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
@@ -14,6 +14,7 @@ from second_brain.preferences import (
     initialize_preferences,
     read_preferences,
     reminder_preferences,
+    voice_retention,
 )
 from second_brain.privacy import initialize_privacy, privacy_mode, shareable
 from second_brain.recognition import (
@@ -51,6 +52,7 @@ from second_brain.vault import (
     AmbiguousNote,
     DocumentKind,
     WriteFailure,
+    attach_audio,
     note_markdown,
     read_document,
     save_document,
@@ -96,6 +98,8 @@ def initialize(database: str) -> None:
         db.execute("""
             ALTER TABLE telegram_captures
             ADD COLUMN IF NOT EXISTS voice_file text,
+            ADD COLUMN IF NOT EXISTS voice_failed_at timestamptz,
+            ADD COLUMN IF NOT EXISTS voice_retry uuid,
             ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'note'
             CHECK (kind IN ('note', 'task')),
             ADD COLUMN IF NOT EXISTS zone text NOT NULL DEFAULT 'Europe/Moscow',
@@ -125,7 +129,9 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
         rows = db.execute(
             """
             SELECT message_id FROM telegram_captures
-            WHERE bot_id = %s AND chat_id = %s AND NOT answered AND (plan IS NOT NULL OR cardinality(prompt_ids)=0)
+            WHERE bot_id = %s AND chat_id = %s AND NOT answered AND voice_retry IS NULL
+              AND (voice_file IS NULL OR pending_text IS DISTINCT FROM '')
+              AND (plan IS NOT NULL OR cardinality(prompt_ids)=0)
             ORDER BY message_id
             """,
             (bot_id, owner_id),
@@ -292,6 +298,7 @@ def capture_message(
     choice: str | None = None,
     fast: Fast | None = None,
     transcript: str | None = None,
+    spool: Path | None = None,
 ) -> Publication | BatchReceipt | Question | Cancelled | None:
     with psycopg.connect(database, autocommit=True) as db:
         # Session close releases the lock, including on failure. Hash collisions
@@ -302,12 +309,15 @@ def capture_message(
         )
         resume = register_capture(db, key, payload)
         if transcript is not None:
-            resume = not db.execute("""UPDATE telegram_captures SET pending_text=%s
+            resume = not db.execute(
+                """UPDATE telegram_captures SET pending_text=%s
                WHERE bot_id=%s AND chat_id=%s AND message_id=%s
-               AND voice_file IS NOT NULL AND pending_text=''""",(transcript,*key)).rowcount
+               AND voice_file IS NOT NULL AND pending_text=''""",
+                (transcript, *key),
+            ).rowcount
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt,batch,prompt_ids FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt,batch,prompt_ids,voice_file,voice_retry,voice_failed_at FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -336,7 +346,32 @@ def capture_message(
             reminder_prompt,
             batch,
             prompt_ids,
+            voice_file,
+            voice_retry,
+            voice_failed_at,
         ) = row
+        if transcript is not None and resume:
+            return None
+        if voice_retry or (
+            voice_file
+            and (
+                not spool
+                or pending == ""
+                or (voice_failed_at and now - voice_failed_at >= timedelta(hours=24))
+            )
+        ):
+            return None
+
+        def original(note: bool) -> str | None:
+            if not voice_file:
+                return None
+            retention = voice_retention(
+                db, key.bot_id, key.chat_id, created, key.message_id
+            )
+            if retention == "всегда" or (note and retention == "заметки"):
+                return attach_audio(vault, spool, document_id)
+            return None
+
         clock = PersonalClock(**personal_clock)
         if (
             token
@@ -417,6 +452,7 @@ def capture_message(
                     created,
                     now,
                     Progress(**plan) if plan else None,
+                    original,
                 )
             elif token and choice != "create":
                 return None
@@ -637,12 +673,19 @@ def capture_message(
             )
         if private:
             properties["private"] = True
+        audio = original(kind == "note" or source_id is not None)
+        if audio:
+            if kind == "task":
+                properties["audio_link"] = audio
+            if kind == "note":
+                pending += f"\n\n!{audio}"
+        source_text = pending + (f"\n\n!{audio}" if audio and source_id else "")
         if source_id:
             if source_name is None:
                 source_name = save_document(
                     vault,
                     created,
-                    pending,
+                    source_text,
                     source_id,
                     resume=resume,
                     properties=properties,
@@ -655,7 +698,9 @@ def capture_message(
                 except psycopg.Error as error:
                     raise PartialPublication(source_id, document_id) from error
             else:
-                verify_source(vault, source_name, source_id, created, pending, private)
+                verify_source(
+                    vault, source_name, source_id, created, source_text, private
+                )
             properties["source_id"] = str(source_id)
             properties["source_link"] = f"[[Inbox/{Path(source_name).stem}]]"
         try:
@@ -685,7 +730,9 @@ def capture_message(
             ):
                 raise AmbiguousNote(document_id)
             if source_id:
-                verify_source(vault, source_name, source_id, created, pending, private)
+                verify_source(
+                    vault, source_name, source_id, created, source_text, private
+                )
             with db.transaction():
                 if task:
                     remember(db, (key.bot_id, key.chat_id, task.id), task)

@@ -1,4 +1,5 @@
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -197,6 +198,7 @@ class BatchReceipt:
     identifier: UUID
     text: str
     complete: bool
+    partial: bool = False
 
 
 @dataclass
@@ -222,7 +224,9 @@ class Progress:
             lines.append(
                 "Проверьте хранилище и подключение к базе данных. Сохраните все версии и перезапустите бота."
             )
-        return BatchReceipt(identifier, "\n".join(lines), complete)
+        return BatchReceipt(
+            identifier, "\n".join(lines), complete, partial=not complete
+        )
 
 
 def publish(
@@ -236,6 +240,7 @@ def publish(
     created: datetime,
     now: datetime,
     progress: Progress | None,
+    original_audio: Callable[[bool], str | None],
 ) -> BatchReceipt:
     resume = progress is not None
     if not progress:
@@ -246,6 +251,7 @@ def publish(
             previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
             (Jsonb(asdict(progress)), private, now, identifier),
         )
+    audio_link = original_audio(False)
     for index in range(progress.saved, len(rows)):
         entry = rows[index]
         task_id = UUID(progress.ids[index])
@@ -255,6 +261,8 @@ def publish(
             original_message=original,
             original_text=entry.original,
         )
+        if audio_link:
+            properties["audio_link"] = audio_link
         if private:
             properties["private"] = True
         try:

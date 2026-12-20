@@ -18,10 +18,15 @@ DB = DATABASE + " dbname=recovery"
 
 class Scenario:
     def __init__(
-        self, vault: Path, zone: str = "Europe/Moscow", *, fast: Fast | None = None, speech: Speech | None = None
+        self,
+        vault: Path,
+        zone: str = "Europe/Moscow",
+        *,
+        fast: Fast | None = None,
+        speech: Speech | None = None,
     ) -> None:
         self.fast = fast
-        self.speech=speech
+        self.speech = speech
         self.zone = zone
         self.vault = vault
         self.bot = Bot(TOKEN)
