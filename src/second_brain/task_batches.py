@@ -9,17 +9,19 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
-from second_brain.dates import NATURAL_DAY, Clarify, with_known_part
-from second_brain.intent import ACTION, local_intent
-from second_brain.personal_time import PersonalClock, normalized
+from second_brain.dates import (
+    NATURAL_DAY,
+    Clarify,
+    with_known_part,
+)
+from second_brain.intent import ACTION
+from second_brain.personal_time import normalized
+from second_brain.recognition import confirm_time, time_candidate
 from second_brain.reminder_rules import (
-    categories,
-    needs_hour,
-    requested_rules,
     split_reminders,
 )
 from second_brain.reminders import reconcile
-from second_brain.series import parse_task_schedule
+from second_brain.task_planning import TaskTiming
 from second_brain.task_versions import Connection, remember
 from second_brain.tasks import InvalidTask, read_task, schedule
 from second_brain.vault import AmbiguousNote, WriteFailure, save_document
@@ -28,7 +30,7 @@ from second_brain.vault import AmbiguousNote, WriteFailure, save_document
 def instructions(text: str) -> list[str]:
     # Require independent actions, so a list of objects, hours or reminders
     # cannot silently become a list of tasks.
-    if not re.search(r"[,;\n]", text) or local_intent(text) != "task":
+    if not re.search(r"[,;\n]", text):
         return []
     parts = []
     start = 0
@@ -56,54 +58,22 @@ class Entry:
 
 @dataclass(frozen=True)
 class Planning:
-    created: datetime
-    zone: str
-    now: datetime
-    next_week: bool
-    clock: PersonalClock
+    timing: TaskTiming
     defaults: dict[str, list[str]]
 
     def parse(self, text: str, day: str | None, correction: str | None = None) -> Entry:
         main, requested = split_reminders(text)
         try:
-            plan = parse_task_schedule(
-                with_known_part(correction or main, day),
-                self.created,
-                self.zone,
-                self.now,
-                next_week=self.next_week,
-                clock=self.clock,
+            if not correction and (candidate := time_candidate(main)):
+                raise confirm_time(main, candidate, None, self.timing)
+            plan = self.timing.plan(
+                with_known_part(main, day),
+                with_known_part(correction, day) if correction else None,
             )
-            due = schedule(plan).due
-            if requested:
-                if not due:
-                    raise Clarify()
-                plan["reminders"] = requested_rules(
-                    requested,
-                    due,
-                    self.created,
-                    self.zone,
-                    self.now,
-                    next_week=self.next_week,
-                    clock=self.clock,
+            if self.timing.apply_reminders(plan, main, requested, self.defaults):
+                raise Clarify(
+                    prompt="Уточните категорию или перечислите напоминания в строке."
                 )
-            elif due and plan.get("repeat") != "until_done":
-                matches = (
-                    ["крайний срок"]
-                    if plan.get("due_kind") == "deadline"
-                    else categories(main)
-                )
-                if len(matches) > 1:
-                    raise Clarify(
-                        prompt="Уточните категорию или перечислите напоминания в строке."
-                    )
-                if matches:
-                    plan["reminders"] = [
-                        rule
-                        for rule in self.defaults[matches[0]]
-                        if isinstance(due, datetime) or not needs_hour(rule)
-                    ]
-            schedule(plan)
             return Entry(
                 text, text, plan, known=str(plan["due"])[:10] if "due" in plan else None
             )
@@ -116,7 +86,26 @@ class Planning:
             and not split_reminders(correction)[1]
         ):
             entry = self.parse(before.text, before.known, correction)
-            if not entry.plan and not entry.warning:
+            if (
+                before.plan.get("event_end")
+                and not entry.plan.get("event_end")
+                and not entry.warning
+            ):
+                try:
+                    if (
+                        "due" not in entry.plan
+                        or "T" not in str(entry.plan["due"])
+                        or entry.plan.get("due_kind")
+                    ):
+                        raise Clarify()
+                    moved = datetime.fromisoformat(str(entry.plan["due"]))
+                    finish = schedule(before.plan).event_finish(moved)
+                    entry.plan["event_end"] = finish.isoformat(timespec="minutes")
+                except Clarify as error:
+                    entry.warning = str(error)
+            if entry.warning:
+                entry.plan = before.plan
+            elif not entry.plan:
                 entry = self.parse(correction, before.known)
         else:
             entry = self.parse(correction, before.known)
@@ -127,9 +116,9 @@ class Planning:
         for entry in entries:
             due = schedule(entry.plan).due
             if due and (
-                due < self.now
+                due < self.timing.now
                 if isinstance(due, datetime)
-                else due < self.now.astimezone(ZoneInfo(self.zone)).date()
+                else due < self.timing.now.astimezone(ZoneInfo(self.timing.zone)).date()
             ):
                 entry.warning = str(Clarify(due, past=True))
 
@@ -199,14 +188,18 @@ class BatchReceipt:
     text: str
     complete: bool
     partial: bool = False
+    events: tuple[UUID, ...] = ()
 
 
 @dataclass
 class Progress:
     ids: list[str]
     saved: int = 0
+    audio_link: str | None = None
 
-    def receipt(self, identifier: UUID, private: bool) -> BatchReceipt:
+    def receipt(
+        self, identifier: UUID, private: bool, *, notify: bool = True
+    ) -> BatchReceipt:
         complete = self.saved == len(self.ids)
         lines = [
             ("🔒 " if private else "")
@@ -225,7 +218,13 @@ class Progress:
                 "Проверьте хранилище и подключение к базе данных. Сохраните все версии и перезапустите бота."
             )
         return BatchReceipt(
-            identifier, "\n".join(lines), complete, partial=not complete
+            identifier,
+            "\n".join(lines),
+            complete,
+            partial=not complete,
+            events=tuple(UUID(value) for value in self.ids)
+            if complete and notify
+            else (),
         )
 
 
@@ -251,7 +250,12 @@ def publish(
             previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
             (Jsonb(asdict(progress)), private, now, identifier),
         )
-    audio_link = original_audio(False)
+    if not progress.audio_link and (link := original_audio(False)):
+        progress.audio_link = link
+        db.execute(
+            "UPDATE telegram_captures SET plan=%s WHERE note_id=%s",
+            (Jsonb(asdict(progress)), identifier),
+        )
     for index in range(progress.saved, len(rows)):
         entry = rows[index]
         task_id = UUID(progress.ids[index])
@@ -261,8 +265,8 @@ def publish(
             original_message=original,
             original_text=entry.original,
         )
-        if audio_link:
-            properties["audio_link"] = audio_link
+        if progress.audio_link:
+            properties["audio_link"] = progress.audio_link
         if private:
             properties["private"] = True
         try:
@@ -289,8 +293,14 @@ def publish(
                 reconcile(db, *owner, task, now)
                 db.execute(
                     """UPDATE telegram_captures SET plan=jsonb_set(plan,'{saved}',to_jsonb(%s::int)),
-                    pending_text=CASE WHEN %s THEN NULL ELSE pending_text END WHERE note_id=%s""",
-                    (index + 1, index + 1 == len(rows), identifier),
+                    batch=CASE WHEN %s THEN 'true'::jsonb ELSE batch END,
+                    pending_text=CASE WHEN %s THEN NULL ELSE pending_text END,voice_retry=NULL WHERE note_id=%s""",
+                    (
+                        index + 1,
+                        index + 1 == len(rows),
+                        index + 1 == len(rows),
+                        identifier,
+                    ),
                 )
             progress.saved += 1
         except (WriteFailure, AmbiguousNote, InvalidTask, OSError, psycopg.Error):

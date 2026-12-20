@@ -269,6 +269,28 @@ def test_followup_refers_to_last_discussed_task_not_unrelated_capture(
     assert "Уточните" in app.message("Лучше в 18", 7).text
 
 
+def test_obsidian_revision_survives_interrupted_context_edit(tmp_path: Path) -> None:
+    import asyncio
+
+    from tests.disk import fail_directory_sync
+    from tests.integration.test_task_obsidian import proof
+
+    app = monday(tmp_path)
+    app.message("/task Читать в 12, напомни в срок")
+    (path,) = tmp_path.rglob("*.md")
+    path.write_text(path.read_text() + " · новая редакция")
+    command, version = proof(path).rsplit(" ", 1)
+    preview = app.message("Лучше в 13", 3)
+    with (
+        fail_directory_sync(tmp_path / "Inbox", asyncio.CancelledError()),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        app.click(preview, "Подтвердить")
+    app.restart()
+    assert app.read()["due"] == "2026-10-05T13:00"
+    assert version in app.message(command, 4).text
+
+
 def test_named_move_after_lost_context_preserves_event_duration(tmp_path: Path) -> None:
     app = monday(tmp_path)
     app.message("/task Встреча с 14 до 16")

@@ -373,6 +373,11 @@ def test_calendar_spelling_needs_context(
     if "28го" in text:
         app.sent = app.now = datetime.fromisoformat("2026-11-19T16:00+03:00")
     card = app.message("/task " + text)
+    if text == "28 декарзя позвонить":
+        assert "Уточните" in card.text and not list(tmp_path.rglob("*.md"))
+        assert not app.tick("2026-12-19T13:01Z")
+        app.click(card, "Без срока")
+        card = app.messages[-1]
     assert "Задача сохранена" in card.text
     assert app.read().get("due") == due
     assert app.read()["body"] == text

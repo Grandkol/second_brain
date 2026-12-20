@@ -7,9 +7,9 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
-from second_brain.dates import Clarify, has_deadline, keep_interval, with_known_part
+from second_brain.dates import Clarify, with_known_part
 from second_brain.intent import local_intent
-from second_brain.personal_time import DEFAULT_CLOCK, PersonalClock
+from second_brain.personal_time import PersonalClock
 from second_brain.preferences import (
     initialize_preferences,
     read_preferences,
@@ -27,14 +27,10 @@ from second_brain.recognition import (
 )
 from second_brain.reminder_rules import (
     ReminderQuestion,
-    categories,
     correct_reminder,
-    needs_hour,
-    requested_rules,
     split_reminders,
 )
 from second_brain.reminders import initialize_queue, reconcile
-from second_brain.series import parse_task_schedule
 from second_brain.task_actions import initialize_actions
 from second_brain.task_batches import (
     BatchReceipt,
@@ -46,6 +42,7 @@ from second_brain.task_batches import (
     publish,
 )
 from second_brain.task_context import initialize_context
+from second_brain.task_planning import TaskTiming
 from second_brain.task_versions import Connection, remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import (
@@ -98,8 +95,10 @@ def initialize(database: str) -> None:
         db.execute("""
             ALTER TABLE telegram_captures
             ADD COLUMN IF NOT EXISTS voice_file text,
+            ADD COLUMN IF NOT EXISTS voice_mode boolean,
             ADD COLUMN IF NOT EXISTS voice_failed_at timestamptz,
             ADD COLUMN IF NOT EXISTS voice_retry uuid,
+            ADD COLUMN IF NOT EXISTS voice_notified boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'note'
             CHECK (kind IN ('note', 'task')),
             ADD COLUMN IF NOT EXISTS zone text NOT NULL DEFAULT 'Europe/Moscow',
@@ -122,6 +121,8 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS reply_to bigint,
             ADD COLUMN IF NOT EXISTS private boolean NOT NULL DEFAULT false
         """)
+        db.execute("""UPDATE telegram_captures SET batch='true'::jsonb
+            WHERE pending_text IS NULL AND batch ? 'items' AND (plan->>'saved')::int=jsonb_array_length(plan->'ids')""")
 
 
 def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
@@ -129,7 +130,7 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
         rows = db.execute(
             """
             SELECT message_id FROM telegram_captures
-            WHERE bot_id = %s AND chat_id = %s AND NOT answered AND voice_retry IS NULL
+            WHERE bot_id = %s AND chat_id = %s AND NOT answered AND (voice_retry IS NULL OR (batch IS NOT NULL AND plan IS NOT NULL))
               AND (voice_file IS NULL OR pending_text IS DISTINCT FROM '')
               AND (plan IS NOT NULL OR cardinality(prompt_ids)=0)
             ORDER BY message_id
@@ -252,37 +253,16 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
 
 
 def choose_schedule(
-    pending: str,
-    created: datetime,
-    zone: str,
-    now: datetime,
+    main: str,
+    timing: TaskTiming,
     correction: str | None,
     proposal: Proposal | None,
     candidate: str | None,
-    *,
-    next_week: bool = False,
-    clock: PersonalClock = DEFAULT_CLOCK,
 ) -> dict[str, object]:
-    main, _ = split_reminders(pending)
     if candidate and not correction:
-        raise confirm_time(
-            main, candidate, proposal, created, zone, now, next_week, clock
-        )
-    if correction:
-        correction = keep_interval(main, correction)
-    properties = parse_task_schedule(
-        main, created, zone, now, correction, next_week=next_week, clock=clock
-    )
-    if not properties and proposal and proposal.when:
-        raise Clarify()
-    if (
-        correction
-        and "due" in properties
-        and "event_end" not in properties
-        and has_deadline(main)
-    ):
-        properties["due_kind"] = "deadline"
-    if correction and not properties:
+        raise confirm_time(main, candidate, proposal, timing)
+    properties = timing.plan(main, correction)
+    if not properties and (correction or (proposal and proposal.when)):
         raise Clarify()
     return properties
 
@@ -317,7 +297,7 @@ def capture_message(
             ).rowcount
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt,batch,prompt_ids,voice_file,voice_retry,voice_failed_at FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt,batch,prompt_ids,voice_file,voice_retry,voice_failed_at,answered FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -349,15 +329,21 @@ def capture_message(
             voice_file,
             voice_retry,
             voice_failed_at,
+            answered,
         ) = row
         if transcript is not None and resume:
             return None
-        if voice_retry or (
-            voice_file
-            and (
-                not spool
-                or pending == ""
-                or (voice_failed_at and now - voice_failed_at >= timedelta(hours=24))
+        if not (batch and plan) and (
+            voice_retry
+            or (
+                voice_file
+                and (
+                    not spool
+                    or pending == ""
+                    or (
+                        voice_failed_at and now - voice_failed_at >= timedelta(hours=24)
+                    )
+                )
             )
         ):
             return None
@@ -372,7 +358,9 @@ def capture_message(
                 return attach_audio(vault, spool, document_id)
             return None
 
-        clock = PersonalClock(**personal_clock)
+        timing = TaskTiming(
+            created, zone, now, next_week, PersonalClock(**personal_clock)
+        )
         if (
             token
             and token == prompt
@@ -387,20 +375,23 @@ def capture_message(
                 (document_id,),
             )
             return Cancelled()
-        parts = (
-            instructions(pending)
-            if pending
-            and (classify or kind == "task")
-            and not prompt
-            and plan is None
-            and source_id is None
-            else []
+        selected_task = bool(
+            classify and prompt and token == prompt and choice == "task"
         )
+        parts = []
+        if pending and not batch and plan is None and source_id is None:
+            task_input = kind == "task" or (
+                classify and local_intent(pending) == "task"
+            )
+            if selected_task or (not prompt and task_input):
+                parts = instructions(pending)
         if batch or parts:
             if (token and token != prompt) or (not token and prompt_ids):
                 return None
             if plan and pending is None:
-                return Progress(**plan).receipt(document_id, private)
+                return Progress(**plan).receipt(
+                    document_id, private, notify=not answered
+                )
             mode, _ = privacy_mode(db, key.bot_id, key.chat_id)
             if batch and not plan and mode != batch["mode"]:
                 return BatchReceipt(
@@ -412,11 +403,7 @@ def capture_message(
                 db, vault, key.bot_id, key.chat_id, reply_to
             )
             planning = Planning(
-                created,
-                zone,
-                now,
-                next_week,
-                clock,
+                timing,
                 reminder_preferences(
                     db, key.bot_id, key.chat_id, created, key.message_id
                 ),
@@ -454,7 +441,7 @@ def capture_message(
                     Progress(**plan) if plan else None,
                     original,
                 )
-            elif token and choice != "create":
+            elif token and not selected_task and choice != "create":
                 return None
             prompt, text, buttons = preview(
                 db, document_id, entries, private, now, editing, mode
@@ -484,7 +471,7 @@ def capture_message(
         local_kind = local_intent(pending) if classify else kind
         candidate = (
             time_candidate(split_reminders(pending)[0])
-            if fast and (classify or kind == "task")
+            if classify or kind == "task"
             else None
         )
         if candidate and classify and local_kind == "note":
@@ -498,9 +485,7 @@ def capture_message(
                 and (classify or kind == "task")
                 and needs_recognition(pending, local_kind, candidate)
             ):
-                proposal, notice = recognize(
-                    fast, pending, created, zone, now, allowed, next_week, clock
-                )
+                proposal, notice = recognize(fast, pending, timing, allowed)
             if not allowed():
                 proposal = None
                 private = True
@@ -552,21 +537,8 @@ def capture_message(
                         properties
                         or category_plan
                         or choose_schedule(
-                            pending,
-                            created,
-                            zone,
-                            now,
-                            correction,
-                            proposal,
-                            candidate,
-                            next_week=next_week,
-                            clock=clock,
+                            main, timing, correction, proposal, candidate
                         )
-                    )
-                    matches = (
-                        ["крайний срок"]
-                        if properties.get("due_kind") == "deadline"
-                        else categories(main)
                     )
                     if category_plan or reminder_prompt:
                         saved_due = schedule(properties).due
@@ -578,58 +550,32 @@ def capture_message(
                             and saved_due < now.astimezone(ZoneInfo(zone)).date()
                         ):
                             raise Clarify(saved_due, past=True)
-                    if requested:
-                        due = schedule(properties).due
-                        if not due:
-                            raise Clarify()
-                        properties["reminders"] = requested_rules(
-                            requested,
-                            due,
-                            created,
-                            zone,
-                            now,
-                            next_week=next_week,
-                            clock=clock,
-                        )
-                    elif (
-                        "due" in properties
-                        and matches
-                        and properties.get("repeat") != "until_done"
-                    ):
-                        category = matches[0]
-                        if len(matches) > 1:
-                            category = (
-                                (correction or "").strip().lower()
-                                if category_plan
-                                else ""
-                            )
-                            if category not in matches:
-                                question = Question(
-                                    prompt if category_plan else uuid4(),
-                                    lock + "Выберите категорию напоминаний",
-                                    categories=tuple(matches),
-                                )
-                                db.execute(
-                                    """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,
-                                    category_plan=%s,day_options='{}',previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
-                                    (
-                                        question.token,
-                                        question.text,
-                                        Jsonb(properties),
-                                        document_id,
-                                    ),
-                                )
-                                return question
-                        defaults = reminder_preferences(
+                    matches = timing.apply_reminders(
+                        properties,
+                        main,
+                        requested,
+                        reminder_preferences(
                             db, key.bot_id, key.chat_id, created, key.message_id
+                        ),
+                        (correction or "").strip().lower() if category_plan else "",
+                    )
+                    if matches:
+                        question = Question(
+                            prompt if category_plan else uuid4(),
+                            lock + "Выберите категорию напоминаний",
+                            categories=matches,
                         )
-                        exact = isinstance(schedule(properties).due, datetime)
-                        properties["reminders"] = [
-                            rule
-                            for rule in defaults[category]
-                            if exact or not needs_hour(rule)
-                        ]
-                    schedule(properties)
+                        db.execute(
+                            """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,
+                            category_plan=%s,day_options='{}',previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
+                            (
+                                question.token,
+                                question.text,
+                                Jsonb(properties),
+                                document_id,
+                            ),
+                        )
+                        return question
                     if proposal and "series_id" in properties:
                         notice += proposal.suggestion()
                 except Clarify as error:

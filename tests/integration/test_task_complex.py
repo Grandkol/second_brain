@@ -202,3 +202,15 @@ def test_model_cannot_repair_numbers(tmp_path: Path, phrase: str) -> None:
     assert not list(tmp_path.rglob("*.md"))
     app.click(question, "Отмена")
     assert not app.tick("2026-12-28T15:00Z")
+
+
+def test_typo_requires_local_clarification_without_fast(tmp_path: Path) -> None:
+    from tests.integration.test_task_natural_dates import december
+    from tests.integration.test_task_personal_time import answer
+
+    app = december(tmp_path)
+    phrase = "Завтрраа в 17:45 позвонить"
+    question = app.message(phrase)
+    assert "Уточните дату" in question.text and not list(tmp_path.rglob("*.md"))
+    answer(app, "завтра", 101)
+    assert app.read()["body"] == phrase and app.read()["due"] == "2026-12-20T17:45"

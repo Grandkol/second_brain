@@ -31,7 +31,9 @@ class Speech:
         with psycopg.connect(database) as db:
             rows = db.execute(
                 """UPDATE telegram_captures SET voice_file=NULL,voice_retry=NULL,
-                answered=answered OR pending_text IS NOT NULL, pending_text=NULL,prompt=NULL
+                answered=answered OR (pending_text IS NOT NULL AND (batch IS NULL OR plan IS NULL)),
+                pending_text=CASE WHEN batch IS NOT NULL AND plan IS NOT NULL THEN pending_text END,
+                batch=CASE WHEN plan IS NOT NULL THEN batch END,prompt=NULL
                 WHERE bot_id=%s AND chat_id=%s AND voice_file IS NOT NULL AND
                 (pending_text IS NULL OR voice_failed_at + interval '24 hours' <= %s)
                 RETURNING note_id""",
@@ -46,7 +48,14 @@ class Speech:
                             pass
                     os.fsync(folder)
 
-    async def recognize(self, bot: Bot, file_id: str, identifier: UUID) -> str:
+    async def recognize(
+        self,
+        bot: Bot,
+        file_id: str,
+        identifier: UUID,
+        database: str,
+        clock: Callable[[], datetime],
+    ) -> str | None:
         name = identifier.hex + ".ogg"
         with private_directory(self.directory) as folder:
             try:
@@ -55,7 +64,21 @@ class Speech:
                 stream = await bot.download(file_id)
                 if not stream or not (audio := stream.read()):
                     raise OSError("Voice download failed")
-                await asyncio.to_thread(store_audio, folder, name, audio)
+
+                def publish() -> bool:
+                    with psycopg.connect(database) as db:
+                        row = db.execute(
+                            """SELECT voice_failed_at + interval '24 hours' FROM telegram_captures
+                        WHERE note_id=%s AND voice_file=%s AND pending_text='' FOR UPDATE""",
+                            (identifier, file_id),
+                        ).fetchone()
+                        if not row or (row[0] and clock() >= row[0]):
+                            return False
+                        store_audio(folder, name, audio)
+                        return True
+
+                if not await asyncio.to_thread(publish):
+                    return None
         transcript = await asyncio.to_thread(self.transcribe, audio)
         if not transcript.strip() or "\x00" in transcript:
             raise ValueError("Invalid transcript")
@@ -67,7 +90,13 @@ def register(
 ) -> bool:
     with psycopg.connect(database) as db:
         if register_capture(db, key, payload):
-            return False
+            return bool(
+                db.execute(
+                    """SELECT 1 FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s
+            AND voice_file IS NOT NULL AND voice_retry IS NOT NULL AND NOT voice_notified""",
+                    key,
+                ).fetchone()
+            )
         try:
             private = not shareable(
                 db, vault, key.bot_id, key.chat_id, payload.reply_to
@@ -75,23 +104,56 @@ def register(
         except WriteFailure:
             private = True
         db.execute(
-            """UPDATE telegram_captures SET voice_file=%s,private=private OR %s
+            """UPDATE telegram_captures SET voice_file=%s,private=private OR %s,
+        voice_mode=(SELECT enabled FROM capture_privacy WHERE bot_id=%s AND owner_id=%s)
         WHERE bot_id=%s AND chat_id=%s AND message_id=%s""",
-            (file_id, private, *key),
+            (file_id, private, key.bot_id, key.chat_id, *key),
         )
     return True
 
 
+@dataclass(frozen=True)
+class VoiceJob:
+    message_id: int
+    identifier: UUID
+    file_id: str
+    needs_transcript: bool
+    created: datetime
+    classify: bool
+
+
+def can_display(database: str, identifier: UUID, now: datetime) -> bool:
+    with psycopg.connect(database) as db:
+        return bool(
+            db.execute(
+                """SELECT 1 FROM telegram_captures c JOIN capture_privacy p
+            ON c.bot_id=p.bot_id AND c.chat_id=p.owner_id WHERE c.note_id=%s AND c.voice_file IS NOT NULL
+            AND coalesce(c.voice_mode,c.private)=p.enabled AND c.pending_text=''
+            AND (c.voice_failed_at IS NULL OR c.voice_failed_at + interval '24 hours' > %s)""",
+                (identifier, now),
+            ).fetchone()
+        )
+
+
+def finish_context(database: str, identifier: UUID) -> None:
+    with psycopg.connect(database) as db:
+        db.execute(
+            """UPDATE telegram_captures SET pending_text=NULL,answered=true
+          WHERE note_id=%s AND pending_text=''""",
+            (identifier,),
+        )
+
+
 def attempt(
     database: str, bot_id: int, owner_id: int, request: int | UUID, now: datetime
-) -> tuple[int, UUID, str, bool] | None:
+) -> VoiceJob | UUID | None:
     with psycopg.connect(database) as db:
         row = db.execute(
             """UPDATE telegram_captures SET voice_retry=NULL
         WHERE bot_id=%s AND chat_id=%s AND voice_file IS NOT NULL AND pending_text IS NOT NULL
         AND ((message_id=%s AND voice_retry IS NULL) OR voice_retry=%s)
         AND (voice_failed_at IS NULL OR voice_failed_at + interval '24 hours' > %s)
-        RETURNING message_id,note_id,voice_file,pending_text=''""",
+        RETURNING message_id,note_id,voice_file,pending_text='',created,classify""",
             (
                 bot_id,
                 owner_id,
@@ -101,7 +163,16 @@ def attempt(
             ),
         ).fetchone()
         if row:
-            return row[0], row[1], row[2], row[3]
+            return VoiceJob(*row)
+        if isinstance(request, int):
+            retry = db.execute(
+                """SELECT voice_retry FROM telegram_captures
+            WHERE bot_id=%s AND chat_id=%s AND message_id=%s AND NOT voice_notified
+            AND voice_failed_at + interval '24 hours' > %s""",
+                (bot_id, owner_id, request, now),
+            ).fetchone()
+            if retry and isinstance(retry[0], UUID):
+                return retry[0]
     return None
 
 
@@ -111,8 +182,8 @@ def interrupted_voice(database: str, bot_id: int, owner_id: int) -> list[int]:
             row[0]
             for row in db.execute(
                 """SELECT message_id FROM telegram_captures
-        WHERE bot_id=%s AND chat_id=%s AND pending_text='' AND voice_file IS NOT NULL
-        AND voice_retry IS NULL""",
+        WHERE bot_id=%s AND chat_id=%s AND voice_file IS NOT NULL
+        AND ((pending_text='' AND voice_retry IS NULL) OR (voice_retry IS NOT NULL AND NOT voice_notified))""",
                 (bot_id, owner_id),
             )
         ]
@@ -123,7 +194,7 @@ def failed(database: str, key: MessageKey, now: datetime) -> UUID | None:
     with psycopg.connect(database) as db:
         result = db.execute(
             """UPDATE telegram_captures
-        SET voice_failed_at=coalesce(voice_failed_at,%s),voice_retry=%s
+        SET voice_failed_at=coalesce(voice_failed_at,%s),voice_retry=%s,voice_notified=false
         WHERE bot_id=%s AND chat_id=%s AND message_id=%s AND voice_file IS NOT NULL
         AND pending_text IS NOT NULL""",
             (now, token, *key),
@@ -134,14 +205,25 @@ def failed(database: str, key: MessageKey, now: datetime) -> UUID | None:
 async def warn(bot: Bot, database: str, key: MessageKey, now: datetime) -> None:
     token = await asyncio.to_thread(failed, database, key, now)
     if token:
-        button = InlineKeyboardButton(
-            text="Повторить", callback_data=f"voice:{token.hex}"
-        )
-        await bot.send_message(
-            key.chat_id,
-            "Не удалось обработать голосовое сообщение. Можно повторить без новой диктовки в течение 24 часов с первого сбоя.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
-        )
+        await retry_prompt(bot, database, key.chat_id, token)
+
+
+async def retry_prompt(bot: Bot, database: str, owner_id: int, token: UUID) -> None:
+    button = InlineKeyboardButton(text="Повторить", callback_data=f"voice:{token.hex}")
+    await bot.send_message(
+        owner_id,
+        "Не удалось обработать голосовое сообщение. Можно повторить без новой диктовки в течение 24 часов с первого сбоя.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
+    )
+
+    def mark_sent() -> None:
+        with psycopg.connect(database) as db:
+            db.execute(
+                "UPDATE telegram_captures SET voice_notified=true WHERE voice_retry=%s",
+                (token,),
+            )
+
+    await asyncio.to_thread(mark_sent)
 
 
 def configured_speech() -> Speech | None:

@@ -195,6 +195,16 @@ WORD_HOUR = re.compile(
 
 
 def spoken_hour(match: re.Match[str]) -> str:
+    # A numeral followed by a counted noun, as in "в два банка", is not a clock.
+    following = match.string[match.end() :]
+    if re.match(r" [а-яё]+", following) and not re.match(
+        r" (?:час(?:а|ов)?|утра|дня|вечера|ночи|встреча|звонок|в|завтра|сегодня|"
+        r"послезавтра|кажд\w+|ежедневно|[а-яё]+(?:ть|ти)(?:ся)?|тридцать|сорок|пятьдесят|шестьдесят|"
+        + "|".join(SPOKEN)
+        + r")\b",
+        following,
+    ):
+        return match[0]
     hour = sum(SPOKEN.index(word) for word in match[1].split())
     return f"в {hour}"
 

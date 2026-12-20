@@ -246,3 +246,154 @@ def test_repeat_before_confirmation_keeps_buttons_and_literal_note(
     app.message(PLAN)
     app.click(preview, "Создать все")
     assert len(list(tmp_path.rglob("*.md"))) == 5
+
+
+def test_receipt_replay_drops_temporary_batch_contents(tmp_path: Path) -> None:
+    import psycopg
+
+    from tests.integration.scenario import DB
+
+    app = december(tmp_path)
+    app.message("/save_private", 1)
+    phrase = "Купить Изумруд, позвонить"
+    preview = app.message(phrase)
+    app.click(preview, "Создать все")
+    receipt = app.messages[-1].text
+    assert "Задачи сохранены" in receipt and "🔒" in receipt
+    app.restart()
+    assert app.message(phrase).text == receipt and len(task_files(tmp_path)) == 2
+    with psycopg.connect(DB) as db:
+        assert not db.execute(
+            "SELECT 1 FROM telegram_captures WHERE to_jsonb(telegram_captures)::text LIKE %s",
+            ("%Изумруд%",),
+        ).fetchone()
+
+
+@pytest.mark.parametrize("command", [True, False])
+def test_explicit_task_intent_previews_actions(tmp_path: Path, command: bool) -> None:
+    app = december(tmp_path)
+    if command:
+        app.message("/task Личные дела: купить хлеб, позвонить другу")
+    else:
+        choice = app.message("Купить хлеб, позвонить другу?")
+        app.click(choice, "Создать задачу")
+    preview = app.messages[-1]
+    assert "список" in preview.text and not task_files(tmp_path)
+    app.click(preview, "Создать все")
+    assert len(task_files(tmp_path)) == 2
+
+
+@pytest.mark.parametrize(
+    ("first", "expected"),
+    [
+        (
+            "Завтра в 10 позвонить каждый день",
+            {"due": "2026-12-20T15:00", "repeat": "daily"},
+        ),
+        (
+            "Завтра с 14 до 16 провести встречу",
+            {"due": "2026-12-20T15:00", "event_end": "2026-12-20T17:00"},
+        ),
+        (
+            "Подготовить отчёт к пятнице",
+            {
+                "due": "2026-12-25T15:00",
+                "due_kind": "deadline",
+                "reminders": ["prior_digest", "digest", "due"],
+            },
+        ),
+    ],
+    ids=["repeat", "event", "deadline"],
+)
+def test_correct_hour_preserves_task_details(
+    tmp_path: Path, first: str, expected: dict[str, object]
+) -> None:
+    app = december(tmp_path)
+    preview = app.message(first + ", купить хлеб")
+    app.click(preview, "Изменить 1")
+    answer(app, "в 15", 102)
+    app.click(app.messages[-1], "Создать все")
+    task = task_files(tmp_path)[first]
+    assert all(task.get(key) == value for key, value in expected.items()), task
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_overlaps_after_batch_creation_only_once(
+    tmp_path: Path, interrupt: bool
+) -> None:
+    app = december(tmp_path)
+    phrase = "Завтра с 14 до 16 провести встречу, с 15 до 17 провести занятие"
+    preview = app.message(phrase)
+    if interrupt:
+        link = os.link
+
+        def fail_second(*args: Any, **kwargs: Any) -> None:
+            if task_files(tmp_path):
+                raise OSError("disk")
+            link(*args, **kwargs)
+
+        with patch("os.link", side_effect=fail_second):
+            app.click(preview, "Создать все")
+        app.restart()
+    else:
+        app.click(preview, "Создать все")
+    app.message(phrase)
+    app.restart()
+    (notice,) = [m for m in app.messages if "Пересечение" in m.text]
+    assert "встречу" in notice.text and "занятие" in notice.text
+    app.click(notice, "Оставить оба")
+    assert len(task_files(tmp_path)) == 2
+
+
+def test_long_preview_and_edit_survive_telegram_outage(tmp_path: Path) -> None:
+    app = december(tmp_path)
+    phrase = "Купить " + ("т" * 4000) + ", позвонить"
+    with patch.object(app, "exchange", side_effect=OSError):
+        with pytest.raises(OSError):
+            app.message(phrase)
+        app.restart()
+    app.restart()
+    assert phrase[:4007] in "".join(m.text for m in app.messages)
+    app.click(app.messages[-1], "Изменить 1")
+    assert "Ответьте" in app.messages[-1].text
+    answer(app, "Купить яблоки", 100 + len(app.messages))
+    app.click(app.messages[-1], "Создать все")
+    assert len(task_files(tmp_path)) == 2
+    assert all(len(m.text) <= 4096 for m in app.messages)
+
+
+def test_large_batch_keeps_edit_buttons_reachable(tmp_path: Path) -> None:
+    from aiogram.types import InlineKeyboardMarkup
+
+    app = december(tmp_path)
+    app.message(", ".join(f"Купить вещь №{i}" for i in range(110)))
+    controls = []
+    for msg in app.messages:
+        assert len(msg.text) <= 4096
+        if isinstance(msg.reply_markup, InlineKeyboardMarkup):
+            labels = [b.text for row in msg.reply_markup.inline_keyboard for b in row]
+            assert len(labels) <= 100
+            controls.extend(labels)
+    assert (
+        "Изменить 1" in controls
+        and "Изменить 110" in controls
+        and "Создать все" in controls
+    )
+    start = len(app.messages)
+    with patch("os.link", side_effect=OSError):
+        app.click(app.messages[-1], "Создать все")
+    report = app.messages[start:]
+    assert all(len(m.text) <= 4096 for m in report)
+    assert "110. ожидает" in "".join(m.text for m in report)
+    assert not task_files(tmp_path)
+
+
+def test_typo_in_batch_requires_day_before_confirmation(tmp_path: Path) -> None:
+    app = december(tmp_path)
+    first = "Завтрраа в 17:45 позвонить"
+    preview = app.message(first + ", купить хлеб")
+    assert "Уточните дату" in preview.text and not task_files(tmp_path)
+    app.click(preview, "Изменить 1")
+    answer(app, "завтра", 102)
+    app.click(app.messages[-1], "Создать все")
+    assert task_files(tmp_path)[first]["due"] == "2026-12-20T17:45"

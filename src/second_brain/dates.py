@@ -254,7 +254,7 @@ def parse_when(
         except (ValueError, OverflowError):
             raise Clarify(invalid_date=True, hour=hour) from None
     if re.search(
-        r"\bв \d{1,2} (?:\d{1,2}|тридцать|сорок|пятьдесят|шестьдесят|"
+        r"\bв \d{1,2} (?:час(?:а|ов)? )?(?:\d{1,2}|тридцать|сорок|пятьдесят|шестьдесят|"
         + "|".join(SPOKEN)
         + r")\b",
         without_dates,

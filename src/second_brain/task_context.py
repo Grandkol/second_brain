@@ -28,7 +28,7 @@ from second_brain.series import (
 )
 from second_brain.task_actions import finish_action, move_event
 from second_brain.task_files import documents
-from second_brain.task_versions import Connection, TaskSession, blocked, head
+from second_brain.task_versions import Connection, TaskSession, archive, blocked, head
 from second_brain.task_write import changed, replace_document
 from second_brain.tasks import Task, read_task, schedule
 from second_brain.vault import document_directory
@@ -64,6 +64,15 @@ class Intent(NamedTuple):
     operation: str
     name: str = ""
     timing: str = ""
+    rule: str = ""
+
+    def encoded(self) -> str:
+        return f"rule:{self.rule}" if self.operation == "rule" else self.operation
+
+    @classmethod
+    def from_choice(cls, value: str, timing: str) -> "Intent":
+        operation, _, rule = value.partition(":")
+        return cls(operation, timing=timing, rule=rule)
 
 
 def parse_request(text: str) -> Intent | None:
@@ -106,7 +115,7 @@ def parse_request(text: str) -> Intent | None:
         if rule == "по будням":
             code = "workdays"
         if code:
-            return Intent("rule:" + code, match[1], match[2])
+            return Intent("rule", match[1], match[2], code)
     if match := re.fullmatch(
         r"перенеси (?:задачу |серию )?(.+?) (?:на |(?=через |в ))(.+)", value
     ):
@@ -160,6 +169,8 @@ def find(
         """SELECT created, message_id, CASE WHEN kind='task' AND answered AND private=%s
                THEN note_id END FROM telegram_captures
             WHERE bot_id=%s AND chat_id=%s AND message_id>%s AND message_id<%s
+            AND NOT EXISTS (SELECT 1 FROM task_requests r WHERE r.bot_id=telegram_captures.bot_id
+              AND r.owner_id=telegram_captures.chat_id AND r.message_id=telegram_captures.message_id)
             UNION ALL
             SELECT sent, message_id, CASE WHEN operation <> 'group' AND jsonb_array_length(targets)=1
                THEN (targets->0->>'id')::uuid END FROM task_requests
@@ -191,7 +202,7 @@ def relevant(
 ) -> list[Task]:
     if "series_id" not in task.properties:
         return [task] if operation in ("move", "group", "done", "remind") else []
-    if operation in ("pause", "resume") or operation.startswith("rule:"):
+    if operation in ("pause", "resume", "rule"):
         if not task.properties.get("missed_policy") or task.properties["repeat"] in (
             "completion",
             "until_done",
@@ -217,14 +228,26 @@ def relevant(
     return []
 
 
+def rule_start(
+    timing: str, sent: datetime, zone: str, now: datetime, prefs: Preferences
+) -> date:
+    plan = parse_schedule(
+        timing, sent, zone, now, clock=prefs.clock, next_week=prefs.next_week
+    )
+    start = date.fromisoformat(str(plan.get("due"))[:10])
+    if start <= now.astimezone(ZoneInfo(zone)).date():
+        raise Clarify()
+    return start
+
+
 def prepare(
     task: Task,
-    operation: str,
-    timing: str,
+    request: Intent,
     sent: datetime,
     now: datetime,
     prefs: Preferences,
 ) -> tuple[Task, str]:
+    operation, timing = request.operation, request.timing
     if operation == "done" and task.occurrence:
         return changed(
             task, change_occurrence(task, "completed", {}, now)
@@ -236,14 +259,9 @@ def prepare(
         ), "Отметить выполненной и отключить напоминания"
     due = task.schedule.due
     zone = task.schedule.zone if "timezone" in task.properties else prefs.zone
-    if operation.startswith("rule:"):
-        code = operation.split(":")[1]
-        day_plan = parse_schedule(
-            timing, sent, zone, now, clock=prefs.clock, next_week=prefs.next_week
-        )
-        start = date.fromisoformat(str(day_plan.get("due"))[:10])
-        if start <= now.astimezone(ZoneInfo(zone)).date():
-            raise Clarify()
+    if operation == "rule":
+        code = request.rule
+        start = rule_start(timing, sent, zone, now, prefs)
         choices = rule_choices(task)
         if code not in choices:
             raise Clarify()
@@ -403,6 +421,7 @@ def journal_edits(
     with psycopg.connect(session.database) as journal:
         for key, token in tokens.items():
             task = files[key]
+            archive(journal, (session.bot_id, session.owner_id, key), task.raw)
             journal.execute(
                 """INSERT INTO task_actions
                 (token,bot_id,owner_id,task_id,path,version,action,clicked,target)
@@ -430,6 +449,7 @@ def context_request(
     message_id: int = 0,
     sent: datetime | None = None,
     callback: str = "",
+    voice: bool = False,
 ) -> Reply | None:
     request = parse_request(text)
     if not callback and not request:
@@ -450,14 +470,16 @@ def context_request(
             assert sent
             registered = db.execute(
                 """INSERT INTO task_requests(bot_id,owner_id,message_id,epoch,sent)
-                  VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                (*owner, message_id, epoch, sent),
+                  VALUES (%s,%s,%s,%s,%s)
+                  ON CONFLICT (bot_id,owner_id,message_id) DO UPDATE SET token=NULL
+                  WHERE %s AND task_requests.token IS NOT NULL AND task_requests.epoch=excluded.epoch""",
+                (*owner, message_id, epoch, sent, voice),
             )
             if not registered.rowcount or message_id <= epoch:
                 return stale
             if request.operation == "clarify":
                 return clarify
-            operation, _, timing = request
+            operation, timing = request.operation, request.timing
             ids = find(db, session, request, epoch, message_id, sent, enabled or once)
             previous = []
             action = ""
@@ -476,6 +498,8 @@ def context_request(
             message_id, sent, operation, timing, previous = row
             if action in ("single", "future") or action.startswith("rule:"):
                 operation = action
+            request = Intent.from_choice(operation, timing)
+            operation = request.operation
             if action.isdigit():
                 if operation == "group" or len(previous) < 2:
                     return stale
@@ -549,16 +573,9 @@ def context_request(
                 ]
                 continue
             if operation == "future":
-                day_plan = parse_schedule(
-                    timing,
-                    sent,
-                    task.schedule.zone,
-                    now,
-                    clock=prefs.clock,
-                    next_week=prefs.next_week,
-                )
-                start = date.fromisoformat(str(day_plan.get("due"))[:10])
-                if start <= now.astimezone(ZoneInfo(task.schedule.zone)).date():
+                try:
+                    start = rule_start(timing, sent, task.schedule.zone, now, prefs)
+                except ValueError:
                     return Reply("Укажите будущую дату изменения правила серии.")
                 lines.append(
                     f"{task.text[:220]}\nНовое правило с {start:%d.%m.%Y}. Час серии сохранится."
@@ -571,7 +588,7 @@ def context_request(
             if task.id in edits:
                 pending = edits[task.id]
                 task = replace(task, raw=pending.raw, properties=pending.properties)
-            updated, description = prepare(task, operation, timing, sent, now, prefs)
+            updated, description = prepare(task, request, sent, now, prefs)
             edits[task.id] = updated
             lines.append(
                 f"{task.text[:220]}\nСейчас · {task.schedule.describe(now)}{series_hint(task.properties)}\n{description}"
@@ -597,7 +614,7 @@ def context_request(
             """UPDATE task_requests SET operation=%s,timing=%s,targets=%s,token=%s,choices=%s
                 WHERE bot_id=%s AND owner_id=%s AND message_id=%s""",
             (
-                operation,
+                request.encoded(),
                 timing,
                 Jsonb(targets),
                 token,

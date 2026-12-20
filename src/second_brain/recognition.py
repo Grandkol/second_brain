@@ -7,16 +7,16 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
-from second_brain.dates import INTERVAL, NATURAL_DAY, Clarify, parse_schedule
+from second_brain.dates import INTERVAL, NATURAL_DAY, Clarify
 from second_brain.personal_time import (
     CLOCK,
     MONTHS,
     WEEKDAYS,
-    PersonalClock,
     clock_time,
     normalized,
 )
-from second_brain.series import POLICIES, parse_task_schedule
+from second_brain.series import POLICIES
+from second_brain.task_planning import TaskTiming
 
 
 class Fast(Protocol):
@@ -69,16 +69,10 @@ def confirm_time(
     main: str,
     candidate: str,
     proposal: Proposal | None,
-    created: datetime,
-    zone: str,
-    now: datetime,
-    next_week: bool,
-    clock: PersonalClock,
+    timing: TaskTiming,
 ) -> Clarify:
     # Only the original can supply a repeat rule, interval or reminder list.
-    checked = parse_task_schedule(
-        candidate, created, zone, now, next_week=next_week, clock=clock
-    )
+    checked = timing.plan(candidate)
     choices: tuple[str, ...] = ()
     prompt = ""
     if (
@@ -87,9 +81,7 @@ def confirm_time(
         and proposal.when != "unclear"
         and (not proposal.policy or "series_id" in checked)
     ):
-        proposed = parse_schedule(
-            proposal.when, created, zone, now, next_week=next_week, clock=clock
-        )
+        proposed = timing.when(proposal.when)
         if "due" in checked and proposed.get("due") == checked["due"]:
             due = str(checked["due"])
             label = datetime.fromisoformat(due).strftime("%d.%m.%Y")
@@ -106,7 +98,7 @@ def confirm_time(
     if len(times) == 1 and not re.search(NATURAL_DAY, words):
         if times != re.findall(CLOCK, re.sub(NATURAL_DAY, "", candidate)):
             return Clarify(reason="Проверьте, где число месяца и где час. ")
-        hour = clock_time(times[0], clock)
+        hour = clock_time(times[0], timing.clock)
         return Clarify(
             hour=hour,
             choices=choices,
@@ -135,12 +127,8 @@ def needs_recognition(text: str, kind: str | None, candidate: str | None) -> boo
 def recognize(
     fast: Fast,
     text: str,
-    created: datetime,
-    zone: str,
-    now: datetime,
+    timing: TaskTiming,
     allowed: Callable[[], bool],
-    next_week: bool,
-    clock: PersonalClock,
 ) -> tuple[Proposal | None, str]:
     notice = ""
 
@@ -164,7 +152,7 @@ def recognize(
             if not permitted(background=retry):
                 return None, notice
             try:
-                raw = fast.submit(text, created, zone).result(timeout=1)
+                raw = fast.submit(text, timing.created, timing.zone).result(timeout=1)
                 break
             except ConnectionError:
                 if retry:
@@ -180,9 +168,7 @@ def recognize(
                 normalized(proposal.when),
             ):
                 return None, notice
-            parse_schedule(
-                proposal.when, created, zone, now, next_week=next_week, clock=clock
-            )
+            timing.when(proposal.when)
         return proposal, notice
     except Exception:  # noqa: BLE001 - response and provider errors are confidential
         return None, notice
