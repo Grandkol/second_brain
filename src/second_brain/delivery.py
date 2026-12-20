@@ -166,14 +166,20 @@ def prompt_key(
 
 
 def reply_key(
-    database: str, bot_id: int, owner_id: int, message_id: int
+    database: str, bot_id: int, owner_id: int, message_id: int, *, voice: bool = False
 ) -> tuple[int, UUID | None] | None:
     with psycopg.connect(database) as db:
         row = db.execute(
-            """SELECT message_id,CASE WHEN %s=ANY(prompt_ids) THEN prompt END
-            FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND NOT classify
+            """SELECT message_id,CASE WHEN %s=ANY(prompt_ids) AND plan IS NULL
+            AND (NOT %s OR (
+              (batch IS NULL OR batch->>'editing' IS NOT NULL)
+              AND coalesce((batch->>'mode')::boolean,voice_mode,
+                  CASE WHEN p.last_command>message_id THEN private ELSE p.enabled END)=p.enabled
+            )) THEN prompt END
+            FROM telegram_captures c LEFT JOIN capture_privacy p ON p.bot_id=c.bot_id AND p.owner_id=c.chat_id
+            WHERE c.bot_id=%s AND c.chat_id=%s AND NOT classify
             AND %s=ANY(prompt_ids || previous_prompt_ids)""",
-            (message_id, bot_id, owner_id, message_id),
+            (message_id, voice, bot_id, owner_id, message_id),
         ).fetchone()
         return (row[0], row[1]) if row else None
 

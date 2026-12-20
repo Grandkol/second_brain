@@ -83,10 +83,12 @@ from second_brain.voice import (
     attempt,
     can_display,
     configured_speech,
-    finish_context,
+    finish_reply,
     interrupted_voice,
     register,
     retry_prompt,
+    spoken_correction,
+    voice_prompt,
     warn,
 )
 
@@ -417,6 +419,25 @@ def create_dispatcher(
         message_id, identifier = job.message_id, job.identifier
         transcript = None
         if job.needs_transcript:
+
+            async def finish() -> None:
+                await asyncio.to_thread(finish_reply, database, identifier)
+                await asyncio.to_thread(
+                    speech.clean, database, bot.id, owner_id, clock()
+                )
+
+            reply = None
+            if job.classify and job.reply_to is not None:
+                reply = await asyncio.to_thread(
+                    voice_prompt, database, bot.id, owner_id, job.reply_to
+                )
+                if reply and reply.token is None:
+                    await finish()
+                    await bot.send_message(
+                        owner_id,
+                        "Этот запрос уже закрыт или недоступен в текущем режиме. Ответьте на актуальный вопрос бота.",
+                    )
+                    return
             try:
                 transcript = await speech.recognize(
                     bot, job.file_id, identifier, database, clock
@@ -449,13 +470,38 @@ def create_dispatcher(
                     await bot.send_message(
                         owner_id, "Расшифровка\n\n" + transcript[start : start + 2000]
                     )
-                if job.classify and await handle_context(
-                    bot, message_id, job.created, transcript, voice=True
-                ):
-                    await asyncio.to_thread(finish_context, database, identifier)
-                    await asyncio.to_thread(
-                        speech.clean, database, bot.id, owner_id, clock()
+                if reply and reply.token:
+                    correction = spoken_correction(transcript)
+                    if reply.capture_id is None:
+                        if correction:
+                            await handle_action(
+                                bot, reply.token, text=correction, sent=job.created
+                            )
+                        else:
+                            await bot.send_message(
+                                owner_id,
+                                "Ответьте на вопрос о переносе текстом, например «в 15:00».",
+                            )
+                    elif correction:
+                        await deliver(
+                            bot, reply.capture_id, None, reply.token, correction
+                        )
+                    else:
+                        hint = "Не удалось однозначно разобрать исправление. Ответьте на это сообщение текстом, например «в 15:00»."
+                        followup = await bot.send_message(owner_id, hint)
+                        await asyncio.to_thread(
+                            mark_prompt,
+                            database,
+                            Question(reply.token, hint),
+                            followup.message_id,
+                        )
+                if reply or (
+                    job.classify
+                    and await handle_context(
+                        bot, message_id, job.created, transcript, voice=True
                     )
+                ):
+                    await finish()
                     return
             except (TelegramAPIError, OSError):
                 await warn(

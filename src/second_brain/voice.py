@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,7 +12,10 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from second_brain.delivery import Capture, MessageKey, register_capture
+from second_brain.dates import EVENT, INTERVAL, NATURAL_DAY
+from second_brain.delivery import Capture, MessageKey, register_capture, reply_key
+from second_brain.intent import ACTION
+from second_brain.personal_time import CLOCK, SPOKEN, WORD_HOUR, normalized, spoken_hour
 from second_brain.privacy import shareable
 from second_brain.vault import WriteFailure, private_directory, read_audio, store_audio
 
@@ -120,6 +124,59 @@ class VoiceJob:
     needs_transcript: bool
     created: datetime
     classify: bool
+    reply_to: int | None
+
+
+@dataclass(frozen=True)
+class VoicePrompt:
+    capture_id: int | None
+    token: UUID | None
+
+
+def voice_prompt(
+    database: str, bot_id: int, owner_id: int, prompt_id: int
+) -> VoicePrompt | None:
+    reply = reply_key(database, bot_id, owner_id, prompt_id, voice=True)
+    if reply:
+        return VoicePrompt(*reply)
+    with psycopg.connect(database) as db:
+        row = db.execute(
+            """SELECT CASE WHEN NOT finished AND clicked IS NULL AND action IN ('prompt','apply') THEN token END
+            FROM task_actions WHERE bot_id=%s AND owner_id=%s AND prompt_id=%s""",
+            (bot_id, owner_id, prompt_id),
+        ).fetchone()
+        return VoicePrompt(None, row[0]) if row else None
+
+
+def spoken_correction(transcript: str) -> str | None:
+    """Interpret a standalone hour with two spoken zeroes only in a prompt reply."""
+    value = " ".join(transcript.lower().split()).rstrip(".!?")
+    match = re.fullmatch(
+        r"(?:в )?([0-9]{1,2}|(?:двадцать )?[а-яё]+)"
+        r"(?: *[-–—:] *| тире | )(?:0|ноль)(?: *[-–—.] *| тире | )?(?:0|ноль)",
+        value,
+    )
+    if match:
+        hour = match[1]
+        if word := WORD_HOUR.fullmatch("в " + hour):
+            hour = spoken_hour(word).removeprefix("в ")
+        if hour.isdigit():
+            return f"{int(hour):02d}:00" if int(hour) < 24 else None
+    if word := WORD_HOUR.fullmatch("в " + value.removeprefix("в ")):
+        return spoken_hour(word)
+    words = normalized(value)
+    if re.fullmatch(
+        rf"(?:{NATURAL_DAY} )?(?:{CLOCK}|в {CLOCK}|{EVENT})|{NATURAL_DAY}|{INTERVAL}",
+        words,
+    ):
+        return value
+    # Spoken numbers can have the same suffix as an infinitive.
+    if any(
+        m[0] not in SPOKEN and not m[0].endswith("дцать")
+        for m in re.finditer(ACTION, words)
+    ):
+        return transcript.strip()
+    return None
 
 
 def can_display(database: str, identifier: UUID, now: datetime) -> bool:
@@ -135,7 +192,7 @@ def can_display(database: str, identifier: UUID, now: datetime) -> bool:
         )
 
 
-def finish_context(database: str, identifier: UUID) -> None:
+def finish_reply(database: str, identifier: UUID) -> None:
     with psycopg.connect(database) as db:
         db.execute(
             """UPDATE telegram_captures SET pending_text=NULL,answered=true
@@ -153,7 +210,7 @@ def attempt(
         WHERE bot_id=%s AND chat_id=%s AND voice_file IS NOT NULL AND pending_text IS NOT NULL
         AND ((message_id=%s AND voice_retry IS NULL) OR voice_retry=%s)
         AND (voice_failed_at IS NULL OR voice_failed_at + interval '24 hours' > %s)
-        RETURNING message_id,note_id,voice_file,pending_text='',created,classify""",
+        RETURNING message_id,note_id,voice_file,pending_text='',created,classify,reply_to""",
             (
                 bot_id,
                 owner_id,
@@ -212,7 +269,7 @@ async def retry_prompt(bot: Bot, database: str, owner_id: int, token: UUID) -> N
     button = InlineKeyboardButton(text="Повторить", callback_data=f"voice:{token.hex}")
     await bot.send_message(
         owner_id,
-        "Не удалось обработать голосовое сообщение. Можно повторить без новой диктовки в течение 24 часов с первого сбоя.",
+        "Не удалось обработать голосовое сообщение. Можно повторить без новой диктовки в течение 24 часов с первого сбоя. Если вы уточняете задачу, ответьте на исходный вопрос бота текстом.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
     )
 
