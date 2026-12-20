@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo
 from second_brain.personal_time import (
     CLOCK,
     DEFAULT_CLOCK,
+    MONTHS,
+    WEEKDAYS,
     PersonalClock,
     clock_time,
     normalized,
@@ -59,20 +61,6 @@ def local_time(value: datetime, zone: ZoneInfo) -> datetime:
 
 
 DAY = r"\b(?:к пятнице|послезавтра|завтра|сегодня|вчера|\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b"
-MONTHS = (
-    "января",
-    "февраля",
-    "марта",
-    "апреля",
-    "мая",
-    "июня",
-    "июля",
-    "августа",
-    "сентября",
-    "октября",
-    "ноября",
-    "декабря",
-)
 MONTH_NUMBER = {
     alias: number for number, name in enumerate(MONTHS, 1) for alias in (name, name[:3])
 }
@@ -85,15 +73,7 @@ WEEKDAY_NUMBER = {
     name: index
     for names in (
         SHORT_DAYS,
-        (
-            "понедельник",
-            "вторник",
-            "среду",
-            "четверг",
-            "пятницу",
-            "субботу",
-            "воскресенье",
-        ),
+        WEEKDAYS,
     )
     for index, name in enumerate(names)
 }
