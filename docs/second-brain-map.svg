@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1132" viewBox="0 0 1600 1132" role="img" aria-labelledby="title description" font-family="Arial, Liberation Sans, sans-serif" fill="#132f43">
+  <title id="title">Second Brain — техническая карта на 20 декабря 2026 года</title>
+  <desc id="description">На тестовом стенде Telegram обменивается сообщениями с ботом на VPS. Markdown-файлы синхронизируются с Obsidian в обе стороны. Ниже показаны доступные функции и планы развития.</desc>
+  <rect width="1600" height="1132" fill="#f6f8fa"/>
+  <g id="overview">
+    <g transform="translate(66 53)" fill="#007c70" stroke="#007c70" stroke-width="3">
+      <path d="M0 0L21 -10L31 11L0 0" fill="none"/>
+      <circle r="5"/><circle cx="21" cy="-10" r="4"/><circle cx="31" cy="11" r="4"/>
+    </g>
+    <text x="116" y="62" font-size="27" font-weight="bold">Second Brain</text>
+    <text x="1536" y="60" font-size="22" text-anchor="end" fill="#4a6276">Техническая карта   /   Этап 2.1, первая очередь   /   20 декабря 2026</text>
+    <text x="62" y="143" font-size="62" font-weight="bold" letter-spacing="-1.7">Личная база знаний и задач</text>
+    <text x="65" y="194" font-size="29" fill="#40596b">Цель — быстро сохранять идеи, находить их по смыслу и вовремя возвращаться к делам.</text>
+    <path d="M64 233H1536" stroke="#cbd7df" stroke-width="2"/>
+  </g>
+  <g id="status">
+    <circle cx="76" cy="283" r="10" fill="#008471"/>
+    <text x="100" y="294" font-size="34" font-weight="bold">Работает на тестовом стенде</text>
+    <text x="1536" y="291" text-anchor="end" font-size="23" fill="#40596b">Один владелец. Личный архив и внешние модели AI пока не подключены.</text>
+  </g>
+  <g id="connections" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke="#158578" stroke-width="4">
+    <path d="M465 449H540M475 439L465 449L475 459M530 439L540 449L530 459"/>
+    <path d="M1060 449H1135M1070 439L1060 449L1070 459M1125 439L1135 449L1125 459"/>
+    <path d="M800 571V608M289 639V624Q289 608 305 608H1295Q1311 608 1311 624V639M800 608V639" stroke-width="3"/>
+    <circle cx="800" cy="608" r="5" fill="#158578"/>
+  </g>
+  <g id="telegram">
+    <rect x="64" y="330" width="386" height="241" rx="23" fill="#fff" stroke="#cbdce6" stroke-width="2"/>
+    <g transform="translate(94 362)" stroke="#1b6ba3" stroke-width="3.3" stroke-linejoin="round" fill="none">
+      <path d="M0 15L37 0L30 35L17 25L10 32L11 21Z M11 21L27 10L17 25"/>
+    </g>
+    <text x="148" y="389" font-size="32" font-weight="bold">Telegram</text>
+    <text x="94" y="429" font-size="22" fill="#1b6ba3" font-weight="bold">iPhone · личный чат</text>
+    <g font-size="24" fill="#344f61">
+      <text x="94" y="477">Пишите обычным текстом.</text>
+      <text x="94" y="508">В меню есть кнопки</text>
+      <text x="94" y="539">«＋ Задача» и «＋ Заметка».</text>
+    </g>
+  </g>
+  <g id="server">
+    <rect x="555" y="330" width="490" height="241" rx="23" fill="#10394a"/>
+    <g transform="translate(588 360)" stroke="#75dfc5" stroke-width="3" fill="none">
+      <rect x="0" y="0" width="37" height="15" rx="4"/><rect x="0" y="21" width="37" height="15" rx="4"/>
+      <path d="M6 8H12M6 29H12"/>
+    </g>
+    <text x="642" y="389" font-size="32" font-weight="bold" fill="#fff">Бот на VPS</text>
+    <text x="588" y="429" font-size="22" fill="#8fe7ce" font-weight="bold">Python · Second Brain Test</text>
+    <g font-size="24" fill="#fff">
+      <text x="588" y="477">Заметки и задачи хранятся</text>
+      <text x="588" y="508">в отдельных файлах Markdown.</text>
+      <text x="588" y="539">В PostgreSQL — настройки и сигналы.</text>
+    </g>
+  </g>
+  <g id="obsidian">
+    <rect x="1150" y="330" width="386" height="241" rx="23" fill="#fff" stroke="#cbdce6" stroke-width="2"/>
+    <g transform="translate(1181 361)" stroke="#6451b3" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M0 8H36V32H0Z M11 39H25 M18 32V39 M9 17H26M9 23H21"/>
+    </g>
+    <text x="1233" y="389" font-size="32" font-weight="bold">Obsidian</text>
+    <text x="1180" y="429" font-size="21" fill="#6451b3" font-weight="bold">Windows · Syncthing и Tailscale</text>
+    <g font-size="24" fill="#344f61">
+      <text x="1180" y="477">Правьте файлы без сети.</text>
+      <text x="1180" y="508">После синхронизации бот</text>
+      <text x="1180" y="539">учтёт новый срок.</text>
+    </g>
+  </g>
+  <g id="features">
+    <g fill="#e1f3ef">
+      <rect x="64" y="639" width="450" height="177" rx="19"/>
+      <rect x="575" y="639" width="450" height="177" rx="19"/>
+      <rect x="1086" y="639" width="450" height="177" rx="19"/>
+    </g>
+    <g font-size="28" font-weight="bold" fill="#00685e">
+      <text x="93" y="683">Заметки и ссылки</text>
+      <text x="604" y="683">Задачи и сроки</text>
+      <text x="1115" y="683">Напоминания и сводки</text>
+    </g>
+    <g font-size="23">
+      <text x="93" y="723">Ссылки сохраняются как текст.</text>
+      <text x="93" y="754">Из одного сообщения можно</text>
+      <text x="93" y="785">создать заметку и задачу к ней.</text>
+      <text x="604" y="723">Бот понимает «28 числа в 12»,</text>
+      <text x="604" y="754">учитывает повторы и сообщает</text>
+      <text x="604" y="785">о пересечениях встреч.</text>
+      <text x="1115" y="723">В 10:00 по Москве приходит</text>
+      <text x="1115" y="754">план дня. Бот напоминает о делах,</text>
+      <text x="1115" y="785">даже если компьютер выключен.</text>
+    </g>
+  </g>
+  <g id="roadmap">
+    <path d="M0 858H1600V1132H0Z" fill="#152e43"/>
+    <text x="64" y="918" font-size="34" font-weight="bold" fill="white">Что планируем</text>
+    <path d="M74 960H1509L1496 950M1509 960L1496 970" stroke="#91a8ba" stroke-width="2.5" fill="none" stroke-linejoin="round"/>
+    <g stroke="#ffca78" stroke-width="4" fill="#152e43">
+      <circle cx="74" cy="960" r="9"/><circle cx="585" cy="960" r="9"/><circle cx="1096" cy="960" r="9"/>
+    </g>
+    <g fill="#ffce85" font-size="26" font-weight="bold">
+      <text x="64" y="1009">2.1 · Вторая очередь</text>
+      <text x="575" y="1009">3–5 · Материалы и поиск</text>
+      <text x="1086" y="1009">6–9 · Связи и личный архив</text>
+    </g>
+    <g fill="#f1f6fa" font-size="23">
+      <text x="64" y="1049">Расшифровка речи на VPS, несколько</text>
+      <text x="64" y="1081">задач из одного сообщения.</text>
+      <text x="575" y="1049">Статьи с изображениями, поиск</text>
+      <text x="575" y="1081">по смыслу и подбор категорий.</text>
+      <text x="1086" y="1049">Чат по заметкам, граф связей,</text>
+      <text x="1086" y="1081">импорт из Obsidian и Telegram.</text>
+    </g>
+  </g>
+</svg>

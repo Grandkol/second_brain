@@ -4,7 +4,7 @@
 
 **На 20 декабря 2026 года** работает тестовый стенд для одного владельца. Подключено отдельное хранилище **Second Brain Test**. Личный архив и внешние модели AI не подключены. Для проверки используйте вымышленные данные.
 
-[Скачать памятку по сервису в PDF](docs/second-brain-guide.pdf) · [Открыть отчёт о проверке на устройствах](docs/operations/device-acceptance.md)
+[Техническая карта проекта](docs/second-brain-map.svg) ([PDF](docs/second-brain-map.pdf)) · [Памятка по сервису в PDF](docs/second-brain-guide.pdf) · [Отчёт о проверке на устройствах](docs/operations/device-acceptance.md)
 
 ## Что можно сделать сейчас
 
