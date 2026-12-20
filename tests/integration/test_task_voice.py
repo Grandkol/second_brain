@@ -328,3 +328,17 @@ def test_confirmed_plan_retries_original_without_following_symlinks(
         download.assert_awaited_once()
         assert len(task_files(vault)) == 2 and len(list(vault.rglob("*.ogg"))) == 1
         assert not list(spool.iterdir())
+
+
+def test_spoken_minutes_require_confirmation_instead_of_rounding(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "server"
+    vault.mkdir()
+    phrase = "Завтра в десять тридцать позвонить."
+    app = Scenario(vault, speech=Speech(tmp_path / "spool", lambda audio: phrase))
+    with patch.object(Bot, "download", return_value=BytesIO(AUDIO)):
+        speak(app)
+    assert "Уточните" in app.messages[-1].text and not list(vault.rglob("*.md"))
+    answer(app, "10:30", 100 + len(app.messages))
+    assert app.read()["due"] == "2026-10-06T10:30" and app.read()["body"] == phrase
