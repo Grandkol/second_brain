@@ -4,12 +4,14 @@ from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import psycopg
 
 from second_brain import task_files
 from second_brain.calendar_series import CALENDAR
 from second_brain.occurrences import occurrences
+from second_brain.series import paused
 from second_brain.summary_pages import Entry, render, split_pages
 from second_brain.tasks import Task
 
@@ -74,12 +76,16 @@ def overdue(task: Task, now: datetime) -> bool:
 def views(tasks: list[Task], now: datetime) -> dict[str, list[Task]]:
     today = now.date()
     result: dict[str, list[Task]] = {key: [] for key in VIEWS}
-    items = [
-        item
-        for task in tasks
-        for item in occurrences(task, now)
-        if item.status == "active"
-    ]
+    items = []
+    suspended: dict[UUID, Task] = {}
+    for series in tasks:
+        for item in occurrences(series, now):
+            if item.status == "active":
+                items.append(item)
+            elif item.status == "paused" and paused(
+                series.properties, now.astimezone(ZoneInfo(series.schedule.zone))
+            ):
+                suspended.setdefault(item.id, item)
     upcoming: set[UUID] = set()
     for task in sorted(items, key=lambda t: str(local_due(t, now) or "9999")):
         day = due_day(task, now)
@@ -88,7 +94,10 @@ def views(tasks: list[Task], now: datetime) -> dict[str, list[Task]]:
             and day
             and day >= today + timedelta(days=7)
             and day.isoformat() != str(task.properties["due"])[:10]
-            and (task.properties["repeat"] not in CALENDAR or task.id in upcoming)
+            and (
+                task.properties["repeat"] not in (*CALENDAR, "completion")
+                or task.id in upcoming
+            )
         ):
             continue
         if day and day >= today:
@@ -102,6 +111,10 @@ def views(tasks: list[Task], now: datetime) -> dict[str, list[Task]]:
                 result["/today"].append(task)
         if overdue(task, now):
             result["/overdue"].append(task)
+    visible = {t.id for t in result["/tasks"]}
+    result["/tasks"].extend(
+        item for key, item in suspended.items() if key not in visible
+    )
     return result
 
 
@@ -112,6 +125,8 @@ def line(task: Task, now: datetime) -> str:
         label = f"{due:%d.%m.%Y %H:%M}"
     elif due:
         label = f"{due:%d.%m.%Y}"
+    if task.status == "paused":
+        label = "Серия на паузе"
     if task.occurrence and not task.properties.get("missed_policy"):
         label += " · Настройка серии не завершена"
     return f"{label} · {' '.join(task.text.split())[:180]}"
@@ -126,6 +141,8 @@ def telegram_entry(
         label = due.strftime("%H:%M" if today else "%d.%m.%Y %H:%M")
     elif due:
         label = "Без времени" if today else due.strftime("%d.%m.%Y")
+    if task.status == "paused":
+        label = "Серия на паузе"
     if task.occurrence and not task.properties.get("missed_policy"):
         label += " · Настройка серии не завершена"
     body = " ".join(task.text.split())

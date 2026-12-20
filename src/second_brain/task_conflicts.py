@@ -38,6 +38,10 @@ LINKED = {
     "missing_date",
     "month_day",
     "series_history",
+    "interval_hours",
+    "interval_days",
+    "pauses",
+    "until",
     "missed_policy",
 }
 

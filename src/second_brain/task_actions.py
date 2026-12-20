@@ -1,6 +1,6 @@
 import json
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
@@ -17,12 +17,17 @@ from second_brain.dates import (
     parse_schedule,
     with_known_part,
 )
-from second_brain.occurrences import change_occurrence, occurrence_key, selected
+from second_brain.occurrences import (
+    OccurrenceKey,
+    change_occurrence,
+    occurrence_key,
+    selected,
+)
 from second_brain.personal_time import PersonalClock
 from second_brain.preferences import read_preferences
 from second_brain.reminder_rules import requested_rules
 from second_brain.reminders import Signal, reconcile
-from second_brain.series import POLICIES, edit_series, series_choices
+from second_brain.series import POLICIES, edit_series, pauses, series_choices, strings
 from second_brain.task_conflicts import publish, versions
 from second_brain.task_files import documents
 from second_brain.task_versions import (
@@ -50,6 +55,7 @@ def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
     """)
     db.execute(
         "ALTER TABLE task_actions ADD COLUMN IF NOT EXISTS occurrence text NOT NULL DEFAULT '',"
+        " ADD COLUMN IF NOT EXISTS panel uuid,"
         " ADD COLUMN IF NOT EXISTS personal_clock jsonb,"
         " ADD COLUMN IF NOT EXISTS next_week boolean,"
         " ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}'"
@@ -60,6 +66,9 @@ def card_buttons(
     database: str, bot_id: int, owner_id: int, task: Task, signal: Signal | None = None
 ) -> InlineKeyboardMarkup | None:
     with psycopg.connect(database) as db:
+        resume = ("resume", "Возобновить")
+        if task.status == "paused":
+            return action_buttons(db, bot_id, owner_id, task, [resume])
         if task.status != "active":
             if task.occurrence and not task.properties.get("missed_policy"):
                 return action_buttons(
@@ -74,8 +83,20 @@ def card_buttons(
         ]
         if "series_id" in task.properties and not task.properties.get("missed_policy"):
             actions.extend(POLICIES.items())
-        if task.properties.get("missed_policy"):
-            actions.append(("series", "Вся серия"))
+        if task.properties.get("missed_policy") and task.properties["repeat"] not in (
+            "completion",
+            "until_done",
+        ):
+            actions.extend(
+                [
+                    ("single", "Этот экземпляр"),
+                    ("future", "Этот и последующие"),
+                    ("series", "Вся серия"),
+                    ("pause", "Пауза"),
+                ]
+            )
+            if task.properties.get("pauses"):
+                actions.append(resume)
         if task.schedule.due and "series_id" not in task.properties:
             actions.append(("reminders", "Напоминания"))
         if signal:
@@ -90,13 +111,14 @@ def action_buttons(
     task: Task,
     actions: list[tuple[str, str]],
     signal: Signal | None = None,
+    panel: UUID | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for action, label in actions:
         token = uuid4()
         db.execute(
-            """INSERT INTO task_actions (token,bot_id,owner_id,task_id,path,version,action,signal_id,occurrence)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            """INSERT INTO task_actions (token,bot_id,owner_id,task_id,path,version,action,signal_id,occurrence,panel)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (
                 token,
                 bot_id,
@@ -107,6 +129,7 @@ def action_buttons(
                 action,
                 signal.id if signal else None,
                 occurrence_key(task),
+                panel,
             ),
         )
         button = InlineKeyboardButton(text=label, callback_data=f"act:{token.hex}")
@@ -114,6 +137,10 @@ def action_buttons(
             rows[-1].append(button)
         else:
             rows.append([button])
+    if panel:
+        rows.append(
+            [InlineKeyboardButton(text="Выйти", callback_data=f"exit:{panel.hex}")]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -380,6 +407,10 @@ def apply_action(
                 now,
             )
         if finished:
+            if cancel:
+                db.execute(
+                    "UPDATE task_actions SET finished=true WHERE panel=%s", (token,)
+                )
             return selected(task, occurrence, now)
         now = clicked or now
         task = selected(task, occurrence, now)
@@ -404,7 +435,11 @@ def apply_action(
             and not task.properties.get("missed_policy")
         )
         if (
-            (task.status != "active" and not pending_policy)
+            (
+                task.status != "active"
+                and not pending_policy
+                and not (task.status == "paused" and action in ("resume", "resumed"))
+            )
             or task.version != version
             or cancel
         ):
@@ -414,23 +449,57 @@ def apply_action(
             zone = read_preferences(db, bot_id, owner_id, default_zone, at=now).zone
             if occurrence or action != "tomorrow" and "timezone" in task.properties:
                 zone = task.schedule.zone
-        if action == "series":
+        local = now.astimezone(ZoneInfo(zone)).replace(tzinfo=None, microsecond=0)
+        if action in (
+            "series",
+            "single",
+            "pause",
+            "resume",
+            "future",
+        ) or action.startswith("preview "):
+            choices = list(series_choices(task.properties).items())
+            description = "Вся серия. Выберите новое правило или режим для будущих дат с завтрашнего дня. История, переносы и открытые долги сохранятся. Можно продолжить без новых долгов, оставить один самый ранний или накопить все."
+            if action == "future":
+                original = OccurrenceKey.parse(occurrence).original
+                day = max(
+                    date.fromisoformat(original[:10]), local.date() + timedelta(days=1)
+                )
+                description = f"Изменить правило с {day:%d.%m.%Y}. История, исключения и открытые долги сохранятся."
+                choices = [(f"preview {day} {key}", label) for key, label in choices]
+            if action.startswith("preview "):
+                _, start, rule = action.split()
+                label = series_choices(task.properties)[rule]
+                description = f"{label} с {date.fromisoformat(start):%d.%m.%Y}. История, исключения и открытые долги сохранятся."
+                choices = [(f"change {start} {rule}", "Подтвердить")]
+            if action == "resume":
+                description = f"Возобновить с {local:%d.%m.%Y %H:%M}? Прошедшие даты паузы не станут долгами. Будущие паузы будут сняты."
+                choices = [("resumed", "Подтвердить")]
+            if action == "pause":
+                day = max(
+                    now.astimezone(ZoneInfo(zone)).date(),
+                    datetime.fromisoformat(str(task.schedule.due)).date(),
+                )
+                description = f"Пауза с {day:%d.%m.%Y} до начала выбранного дня. Не будет сигналов и новых долгов. Потом расписание продолжится."
+                choices = [
+                    (f"pause {day} {end}", f"До {end:%d.%m.%Y}")
+                    for length in (1, 3, 7)
+                    if (end := day + timedelta(days=length))
+                ]
+            if action == "single":
+                description = f"Этот экземпляр · {task.schedule.due:%d.%m.%Y}. Перенос или пропуск изменит только его, остальные даты сохранятся."
+                choices = [
+                    ("skipped", "Пропустить экземпляр"),
+                    ("choose", "Выбрать дату"),
+                    ("tomorrow", "На завтра"),
+                ]
             with db.transaction():
                 db.execute(
                     "UPDATE task_actions SET finished=true WHERE token=%s", (token,)
                 )
                 markup = action_buttons(
-                    db,
-                    bot_id,
-                    owner_id,
-                    task,
-                    list(series_choices(task.properties).items()),
+                    db, bot_id, owner_id, task, choices, panel=token
                 )
-            return DatePrompt(
-                token,
-                "Вся серия. Выберите новое правило или режим для будущих дат с завтрашнего дня. История, переносы и открытые долги сохранятся. Можно продолжить без новых долгов, оставить один самый ранний или накопить все.",
-                markup,
-            )
+            return DatePrompt(token, description, markup)
         if action == "choose" or (text is not None and action != "reminders"):
             return date_prompt(
                 db,
@@ -489,8 +558,28 @@ def apply_action(
                         InlineKeyboardMarkup(inline_keyboard=[buttons]),
                     )
             proposal = json.dumps(changes["reminders"])
+        elif action == "resumed":
+            series_edit = True
+            changes["pauses"] = [
+                f"{start.isoformat()} {min(end, local).isoformat()}"
+                for start, end in pauses(task.properties)
+                if start < local
+            ]
+        elif action.startswith("pause "):
+            period = action.removeprefix("pause ")
+            if period[:10] < now.astimezone(ZoneInfo(zone)).date().isoformat():
+                return task
+            series_edit = True
+            changes["pauses"] = [*strings(task.properties, "pauses"), period]
+        elif action.startswith("change "):
+            _, start, rule = action.split()
+            through = date.fromisoformat(start) - timedelta(days=1)
+            if through < local.date():
+                return task
+            series_edit = True
+            changes = edit_series(task.properties, rule, through)
         elif series_edit:
-            changes = edit_series(task.properties, action, now)
+            changes = edit_series(task.properties, action, local.date())
         elif action == "apply":
             value = proposal.replace("T", " ")
             try:

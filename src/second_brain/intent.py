@@ -18,7 +18,9 @@ def local_intent(text: str) -> DocumentKind | None:
         r"(?:может|возможно|стоит|хорошо бы|неплохо бы)\b", words
     ):
         return None
-    if re.match(r"(?:нужно|надо|напомни|задача)\b", words) or re.match(ACTION, words):
+    if re.match(r"(?:нужно|надо|напомни|напоминай|задача)\b", words) or re.match(
+        ACTION, words
+    ):
         return "task"
     if re.search(WHEN, words):
         return (

@@ -52,6 +52,67 @@ def parse_task_schedule(
 ) -> dict[str, object]:
     phrase = (correction or text).lower()
     today = created.astimezone(ZoneInfo(zone)).date()
+    source = normalize_text(text)
+    interval = re.search(r"\bкаждые (\d{1,3}) час(?:а|ов)? в течение недели\b", source)
+    completion = re.search(
+        r"\bчерез (\d{1,3}|три|два|один) (?:день|дня|дней) после выполнения\b", source
+    )
+    until_done = re.search(r"\bпока не выполню\b", source)
+    if match := interval or completion or until_done:
+        if until_done:
+            remaining, matched = re.subn(r"\b(?:каждый день|ежедневно)\b", "", source)
+            if matched != 1 or completion or interval:
+                raise Clarify(repeat=True)
+            count = 1
+        else:
+            count = int({"один": "1", "два": "2", "три": "3"}.get(match[1], match[1]))
+            if not count:
+                raise Clarify(repeat=True)
+            remaining = source[: match.start()] + " " + source[match.end() :]
+        props = parse_schedule(
+            correction or remaining,
+            created,
+            zone,
+            now,
+            next_week=next_week,
+            clock=clock,
+        )
+        if completion and "due" in props:
+            props.update(
+                series_id=str(uuid4()),
+                repeat="completion",
+                interval_days=count,
+                missed_policy="one",
+            )
+            props.setdefault("reminders", ["due"])
+            return props
+        if "T" not in str(props.get("due", "")):
+            day = date.fromisoformat(str(props.get("due", today)))
+            choices = tuple(
+                f"{day + timedelta(days=n)} {hour}:00"
+                for n in range(2)
+                for hour in ("09", "18")
+                if f"{day + timedelta(days=n)} {hour}:00"
+                >= now.astimezone(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M")
+            )
+            raise Clarify(
+                day,
+                prompt="Выберите начало серии или ответьте датой и временем.",
+                choices=choices,
+            )
+        if until_done:
+            props.update(
+                series_id=str(uuid4()), repeat="until_done", missed_policy="one"
+            )
+            return props
+        start = datetime.fromisoformat(str(props["due"]))
+        props.update(
+            series_id=str(uuid4()),
+            repeat="hourly",
+            interval_hours=count,
+            until=(start + timedelta(days=7)).isoformat(timespec="minutes"),
+        )
+        return props
     if calendar := calendar_start(normalize_text(text), today, correction):
         fields, remaining = calendar
         rule = str(fields["repeat"])
@@ -123,6 +184,16 @@ def series_hint(props: dict[str, object], due: date | None = None) -> str:
     days = strings(props, "weekdays")
     rule = ", ".join(DAY_NAMES[d] for d in days) if days else "ежедневно"
     rule = CALENDAR.get(str(props["repeat"]), rule)
+    if props["repeat"] == "until_done":
+        rule = "ежедневное напоминание до выполнения или отмены"
+        label = "Только одно открытое поручение"
+    if props["repeat"] == "completion":
+        rule = f"через {props['interval_days']} дн. после выполнения"
+        label = "Только одно открытое поручение"
+    if props["repeat"] == "hourly":
+        start = datetime.fromisoformat(str(props["due"]))
+        end = datetime.fromisoformat(str(props["until"]))
+        rule = f"каждые {props['interval_hours']} ч\nНачало · {start:%d.%m.%Y %H:%M}\nДо {end:%d.%m.%Y %H:%M} (не включая)"
     if props["repeat"] in CALENDAR:
         if props.get("missing_date"):
             rule += "\nЕсли даты нет · " + MISSING[str(props["missing_date"])]
@@ -134,7 +205,21 @@ def series_hint(props: dict[str, object], due: date | None = None) -> str:
             )
             if day := next(following, None):
                 rule += f"\nСледующая дата по правилу · {day:%d.%m.%Y}"
+    for beginning, until in pauses(props)[-2:]:
+        label += f"\nПауза · с {beginning:%d.%m.%Y %H:%M} до {until:%d.%m.%Y %H:%M}"
+    for key, entry in sorted(exception_map(props).items())[-4:]:
+        original = display_local(key)
+        if "skipped" in entry:
+            label += f"\n{original} · пропущен"
+        elif "moved" in entry:
+            label += f"\n{original} → {display_local(entry['moved'])}"
     return f"\n\nСерия · {rule}\n{label}"
+
+
+def display_local(key: str) -> str:
+    return datetime.fromisoformat(key).strftime(
+        "%d.%m.%Y %H:%M" if "T" in key else "%d.%m.%Y"
+    )
 
 
 def strings(props: dict[str, object], field: str) -> list[str]:
@@ -172,14 +257,24 @@ def exception_map(props: dict[str, object]) -> dict[str, dict[str, str]]:
             unclear.add(normalized(original))
         original = normalized(original)
         start = normalized(str(props["due"]))
-        if original < start or original[10:] != start[10:]:
+        if original < start or (
+            props["repeat"] not in ("hourly", "completion")
+            and original[10:] != start[10:]
+        ):
             raise ValueError("Inconsistent original occurrence")
         entry = result.setdefault(original, {})
         if (
             kind in entry
             or len(args) > 1
             or kind
-            not in ("completed", "cancelled", "snoozed", "snoozed_from", "moved")
+            not in (
+                "completed",
+                "cancelled",
+                "skipped",
+                "snoozed",
+                "snoozed_from",
+                "moved",
+            )
         ):
             raise ValueError("Invalid exception")
         if kind == "moved":
@@ -200,6 +295,46 @@ def exception_map(props: dict[str, object]) -> dict[str, dict[str, str]]:
     return result
 
 
+def completion_chain(
+    props: dict[str, object], changes: dict[str, dict[str, str]]
+) -> set[str]:
+    key = normalized(str(props["due"]))
+    chain = {key}
+    zone = ZoneInfo(str(props["timezone"]))
+    while "completed" in changes.get(key, {}):
+        finished = datetime.fromisoformat(changes[key]["completed"]).astimezone(zone)
+        following = finished.replace(tzinfo=None, microsecond=0) + timedelta(
+            days=int(str(props["interval_days"]))
+        )
+        key = normalized(following.isoformat())
+        if key in chain:
+            raise ValueError("Repeated completion")
+        chain.add(key)
+    if changes.keys() - chain:
+        raise ValueError("Unknown completion")
+    return chain
+
+
+def pauses(props: dict[str, object]) -> list[tuple[datetime, datetime]]:
+    result = []
+    for line in strings(props, "pauses"):
+        beginning, until = line.split()
+        start, end = datetime.fromisoformat(beginning), datetime.fromisoformat(until)
+        if start.tzinfo or end.tzinfo or start >= end:
+            raise ValueError("Invalid pause")
+        result.append((start, end))
+    return sorted(result)
+
+
+def paused(props: dict[str, object], day: date) -> bool:
+    local = (
+        day.replace(tzinfo=None)
+        if isinstance(day, datetime)
+        else datetime.combine(day, datetime.min.time())
+    )
+    return any(start <= local < end for start, end in pauses(props))
+
+
 def validate_series(props: dict[str, object]) -> None:
     if "series_id" not in props and "repeat" not in props:
         return
@@ -208,7 +343,8 @@ def validate_series(props: dict[str, object]) -> None:
     if (
         not props.get("due")
         or not props.get("timezone")
-        or props["repeat"] not in ("daily", "weekly", *CALENDAR)
+        or props["repeat"]
+        not in ("daily", "weekly", "hourly", "completion", "until_done", *CALENDAR)
         or (props["repeat"] == "weekly") != bool(days)
         or any(day not in DAYS for day in days)
         or ("missed_policy" in props and props["missed_policy"] not in POLICIES)
@@ -216,8 +352,32 @@ def validate_series(props: dict[str, object]) -> None:
         raise ValueError("Invalid series")
     if props["repeat"] in CALENDAR:
         validate_calendar(props)
-    exception_map(props)
+    if props["repeat"] == "hourly":
+        hours = props["interval_hours"]
+        start, end = str(props["due"]), str(props["until"])
+        validate_local(end, ZoneInfo(str(props["timezone"])))
+        if (
+            type(hours) is not int
+            or not 1 <= hours <= 999
+            or "T" not in start
+            or "T" not in end
+            or not timedelta()
+            < datetime.fromisoformat(end) - datetime.fromisoformat(start)
+            <= timedelta(days=7)
+        ):
+            raise ValueError("Invalid hourly series")
+    changes = exception_map(props)
+    if props["repeat"] == "completion":
+        count = props["interval_days"]
+        if (
+            type(count) is not int
+            or not 1 <= count <= 999
+            or props.get("missed_policy") != "one"
+        ):
+            raise ValueError("Invalid completion interval")
+        completion_chain(props, changes)
     periods(props)
+    pauses(props)
 
 
 DAY_NAMES = dict(zip(DAYS, ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"), strict=True))
@@ -225,6 +385,8 @@ DAY_NAMES = dict(zip(DAYS, ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "В�
 
 def series_choices(props: dict[str, object]) -> dict[str, str]:
     days = strings(props, "weekdays")
+    if props["repeat"] == "hourly":
+        return POLICIES.copy()
     choices = {**POLICIES, "daily": "Ежедневно"}
     for code, label in DAY_NAMES.items():
         choices[code] = f"Только {label}"
@@ -234,7 +396,7 @@ def series_choices(props: dict[str, object]) -> dict[str, str]:
 
 
 def edit_series(
-    props: dict[str, object], action: str, now: datetime
+    props: dict[str, object], action: str, through: date
 ) -> dict[str, object]:
     days = strings(props, "weekdays")
     changes: dict[str, object] = {}
@@ -250,11 +412,11 @@ def edit_series(
             else [action]
         )
     if "missed_policy" in props:
-        history = strings(props, "series_history").copy()
-        today = now.astimezone(ZoneInfo(str(props["timezone"]))).date()
-        if not history or not history[-1].startswith(f"{today} "):
-            rule = " ".join(days) if days else str(props["repeat"])
-            history.append(f"{today} {props['missed_policy']} {rule}")
+        history = []
+        for end, policy, rule in periods(props):
+            history.append(f"{min(through, end)} {policy} {rule}")
+            if end >= through:
+                break
         changes["series_history"] = history
     return changes
 
@@ -270,7 +432,7 @@ def periods(props: dict[str, object]) -> list[tuple[date, str, str]]:
             or policy not in POLICIES
             or not days
             or (
-                " ".join(days) not in ("daily", *CALENDAR)
+                " ".join(days) not in ("daily", "hourly", *CALENDAR)
                 and any(day not in DAYS for day in days)
             )
         ):
