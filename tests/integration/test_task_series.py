@@ -267,7 +267,7 @@ def test_snoozing_independent_series_signal_preserves_first_deadline(
     tmp_path: Path,
 ) -> None:
     app = monday(tmp_path)
-    card = app.message("/task Ежедневно в 09:00 отчёт, напомни в 08:30")
+    card = app.message("/task Ежедневно в 09:00 отчёт, напомни в 08:30 и в срок")
     app.click(card, "Накопить все")
     (early,) = app.tick("2026-10-05T05:30Z")
     app.click(early, "Отложить на час")

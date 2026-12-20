@@ -40,6 +40,7 @@ from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
 from second_brain.privacy import privacy_command
 from second_brain.recognition import Fast
+from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
 from second_brain.series import series_hint
 from second_brain.summary_pages import read_page
@@ -334,7 +335,8 @@ def create_dispatcher(
                 await show_view(bot, data)
             return
         if not re.fullmatch(
-            "(skip|act|exit|task|note|both|retry|page):[0-9a-f]{32}", data
+            "(skip|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
+            data,
         ):
             return
         prefix, value = query.data.split(":")
@@ -359,8 +361,13 @@ def create_dispatcher(
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             return
-        if prefix in ("act", "exit"):
-            await handle_action(bot, token, cancel=prefix == "exit")
+        if prefix in ("act", "mute", "exit"):
+            await handle_action(
+                bot,
+                token,
+                text="отключить" if prefix == "mute" else None,
+                cancel=prefix == "exit",
+            )
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             return
@@ -369,12 +376,19 @@ def create_dispatcher(
         except (psycopg.Error, OSError):
             await registration_failed(bot)
         if key:
+            category = None
+            if prefix.startswith("category"):
+                index = int(prefix[-1])
+                if index >= len(CATEGORIES):
+                    return
+                category = tuple(CATEGORIES)[index]
             await deliver(
                 bot,
                 key.message_id,
                 None,
                 token,
-                choice=None if prefix == "skip" else prefix,
+                correction=category,
+                choice=None if category or prefix == "skip" else prefix,
             )
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -446,7 +460,7 @@ def create_dispatcher(
         kind: DocumentKind, name: str, properties: dict[str, object]
     ) -> str:
         if kind == "task":
-            return f"Задача сохранена на сервере\n\n{schedule(properties).describe()}{series_hint(properties)}\n\n{name}"
+            return f"Задача сохранена на сервере\n\n{schedule(properties).describe(clock())}{series_hint(properties)}\n\n{name}"
         return f"Заметка сохранена на сервере\n{name}"
 
     async def deliver(
@@ -492,6 +506,14 @@ def create_dispatcher(
                         if outcome.intent
                         else [("skip", "Без срока")]
                     )
+                    if outcome.categories:
+                        options = [
+                            (
+                                f"category{tuple(CATEGORIES).index(label)}",
+                                label.capitalize(),
+                            )
+                            for label in outcome.categories
+                        ]
                     rows = [
                         [
                             InlineKeyboardButton(

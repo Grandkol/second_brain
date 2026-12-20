@@ -8,9 +8,19 @@ from psycopg.types.json import Jsonb
 
 from second_brain.dates import Clarify
 from second_brain.intent import local_intent
-from second_brain.preferences import initialize_preferences, read_preferences
+from second_brain.preferences import (
+    initialize_preferences,
+    read_preferences,
+    reminder_preferences,
+)
 from second_brain.privacy import initialize_privacy, privacy_mode, shareable
 from second_brain.recognition import Fast, Proposal, recognize
+from second_brain.reminder_rules import (
+    categories,
+    needs_hour,
+    requested_rules,
+    split_reminders,
+)
 from second_brain.reminders import initialize_queue, reconcile
 from second_brain.series import parse_task_schedule
 from second_brain.task_actions import initialize_actions
@@ -67,6 +77,7 @@ def initialize(database: str) -> None:
             CHECK (kind IN ('note', 'task')),
             ADD COLUMN IF NOT EXISTS zone text NOT NULL DEFAULT 'Europe/Moscow',
             ADD COLUMN IF NOT EXISTS plan jsonb,
+            ADD COLUMN IF NOT EXISTS category_plan jsonb,
             ADD COLUMN IF NOT EXISTS prompt uuid,
             ADD COLUMN IF NOT EXISTS prompt_text text,
             ADD COLUMN IF NOT EXISTS prompt_ids bigint[] NOT NULL DEFAULT '{}',
@@ -96,6 +107,7 @@ class Question(NamedTuple):
     token: UUID
     text: str
     intent: bool = False
+    categories: tuple[str, ...] = ()
 
 
 def prompt_key(
@@ -197,13 +209,19 @@ def choose_schedule(
     correction: str | None,
     proposal: Proposal | None,
 ) -> dict[str, object]:
-    properties = parse_task_schedule(pending, created, zone, now, correction)
+    main, requested = split_reminders(pending)
+    properties = parse_task_schedule(main, created, zone, now, correction)
     if not properties and proposal and proposal.when:
         if proposal.when == "unclear":
             raise Clarify()
         properties = parse_task_schedule(proposal.when, created, zone, now)
     if correction and not properties:
         raise Clarify()
+    if requested:
+        due = schedule(properties).due
+        if not due:
+            raise Clarify()
+        properties["reminders"] = requested_rules(requested, due, created, zone, now)
     return properties
 
 
@@ -228,7 +246,7 @@ def capture_message(
         resume = register_capture(db, key, payload)
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -249,6 +267,7 @@ def capture_message(
             source_name,
             private,
             reply_to,
+            category_plan,
         ) = row
         if token and (
             token != prompt or plan is not None or classify != (choice is not None)
@@ -301,12 +320,49 @@ def capture_message(
         properties: dict[str, object] = plan or {}
         if kind == "task" and plan is None:
             if token is None or correction is not None:
-                if prompt and token is None:
+                if prompt and token is None and category_plan is None:
                     return Question(prompt, prompt_text)
                 try:
-                    properties = choose_schedule(
+                    properties = category_plan or choose_schedule(
                         pending, created, zone, now, correction, proposal
                     )
+                    main, requested = split_reminders(pending)
+                    matches = categories(main)
+                    if "due" in properties and matches and not requested:
+                        category = matches[0]
+                        if len(matches) > 1:
+                            category = (
+                                (correction or "").strip().lower()
+                                if category_plan
+                                else ""
+                            )
+                            if category not in matches:
+                                question = Question(
+                                    prompt if category_plan else uuid4(),
+                                    lock + "Выберите категорию напоминаний",
+                                    categories=tuple(matches),
+                                )
+                                db.execute(
+                                    """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,
+                                    category_plan=%s,prompt_ids='{}' WHERE note_id=%s""",
+                                    (
+                                        question.token,
+                                        question.text,
+                                        Jsonb(properties),
+                                        document_id,
+                                    ),
+                                )
+                                return question
+                        defaults = reminder_preferences(
+                            db, key.bot_id, key.chat_id, created, key.message_id
+                        )
+                        exact = isinstance(schedule(properties).due, datetime)
+                        properties["reminders"] = [
+                            rule
+                            for rule in defaults[category]
+                            if exact or not needs_hour(rule)
+                        ]
+                    schedule(properties)
                     if proposal and "series_id" in properties:
                         notice += proposal.suggestion()
                 except Clarify as error:
@@ -323,7 +379,7 @@ def capture_message(
                     return question
             # Preserve the selected schedule across a crash between file and database commits.
             db.execute(
-                """UPDATE telegram_captures SET plan=%s,chosen_at=%s WHERE note_id=%s""",
+                """UPDATE telegram_captures SET plan=%s,category_plan=NULL,chosen_at=%s WHERE note_id=%s""",
                 (Jsonb(properties), now, document_id),
             )
         if private:
