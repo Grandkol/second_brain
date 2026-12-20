@@ -1,7 +1,8 @@
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -43,19 +44,35 @@ class Schedule:
 
     def signals(self) -> list[tuple[datetime, str]]:
         signals: dict[datetime, str] = {}
-        if self.snoozed_until:
-            signals[self.snoozed_until] = "snooze"
         for rule in self.reminders:
-            if rule not in ("due", "prior_digest", "digest"):
+            if rule.startswith("before "):
+                if isinstance(self.due, datetime):
+                    signals[
+                        self.due.astimezone(UTC)
+                        - timedelta(minutes=int(rule.split()[1]))
+                    ] = "separate"
+            elif rule.startswith("on_day "):
+                if self.due:
+                    moment = datetime.combine(
+                        self.due, time.fromisoformat(rule.split()[1])
+                    )
+                    signals[local_time(moment, ZoneInfo(self.zone)).astimezone(UTC)] = (
+                        "separate"
+                    )
+            elif rule not in ("due", "prior_digest", "digest"):
                 signals[datetime.fromisoformat(rule)] = "separate"
-        if self.snoozed_until and self.snoozed_from:
-            signals.pop(self.snoozed_from, None)
-        if (
-            isinstance(self.due, datetime)
-            and "due" in self.reminders
-            and (not self.snoozed_until or self.snoozed_from)
-        ):
-            signals[self.due.astimezone(UTC)] = "due"
+        at_due = (
+            self.due.astimezone(UTC)
+            if isinstance(self.due, datetime) and "due" in self.reminders
+            else None
+        )
+        if at_due:
+            signals[at_due] = "due"
+        if self.snoozed_until:
+            source = self.snoozed_from or at_due
+            if source:
+                signals.pop(source, None)
+            signals.setdefault(self.snoozed_until, "snooze")
         return sorted(signals.items())
 
     def describe(self, at: datetime | None = None, *, active: bool = True) -> str:
@@ -72,19 +89,23 @@ class Schedule:
         lines = [label]
         pending = [(t, k) for t, k in self.signals() if at is None or t >= at]
         if pending:
-            first, kind = pending[0]
-            if kind == "due":
-                lines.append("Напоминание в срок")
-            elif kind != "snooze":
-                lines.append(
-                    f"Напоминание · {first.astimezone(zone):%d.%m.%Y %H:%M}{suffix}"
-                )
-            if self.snoozed_until and (at is None or self.snoozed_until >= at):
-                lines.append(
-                    f"Повтор · {self.snoozed_until.astimezone(zone):%d.%m.%Y %H:%M}{suffix}"
-                )
-        elif "prior_digest" in self.reminders:
-            lines.append("В сводке накануне и в день срока")
+            for moment, kind in pending:
+                if kind == "due":
+                    lines.append("Напоминание в срок")
+                else:
+                    title = "Повтор" if kind == "snooze" else "Напоминание"
+                    lines.append(
+                        f"{title} · {moment.astimezone(zone):%d.%m.%Y %H:%M}{suffix}"
+                    )
+        days = []
+        if "prior_digest" in self.reminders:
+            days.append("накануне")
+        if "digest" in self.reminders:
+            days.append("в день срока")
+        if days:
+            lines.append("В сводке " + " и ".join(days))
+        elif pending:
+            return "\n".join(lines)
         elif self.due is None:
             return "Задача без срока и напоминаний"
         else:
@@ -113,12 +134,14 @@ def schedule(properties: dict[str, object]) -> Schedule:
     if not isinstance(reminders, list):
         raise TypeError("Invalid reminders")
     snooze = properties.get("snoozed_until")
-    return Schedule(
+    plan = Schedule(
         due,
         zone,
         tuple(
             str(item)
             if item in ("due", "prior_digest", "digest")
+            or re.fullmatch(r"on_day (?:[01]\d|2[0-3]):[0-5]\d", str(item))
+            or re.fullmatch(r"before [1-9]\d{0,8}", str(item))
             else utc_moment(item).isoformat()
             for item in reminders
         ),
@@ -127,6 +150,10 @@ def schedule(properties: dict[str, object]) -> Schedule:
         if snooze and properties.get("snoozed_from")
         else None,
     )
+    # Reject an invalid local reminder before accepting a new or edited file.
+    if any(rule.startswith(("on_day ", "before ")) for rule in plan.reminders):
+        plan.signals()
+    return plan
 
 
 @dataclass(frozen=True)
