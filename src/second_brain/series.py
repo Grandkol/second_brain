@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+from second_brain.personal_time import PersonalClock
 from second_brain.dates import DAY, HOUR, Clarify, local_time, parse_schedule
 
 DAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
@@ -30,6 +31,7 @@ def parse_task_schedule(
     correction: str | None = None,
     *,
     next_week: bool = False,
+    clock: PersonalClock = PersonalClock(),
 ) -> dict[str, object]:
     phrase = (correction or text).lower()
     repeat = r"\b(?:кажд\w+|еже\w+|раз в \w+|по (?:" + "|".join(WEEKDAY) + r"))\b"
@@ -37,7 +39,7 @@ def parse_task_schedule(
         original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
         phrase = re.sub(HOUR, "", re.sub(DAY, "", original)) + " " + phrase
     if not re.search(repeat, phrase):
-        return parse_schedule(phrase, created, zone, now, next_week=next_week)
+        return parse_schedule(phrase, created, zone, now, next_week=next_week, clock=clock)
     if correction:
         original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
         for pattern in (DAY, HOUR):
@@ -62,7 +64,7 @@ def parse_task_schedule(
         phrase = f"{today + timedelta(days=offset)} {phrase}"
     # The repeat rule already supplied its weekday(s) to the starting date.
     phrase = re.sub(r"\b(?:" + "|".join(WEEKDAY) + r")\b", "", phrase)
-    properties = parse_schedule(phrase, created, zone, now, next_week=next_week)
+    properties = parse_schedule(phrase, created, zone, now, next_week=next_week, clock=clock)
     properties.update(series_id=str(uuid4()), repeat="daily" if daily else "weekly")
     if days:
         properties["weekdays"] = days

@@ -3,6 +3,8 @@ from calendar import monthrange
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from second_brain.personal_time import PersonalClock, CLOCK, HOUR as HOUR, clock_time
+
 
 class Clarify(ValueError):
     def __init__(
@@ -80,8 +82,6 @@ WEEKDAY = rf"(?:в |во )?(?:(?:ближайш(?:ий|ую|ее)|следующ
 WEEK_EDGE = r"в (?:начале|конце) следующей недели"
 PERIOD = r"на следующей неделе|в выходные"
 NATURAL_DAY = rf"(?:{DAY}|\b(?:{MONTH_DAY}|{ORDINAL}|последний день месяца|{WEEK_EDGE}|{WEEKDAY}|{PERIOD})\b)"
-HOUR = r"\b\d{1,2}:\d{2}\b"
-CLOCK = rf"(?:{HOUR}|\bв \d{{1,2}}\b(?!:))"
 INTERVAL = r"\bчерез\s+(?:(\d{1,5}|два|две|один|одну)\s+)?(час(?:а|ов)?|минут[уы]?|недел[июь]|пол\s?часа|полтора часа)\b"
 VAGUE = r"\b(?:вечером|утром|днём|днем|ночью|позже|через|скоро|на днях|в \d{1,2}(?!:)|\d{1,2}[./]\d{1,2})\b"
 
@@ -165,11 +165,13 @@ def parse_when(
     default_day: date | None = None,
     *,
     next_week: bool = False,
+    clock: PersonalClock = PersonalClock(),
 ) -> date | None:
     today = created.astimezone(tz).date()
     text = re.sub(r"\bв (\d{1,2})\.(\d{2})\b(?!\.\d)", r"в \1:\2", text)
     days = re.findall(NATURAL_DAY, text)
-    times = re.findall(CLOCK, text)
+    without_dates = re.sub(NATURAL_DAY, "", text)
+    times = re.findall(CLOCK, without_dates)
     intervals = re.findall(INTERVAL, text)
     if len(days) + len(intervals) > 1:
         raise Clarify()
@@ -196,21 +198,17 @@ def parse_when(
             day = calendar_day(days[0], today, next_week=next_week)
         except (ValueError, OverflowError):
             raise Clarify(invalid_date=True) from None
-    remaining = re.sub(CLOCK, "", re.sub(NATURAL_DAY, "", text))
+    remaining = re.sub(CLOCK, "", without_dates)
     if len(times) > 1 or re.search(VAGUE, remaining) or re.search(r"\d:", remaining):
         raise Clarify(day)
     hour = None
     if times:
-        if day is None and not days:
-            raise Clarify()
         try:
-            hour = (
-                time(int(times[0][2:]))
-                if times[0].startswith("в ")
-                else time.fromisoformat(times[0].zfill(5))
-            )
+            hour = clock_time(times[0], clock)
         except ValueError:
             raise Clarify(day) from None
+        if day is None and not days:
+            day = today + timedelta(days=hour <= created.astimezone(tz).time())
     if period:
         raise Clarify(choices=period_options(days[0], today, hour))
     if days and re.fullmatch(ORDINAL, days[0]) and "месяца" not in days[0]:
@@ -223,12 +221,12 @@ def parse_when(
 
 
 def parse_schedule(
-    text: str, created: datetime, zone: str, now: datetime, *, next_week: bool = False
+    text: str, created: datetime, zone: str, now: datetime, *, next_week: bool = False,clock: PersonalClock = PersonalClock()
 ) -> dict[str, object]:
     tz = ZoneInfo(zone)
     main, *extra = re.split(r"\bнапомни(?:ть)?\b", text.lower())
     try:
-        due = parse_when(main, created, tz, next_week=next_week)
+        due = parse_when(main, created, tz, next_week=next_week,clock=clock)
         if due is None:
             if extra:
                 raise Clarify()
@@ -259,7 +257,7 @@ def parse_schedule(
             if "к пятнице" in re.findall(DAY, main):
                 rules.extend(("prior_digest", "digest"))
         for item in extra:
-            reminder = parse_when(item, created, tz, day, next_week=next_week)
+            reminder = parse_when(item, created, tz, day, next_week=next_week,clock=clock)
             if not isinstance(reminder, datetime):
                 raise Clarify(day)
             if reminder.astimezone(UTC) < now.astimezone(UTC):

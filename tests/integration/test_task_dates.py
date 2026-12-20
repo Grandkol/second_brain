@@ -71,7 +71,7 @@ def test_signal_after_midnight(
 @pytest.mark.parametrize(
     ("phrase", "zone", "warning"),
     [
-        ("Завтра вечером", "Europe/Moscow", "06.10.2026"),
+        ("Завтра ночью", "Europe/Moscow", "06.10.2026"),
         ("Завтра в 15:00 или 16:00", "Europe/Moscow", "06.10.2026"),
         ("Сегодня в 14:00", "Europe/Moscow", "прош"),
         ("2027-03-28 в 02:30", "Europe/Berlin", "28.03.2027"),
@@ -102,7 +102,7 @@ def test_clarify_after_restart_only_owner_can_skip(
 def test_reply_keeps_task_and_original_zone(tmp_path: Path) -> None:
 
     app = Scenario(tmp_path)
-    question = app.message("/task Завтра вечером перезвонить")
+    question = app.message("/task Завтра ночью перезвонить")
     app.zone = "Europe/Berlin"
     app.restart()
     correction = incoming(
@@ -111,7 +111,7 @@ def test_reply_keeps_task_and_original_zone(tmp_path: Path) -> None:
         reply_to_message=incoming(message_id=101).message,
     )
     app.feed(correction)
-    assert app.read()["body"] == "Завтра вечером перезвонить"
+    assert app.read()["body"] == "Завтра ночью перезвонить"
     assert app.read()["timezone"] == "Europe/Moscow"
     app.feed(correction)
     app.click(question, "Без срока")

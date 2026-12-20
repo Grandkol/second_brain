@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
+from second_brain.personal_time import PersonalClock
 from second_brain.dates import Clarify
 from second_brain.intent import local_intent
 from second_brain.preferences import initialize_preferences, read_preferences
@@ -67,6 +68,7 @@ def initialize(database: str) -> None:
             CHECK (kind IN ('note', 'task')),
             ADD COLUMN IF NOT EXISTS zone text NOT NULL DEFAULT 'Europe/Moscow',
             ADD COLUMN IF NOT EXISTS plan jsonb,
+            ADD COLUMN IF NOT EXISTS personal_clock jsonb NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS next_week boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS prompt uuid,
             ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}',
@@ -170,7 +172,7 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
     resume = True
     if payload is not None:
         current = read_preferences(
-            db, key.bot_id, key.chat_id, payload.zone, payload.created
+            db, key.bot_id, key.chat_id, payload.zone, payload.created, key.message_id
         )
         payload = payload._replace(zone=current.zone)
         # Commit the original payload before any file operation.
@@ -179,11 +181,11 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
             inserted = db.execute(
                 """
                 INSERT INTO telegram_captures
-                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week, personal_clock)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
                 """,
-                (*key, uuid4(), *payload, enabled or once, current.next_week),
+                (*key, uuid4(), *payload, enabled or once, current.next_week,Jsonb(current.clock._asdict())),
             )
             resume = inserted.rowcount == 0
             if once and not resume:
@@ -203,9 +205,10 @@ def choose_schedule(
     proposal: Proposal | None,
     *,
     next_week: bool = False,
+    clock: PersonalClock = PersonalClock(),
 ) -> dict[str, object]:
     properties = parse_task_schedule(
-        pending, created, zone, now, correction, next_week=next_week
+        pending, created, zone, now, correction, next_week=next_week, clock=clock
     )
     if not properties and proposal and proposal.when:
         if proposal.when == "unclear":
@@ -237,7 +240,7 @@ def capture_message(
         resume = register_capture(db, key, payload)
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,next_week,day_options FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,next_week,day_options,personal_clock FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -260,7 +263,9 @@ def capture_message(
             reply_to,
             next_week,
             options,
+            personal_clock,
         ) = row
+        clock = PersonalClock(**personal_clock)
         if token and choice and choice.startswith("day"):
             index = int(choice[3:])
             if not 0 <= index < len(options):
@@ -327,7 +332,7 @@ def capture_message(
                         now,
                         correction,
                         proposal,
-                        next_week=next_week,
+                        next_week=next_week, clock=clock,
                     )
                     if proposal and "series_id" in properties:
                         notice += proposal.suggestion()
