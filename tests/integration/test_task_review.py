@@ -290,3 +290,91 @@ def test_moved_signal_preview_asks_for_new_deadline(tmp_path: Path) -> None:
     reply(app, "завтра в 15, напомни в 25:00")
     reply(app, "в 11:00")
     assert "Ответьте новым сроком" in app.messages[-1].text
+
+
+def test_incompatible_deadline_then_time_preserves_event(tmp_path: Path) -> None:
+    app = monday(tmp_path)
+    app.click(app.message("/task Завтра с 14 до 16 концерт"), "Выбрать дату")
+    reply(app, "к пятнице в 17")
+    assert "Уточните" in app.messages[-1].text
+    app.restart()
+    reply(app, "в 18")
+    preview = app.messages[-1]
+    assert "09.10.2026 18:00–20:00" in preview.text
+    app.click(preview, "Применить")
+    assert app.read()["event_end"] == "2026-10-09T20:00"
+    assert "due_kind" not in app.read()
+
+
+def test_preview_hour_correction_preserves_requested_advance(tmp_path: Path) -> None:
+    app = monday(tmp_path)
+    app.click(app.message("/task Позвонить в 17"), "Выбрать дату")
+    reply(app, "завтра в 15, напомни за час")
+    app.restart()
+    reply(app, "в 18")
+    preview = app.messages[-1]
+    assert "Напоминание · 06.10.2026 17:00" in preview.text
+    app.click(preview, "Применить")
+    assert app.read()["due"] == "2026-10-06T18:00"
+    assert app.read()["reminders"] == ["before 60"]
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [
+        ("Завтра в 5 упаковать вещи", "2026-10-06T17:00"),
+        ("Купить до 5 литров молока", None),
+    ],
+    ids=["pack-verb", "litres"],
+)
+def test_quantity_requires_a_unit_noun(
+    tmp_path: Path, phrase: str, expected: str | None
+) -> None:
+    app = monday(tmp_path)
+    app.message("/task " + phrase)
+    assert app.read().get("due") == expected
+
+
+@pytest.mark.parametrize("decision", ["keep", "exit", "menu-exit", "stale", "confirm"])
+def test_future_rule_from_overlap_remains_bound_to_both_events(
+    tmp_path: Path, decision: str
+) -> None:
+    app = monday(tmp_path)
+    app.click(app.message("/task Читать каждый день с 14 до 16"), "Накопить все")
+    notice = app.message("/task Завтра с 15 до 17 концерт", 3)
+    app.click(notice, "Перенести")
+    app.click(app.messages[-1], "Событие 1")
+    scope = app.messages[-1]
+    app.click(scope, "Этот и последующие")
+    if decision == "menu-exit":
+        menu = app.messages[-1]
+        files = {p: p.read_bytes() for p in (tmp_path / "Inbox").glob("*.md")}
+        app.click(menu, "Выйти")
+        assert "устарел" not in app.messages[-1].text
+        app.click(menu, "Только Пт")
+        assert "Подтвердить" not in str(app.messages[-1].reply_markup)
+        assert all(p.read_bytes() == original for p, original in files.items())
+        return
+    app.click(app.messages[-1], "Только Пт")
+    preview = app.messages[-1]
+    app.restart()
+    if decision == "keep":
+        app.click(scope, "Оставить оба")
+        assert "Оба события" in app.messages[-1].text
+    elif decision == "exit":
+        app.click(preview, "Выйти")
+        assert "устарел" not in app.messages[-1].text
+    elif decision == "stale":
+        peer = next(
+            p for p in (tmp_path / "Inbox").glob("*.md") if "концерт" in p.read_text()
+        )
+        peer.write_text(peer.read_text().replace("концерт", "хор"))
+    files = {p: p.read_bytes() for p in (tmp_path / "Inbox").glob("*.md")}
+    app.click(preview, "Подтвердить")
+    if decision == "confirm":
+        assert (
+            'repeat: "weekly"'
+            in next(p for p in files if "Читать" in p.read_text()).read_text()
+        )
+    else:
+        assert all(p.read_bytes() == original for p, original in files.items())

@@ -211,6 +211,7 @@ def move_event(task: Task, changes: dict[str, object]) -> None:
 
 class MoveContext(TypedDict, total=False):
     requested: str
+    reminders: list[str]
     event: str
     deadline: bool
     items: list[str]
@@ -263,7 +264,9 @@ def date_prompt(
             if "due" not in props:
                 raise Clarify()
             move_event(task, props)
-            if task.schedule.deadline or context.get("deadline"):
+            if task.schedule.deadline or (
+                context.get("deadline") and "event_end" not in props
+            ):
                 props["due_kind"] = "deadline"
             selected = str(props["due"])
             due = schedule(props).due
@@ -279,6 +282,8 @@ def date_prompt(
                     next_week=next_week,
                     clock=clock,
                 )
+            elif "reminders" in context:
+                props["reminders"] = context["reminders"]
             elif "reminders" in task.properties:
                 props["reminders"] = list(task.schedule.reminders)
             elif props.get("due_kind") == "deadline" and not task.schedule.deadline:
@@ -301,10 +306,14 @@ def date_prompt(
             )
         except Clarify as error:
             selected = None
+            retained = context.get("reminders")
             context = {
                 "requested": requested,
-                "deadline": bool(context.get("deadline") or has_deadline(value)),
+                "deadline": not task.schedule.event_end
+                and bool(context.get("deadline") or has_deadline(value)),
             }
+            if retained is not None:
+                context["reminders"] = retained
             if isinstance(error, ReminderQuestion):
                 context["items"] = error.items
                 context["index"] = error.index
@@ -398,7 +407,11 @@ def finish_action(
     with db.transaction():
         remember(db, (bot_id, owner_id, saved.id), saved, local_edit=True)
         reconcile(db, bot_id, owner_id, saved, now)
-        db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
+        db.execute(
+            """UPDATE task_actions SET finished=true
+            WHERE token=%s OR decision=(SELECT decision FROM task_actions WHERE token=%s)""",
+            (token, token),
+        )
     return saved
 
 
@@ -512,6 +525,16 @@ def apply_action(
             return None
         finished, clicked, target, zone = state
         if decision:
+            if cancel and not clicked:
+                closed = db.execute(
+                    """UPDATE task_actions SET finished=true
+                    WHERE decision=%s AND NOT finished AND clicked IS NULL
+                    AND EXISTS (SELECT 1 FROM task_actions WHERE decision=%s
+                        AND NOT finished AND (token=%s OR panel=%s))""",
+                    (decision, decision, token, token),
+                )
+                if closed.rowcount:
+                    return EventNotice("Оба события оставлены без изменений.")
             if finished:
                 return EventNotice("Выбор устарел. Откройте /tasks.")
             pair = {
@@ -717,13 +740,26 @@ def apply_action(
                 ]
             with db.transaction():
                 db.execute(
-                    "UPDATE task_actions SET finished=true WHERE token=%s", (token,)
+                    """UPDATE task_actions SET finished=true WHERE token=%s
+                    OR (decision=%s AND action <> 'keep')""",
+                    (token, decision),
                 )
                 markup = action_buttons(
                     db, bot_id, owner_id, task, choices, panel=token
                 )
+                if decision:
+                    db.execute(
+                        """UPDATE task_actions SET decision=%s,peer_id=%s,peer_version=%s,
+                        peer_occurrence=%s WHERE panel=%s""",
+                        (decision, peer_id, peer_version, peer_occurrence, token),
+                    )
             return DatePrompt(token, description, markup)
         if action == "choose" or (text is not None and action != "reminders"):
+            context: MoveContext | None = move_plan if action == "prompt" else None
+            if action == "apply" and move_plan:
+                context = {"deadline": move_plan.get("due_kind") == "deadline"}
+                if "reminders" in move_plan:
+                    context["reminders"] = move_plan["reminders"]
             return date_prompt(
                 db,
                 bot_id,
@@ -737,7 +773,7 @@ def apply_action(
                 sent,
                 PersonalClock(**personal_clock) if personal_clock else None,
                 bool(next_week),
-                move_plan if action == "prompt" else None,
+                context,
             )
         if action == "prompt":
             return task
