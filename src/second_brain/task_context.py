@@ -123,7 +123,13 @@ def matches(task: Task, name: str) -> bool:
     words = re.findall(r"\w+", task.text.lower().replace("ё", "е"))
     terms = re.findall(r"\w+", name)
     return bool(terms) and all(
-        word in words or (len(word) > 3 and word.endswith("е") and word[:-1] in words)
+        word in words
+        or (len(word) > 3 and word.endswith("е") and word[:-1] in words)
+        or (
+            len(word) > 3
+            and word.endswith(("у", "ю"))
+            and word[:-1] + ("а" if word.endswith("у") else "я") in words
+        )
         for word in terms
     )
 

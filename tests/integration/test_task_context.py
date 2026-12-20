@@ -267,3 +267,15 @@ def test_followup_refers_to_last_discussed_task_not_unrelated_capture(
     assert "Читать" in reply.text and "Позвонить" not in reply.text
     app.message("Перенеси всё невыполненное на завтра", 6)
     assert "Уточните" in app.message("Лучше в 18", 7).text
+
+
+def test_named_move_after_lost_context_preserves_event_duration(tmp_path: Path) -> None:
+    app = monday(tmp_path)
+    app.message("/task Встреча с 14 до 16")
+    app.message("/note Рабочий план", 3)
+    assert "Уточните" in app.message("Лучше в 17", 4).text
+    preview = app.message("Перенеси встречу на завтра в 17", 5)
+    assert "05.10.2026 14:00–16:00" in preview.text
+    assert "06.10.2026 17:00–19:00" in preview.text
+    app.click(preview, "Подтвердить")
+    assert "06.10.2026 17:00–19:00" in app.message("/tasks").text
