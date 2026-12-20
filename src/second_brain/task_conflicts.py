@@ -28,6 +28,8 @@ LINKED = {
     "status",
     "completed_at",
     "due",
+    "due_kind",
+    "event_end",
     "timezone",
     "reminders",
     "snoozed_until",

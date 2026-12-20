@@ -100,6 +100,33 @@ def views(tasks: list[Task], now: datetime) -> dict[str, list[Task]]:
     return result
 
 
+def deadline_label(task: Task, now: datetime, label: str) -> str:
+    due = local_due(task, now)
+    if not task.schedule.deadline or not due:
+        return label
+    if isinstance(due, datetime):
+        delta = due.astimezone(UTC) - now.astimezone(UTC)
+        hours, minutes = divmod(int(abs(delta).total_seconds()) // 60, 60)
+        amount = f"{hours} ч {minutes} мин" if hours else f"{minutes} мин"
+        if delta and not (hours or minutes):
+            amount = "менее минуты"
+        status = ("просрочено на " if delta.days < 0 else "осталось ") + amount
+    else:
+        days = (due - now.date()).days
+        n = abs(days)
+        unit = "дней"
+        if not 11 <= n % 100 <= 14:
+            if n % 10 == 1:
+                unit = "день"
+            elif n % 10 in (2, 3, 4):
+                unit = "дня"
+        prefix = (
+            "просрочено на" if days < 0 else "остался" if unit == "день" else "осталось"
+        )
+        status = f"{prefix} {n} {unit}" if days else "сегодня"
+    return f"Крайний срок · {label} · {status}"
+
+
 def line(task: Task, now: datetime) -> str:
     due = local_due(task, now)
     label = "без срока"
@@ -107,6 +134,11 @@ def line(task: Task, now: datetime) -> str:
         label = f"{due:%d.%m.%Y %H:%M}"
     elif due:
         label = f"{due:%d.%m.%Y}"
+    label = (
+        task.schedule.event_label()
+        if task.schedule.event_end
+        else deadline_label(task, now, label)
+    )
     if task.occurrence and not task.properties.get("missed_policy"):
         label += " · Настройка серии не завершена"
     return f"{label} · {' '.join(task.text.split())[:180]}"
@@ -121,6 +153,11 @@ def telegram_entry(
         label = due.strftime("%H:%M" if today else "%d.%m.%Y %H:%M")
     elif due:
         label = "Без времени" if today else due.strftime("%d.%m.%Y")
+    label = (
+        task.schedule.event_label()
+        if task.schedule.event_end
+        else deadline_label(task, now, label)
+    )
     if task.occurrence and not task.properties.get("missed_policy"):
         label += " · Настройка серии не завершена"
     body = " ".join(task.text.split())

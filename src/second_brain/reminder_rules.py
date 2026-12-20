@@ -19,6 +19,9 @@ def relative_rule(part: str) -> str | None:
         return labels[part]
     if re.fullmatch(r"в день срока в (?:[01]\d|2[0-3]):[0-5]\d", part):
         return "on_day " + part[-5:]
+    if days := re.fullmatch(r"за ([1-9]\d{0,3}|два|три) (?:день|дня|дней)", part):
+        n = {"два": "2", "три": "3"}.get(days[1], days[1])
+        return "prior_digest" if n == "1" else f"days_before {n}"
     advance = re.fullmatch(
         r"за\s+(?:(\d{1,5}|два|две|три|один|одну)\s+)?(час(?:а|ов)?|минут[уы]?|сутки)",
         part,
@@ -97,6 +100,7 @@ CATEGORIES = {
 MEETING = ["before 1440", "before 60", "due"]
 TRAVEL = ["before 1440", "before 180"]
 DEFAULTS = {
+    "крайний срок": ["prior_digest", "digest", "due"],
     "встреча": MEETING,
     "врач": MEETING,
     "поездка": TRAVEL,

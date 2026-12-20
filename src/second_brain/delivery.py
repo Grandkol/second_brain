@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from second_brain.dates import Clarify, with_known_part
+from second_brain.dates import Clarify, has_deadline, with_known_part
 from second_brain.intent import local_intent
 from second_brain.personal_time import DEFAULT_CLOCK, PersonalClock
 from second_brain.preferences import (
@@ -239,6 +239,13 @@ def choose_schedule(
         if proposal.when == "unclear":
             raise Clarify()
         properties = parse_task_schedule(proposal.when, created, zone, now)
+    if (
+        correction
+        and "due" in properties
+        and "event_end" not in properties
+        and has_deadline(main)
+    ):
+        properties["due_kind"] = "deadline"
     if correction and not properties:
         raise Clarify()
     if requested:
@@ -388,7 +395,11 @@ def capture_message(
                         clock=clock,
                     )
                     main, requested = split_reminders(pending)
-                    matches = categories(main)
+                    matches = (
+                        ["крайний срок"]
+                        if properties.get("due_kind") == "deadline"
+                        else categories(main)
+                    )
                     if "due" in properties and matches and not requested:
                         category = matches[0]
                         if len(matches) > 1:

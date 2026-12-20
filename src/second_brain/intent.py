@@ -1,6 +1,6 @@
 import re
 
-from second_brain.dates import INTERVAL, NATURAL_DAY
+from second_brain.dates import EVENT, INTERVAL, NATURAL_DAY, has_deadline
 from second_brain.personal_time import CLOCK, normalized
 from second_brain.vault import DocumentKind
 
@@ -19,6 +19,12 @@ def local_intent(text: str) -> DocumentKind | None:
     ):
         return None
     if re.match(r"(?:нужно|надо|напомни|задача)\b", words) or re.match(ACTION, words):
+        return "task"
+    if (
+        has_deadline(words)
+        or re.search(EVENT, words)
+        or (re.search(WHEN, words) and re.search(r"\bвстреча\b", words))
+    ):
         return "task"
     if re.search(WHEN, words):
         return (

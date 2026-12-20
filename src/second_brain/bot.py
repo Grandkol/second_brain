@@ -38,6 +38,7 @@ from second_brain.delivery import (
 )
 from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
+from second_brain.event_choices import EventNotice, MovedEvent, event_notices
 from second_brain.notifications import heading
 from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
@@ -426,7 +427,11 @@ def create_dispatcher(
             )
             if result is None:
                 return False
-            if isinstance(result, DatePrompt):
+            if isinstance(result, EventNotice):
+                await bot.send_message(
+                    owner_id, result.text, reply_markup=result.markup
+                )
+            elif isinstance(result, DatePrompt):
                 reply = await bot.send_message(
                     owner_id, result.text, reply_markup=result.markup
                 )
@@ -437,13 +442,22 @@ def create_dispatcher(
                     reply.message_id,
                 )
             else:
-                markup = await asyncio.to_thread(
-                    card_buttons, database, bot.id, owner_id, result
+                cards = (
+                    [result.task, result.peer]
+                    if isinstance(result, MovedEvent)
+                    else [result]
                 )
-                card = result.card(now)
-                await bot.send_message(
-                    owner_id, card, entities=heading(card), reply_markup=markup
-                )
+                for task_card in cards:
+                    if task_card:
+                        markup = await asyncio.to_thread(
+                            card_buttons, database, bot.id, owner_id, task_card
+                        )
+                        card = task_card.card(now)
+                        await bot.send_message(
+                            owner_id, card, entities=heading(card), reply_markup=markup
+                        )
+                if isinstance(result, MovedEvent):
+                    await warn_overlaps(bot, result.task.id)
         except psycopg.Error:
             await registration_failed(bot)
         except (InvalidTask, OSError):
@@ -624,7 +638,15 @@ def create_dispatcher(
             await bot.send_message(
                 owner_id, answer, entities=heading(answer), reply_markup=markup
             )
+            if kind == "task" and properties.get("event_end"):
+                await warn_overlaps(bot, document_id)
         await asyncio.to_thread(mark_answered, database, document_id)
+
+    async def warn_overlaps(bot: Bot, document_id: UUID) -> None:
+        assert database is not None
+        session = TaskSession(database, vault, bot.id, owner_id)
+        for overlap in await asyncio.to_thread(event_notices, session, {document_id}):
+            await bot.send_message(owner_id, overlap.text, reply_markup=overlap.markup)
 
     async def registration_failed(bot: Bot) -> Never:
         with suppress(TelegramAPIError, OSError):

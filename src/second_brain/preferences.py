@@ -188,6 +188,8 @@ def reminder_settings(
     current = reminder_preferences(db, bot_id, owner_id, sent, message_id)
 
     def label(rule: str) -> str:
+        if rule.startswith("days_before "):
+            return f"за {rule.split()[1]} дн."
         if rule.startswith("before "):
             return f"за {rule.split()[1]} мин"
         if rule.startswith("on_day "):
