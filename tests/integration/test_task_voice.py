@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
@@ -268,6 +269,7 @@ def test_control_signal_arrives_during_recognition_and_bad_hour_needs_correction
 def test_recheck_source_after_failure_and_keep_unknown_replies_local(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.DEBUG)
     vault = tmp_path / "server"
     vault.mkdir()
     phrase = "Материал"
@@ -298,8 +300,9 @@ def test_recheck_source_after_failure_and_keep_unknown_replies_local(
         speak(app, 4, reply_to_message=incoming(message_id=3).message)
         assert not fast.calls and len(list(vault.rglob("*.md"))) == 4
         assert all("private: true" in p.read_text() for p in vault.rglob("*.md"))
+        fast.on_retry = lambda: None
         speak(app, 5)
-        assert fast.calls == [phrase]
+        assert fast.requests == [(phrase, app.sent, "Europe/Moscow")] * 2
         assert phrase not in caplog.text and AUDIO.decode() not in caplog.text
 
 
