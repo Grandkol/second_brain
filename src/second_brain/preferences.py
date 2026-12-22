@@ -20,6 +20,13 @@ class Preferences(NamedTuple):
 
 def initialize_preferences(db: psycopg.Connection[tuple[object, ...]]) -> None:
     db.execute("""
+        CREATE TABLE IF NOT EXISTS voice_preferences (
+            bot_id bigint NOT NULL, owner_id bigint NOT NULL, message_id bigint NOT NULL,
+            sent timestamptz NOT NULL, retention text NOT NULL,
+            PRIMARY KEY(bot_id,owner_id,message_id)
+        )
+    """)
+    db.execute("""
         CREATE TABLE IF NOT EXISTS reminder_preferences (
             bot_id bigint NOT NULL, owner_id bigint NOT NULL, message_id bigint NOT NULL,
             sent timestamptz NOT NULL, category text NOT NULL, rules text[] NOT NULL,
@@ -79,6 +86,19 @@ def settings(
     fields = text.split()
     hint = "Изменить время · /settings 10:00"
     with psycopg.connect(database) as db:
+        if fields[1:2] == ["голос"]:
+            options = ("заметки", "всегда", "никогда")
+            if len(fields) == 3 and fields[2].lower() in options:
+                db.execute(
+                    """INSERT INTO voice_preferences VALUES (%s,%s,%s,%s,%s)
+                  ON CONFLICT DO NOTHING""",
+                    (bot_id, owner_id, message_id, sent, fields[2].lower()),
+                )
+            retention = voice_retention(db, bot_id, owner_id, sent, message_id)
+            return (
+                f"Сохранять оригиналы · {retention}\nДля новых сообщений · /settings голос "
+                + " | ".join(options)
+            )
         if fields[1:2] == ["напоминания"]:
             return reminder_settings(
                 db, bot_id, owner_id, message_id, sent, " ".join(fields[2:]).lower()
@@ -124,7 +144,7 @@ def settings(
         current = read_preferences(db, bot_id, owner_id, zone)
     label = "Москва" if current.zone == DEFAULT_ZONE else current.zone
     rule = "на следующей календарной неделе" if current.next_week else "вторая по счёту"
-    return f"Ежедневная сводка\n\n{current.digest_time:%H:%M} {label}\n\n{hint}\nСменить пояс · /settings ЧЧ:ММ пояс\nНастроить напоминания · /settings напоминания\n\n«В следующую пятницу» · {rule}\n/settings неделя — на следующей неделе\n/settings вторая — через неделю после ближайшей\n\n{current.clock.describe()}"
+    return f"Ежедневная сводка\n\n{current.digest_time:%H:%M} {label}\n\n{hint}\nСменить пояс · /settings ЧЧ:ММ пояс\nНастроить напоминания · /settings напоминания\nОригиналы голоса · /settings голос\n\n«В следующую пятницу» · {rule}\n/settings неделя — на следующей неделе\n/settings вторая — через неделю после ближайшей\n\n{current.clock.describe()}"
 
 
 def reminder_preferences(
@@ -204,3 +224,18 @@ def reminder_settings(
             key.capitalize() + " · " + (", ".join(map(label, items)) or "отключены")
         )
     return "\n".join([*lines, "", hint])
+
+
+def voice_retention(
+    db: psycopg.Connection[tuple[object, ...]],
+    bot_id: int,
+    owner_id: int,
+    sent: datetime,
+    message_id: int,
+) -> str:
+    row = db.execute(
+        """SELECT retention FROM voice_preferences WHERE bot_id=%s AND owner_id=%s AND (sent,message_id)<=(%s,%s)
+    ORDER BY sent DESC,message_id DESC LIMIT 1""",
+        (bot_id, owner_id, sent, message_id),
+    ).fetchone()
+    return str(row[0]) if row else "заметки"

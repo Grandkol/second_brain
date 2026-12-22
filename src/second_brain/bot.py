@@ -55,7 +55,9 @@ from second_brain.task_actions import (
     pending_actions,
     remember_prompt,
 )
+from second_brain.task_batches import BatchReceipt
 from second_brain.task_conflicts import repeat_choice
+from second_brain.task_context import context_request
 from second_brain.task_lists import (
     OPEN,
     VIEWS,
@@ -76,6 +78,19 @@ from second_brain.tasks import (
 )
 from second_brain.telegram_menu import PROMPTS, menu, prompted_kind, register_commands
 from second_brain.vault import AmbiguousNote, DocumentKind, WriteFailure, save_document
+from second_brain.voice import (
+    Speech,
+    attempt,
+    can_display,
+    configured_speech,
+    finish_reply,
+    interrupted_voice,
+    register,
+    retry_prompt,
+    voice_prompt,
+    warn,
+)
+from second_brain.voice_corrections import spoken_correction
 
 NON_TEXT_INPUT = {
     ContentType.ANIMATION,
@@ -114,9 +129,12 @@ def create_dispatcher(
     clock: Clock = utc_now,
     zone: str = DEFAULT_ZONE,
     fast: Fast | None = None,
+    speech: Speech | None = None,
 ) -> Dispatcher:
     if database is not None:
         initialize(database)
+    if speech:
+        speech.validate(vault)
     dispatcher = Dispatcher(disable_fsm=True)
 
     @dispatcher.message()
@@ -128,6 +146,35 @@ def create_dispatcher(
             or message.from_user.id != owner_id
             or message.sender_chat is not None
         ):
+            return
+        if (
+            database
+            and speech
+            and message.voice
+            and not (message.forward_origin or message.forward_date)
+        ):
+            key = MessageKey(bot.id, owner_id, message.message_id)
+            prompted = prompted_kind(message, bot.id)
+            payload = Capture(
+                message.date,
+                "",
+                prompted or "note",
+                zone,
+                prompted is None,
+                message.reply_to_message.message_id
+                if message.reply_to_message
+                else -1
+                if message.external_reply
+                else None,
+            )
+            try:
+                registered = await asyncio.to_thread(
+                    register, database, vault, key, payload, message.voice.file_id
+                )
+            except (psycopg.Error, OSError):
+                await registration_failed(bot)
+            if registered:
+                await listen(bot, key.message_id)
             return
         if (
             message.forward_origin
@@ -224,6 +271,7 @@ def create_dispatcher(
                     bot.id,
                     owner_id,
                     message.reply_to_message.message_id,
+                    text_id=message.message_id,
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
@@ -249,6 +297,13 @@ def create_dispatcher(
                 else "Пришлите текст заметки отдельно или после /note."
             )
             return
+        if (
+            database
+            and not command
+            and not prompted
+            and await handle_context(bot, message.message_id, message.date, text)
+        ):
+            return
         await deliver(
             bot,
             message.message_id,
@@ -263,6 +318,44 @@ def create_dispatcher(
                 else None,
             ),
         )
+
+    async def handle_context(
+        bot: Bot,
+        message_id: int,
+        sent: datetime,
+        text: str = "",
+        callback: str = "",
+        *,
+        voice: bool = False,
+    ) -> bool:
+        assert database
+        try:
+            result = await asyncio.to_thread(
+                context_request,
+                TaskSession(database, vault, bot.id, owner_id),
+                clock(),
+                zone,
+                text=text,
+                message_id=message_id,
+                sent=sent,
+                voice=voice,
+                callback=callback,
+            )
+        except psycopg.Error:
+            await registration_failed(bot)
+        except (ValueError, OSError, OverflowError):
+            await bot.send_message(
+                owner_id, "Проверьте срок и актуальные версии задач в /tasks."
+            )
+            return True
+        if not result:
+            return False
+        await send_pages(
+            bot, result.text, result.markup.inline_keyboard if result.markup else None
+        )
+        if result.events:
+            await warn_overlaps(bot, *result.events)
+        return True
 
     async def show_view(bot: Bot, text: str) -> None:
         assert database is not None
@@ -309,6 +402,133 @@ def create_dispatcher(
             else:
                 await bot.send_message(owner_id, "Активная задача не найдена.")
 
+    async def listen(bot: Bot, request: int | UUID) -> None:
+        assert database and speech
+        await asyncio.to_thread(speech.clean, database, bot.id, owner_id, clock())
+        job = await asyncio.to_thread(
+            attempt, database, bot.id, owner_id, request, clock()
+        )
+        if not job:
+            if isinstance(request, UUID):
+                await bot.send_message(
+                    owner_id, "Повтор уже выполнен или срок хранения истёк."
+                )
+            return
+        if isinstance(job, UUID):
+            await retry_prompt(bot, database, owner_id, job)
+            return
+        message_id, identifier = job.message_id, job.identifier
+        transcript = None
+        if job.needs_transcript:
+
+            async def finish() -> None:
+                await asyncio.to_thread(finish_reply, database, identifier)
+                await asyncio.to_thread(
+                    speech.clean, database, bot.id, owner_id, clock()
+                )
+
+            reply = None
+            if job.classify and job.reply_to is not None:
+                reply = await asyncio.to_thread(
+                    voice_prompt, database, bot.id, owner_id, job.reply_to, identifier
+                )
+                if reply and reply.token is None:
+                    await finish()
+                    await bot.send_message(
+                        owner_id,
+                        "Этот запрос уже закрыт или недоступен в текущем режиме. Ответьте на актуальный вопрос бота.",
+                    )
+                    return
+            if not reply or not reply.resend:
+                try:
+                    transcript = await speech.recognize(
+                        bot, job.file_id, identifier, database, clock
+                    )
+                    if transcript is None:
+                        await asyncio.to_thread(
+                            speech.clean, database, bot.id, owner_id, clock()
+                        )
+                        await bot.send_message(owner_id, "Срок хранения истёк.")
+                        return
+                except Exception:  # noqa: BLE001 - decoder and Telegram errors can disclose audio or tokens
+                    await warn(
+                        bot, database, MessageKey(bot.id, owner_id, message_id), clock()
+                    )
+                    return
+            if not await asyncio.to_thread(can_display, database, identifier, clock()):
+                await asyncio.to_thread(
+                    speech.clean, database, bot.id, owner_id, clock()
+                )
+                await bot.send_message(
+                    owner_id,
+                    "Проверьте срок хранения и вернитесь в исходный режим приватности.",
+                )
+                await warn(
+                    bot, database, MessageKey(bot.id, owner_id, message_id), clock()
+                )
+                return
+            try:
+                if reply and reply.resend and reply.capture_id is not None:
+                    await deliver(
+                        bot,
+                        reply.capture_id,
+                        None,
+                        reply.token,
+                        choice="resend",
+                        voice_reply=identifier,
+                    )
+                    await finish()
+                    return
+                assert transcript is not None
+                for start in range(0, len(transcript), 2000):
+                    await bot.send_message(
+                        owner_id, "Расшифровка\n\n" + transcript[start : start + 2000]
+                    )
+                if reply and reply.token:
+                    correction = spoken_correction(transcript)
+                    if reply.capture_id is None:
+                        if correction:
+                            await handle_action(
+                                bot, reply.token, text=correction, sent=job.created
+                            )
+                        else:
+                            await bot.send_message(
+                                owner_id,
+                                "Ответьте на вопрос о переносе текстом, например «в 15:00».",
+                            )
+                    elif correction:
+                        await deliver(
+                            bot,
+                            reply.capture_id,
+                            None,
+                            reply.token,
+                            correction,
+                            voice_reply=identifier,
+                        )
+                    else:
+                        hint = "Не удалось однозначно разобрать исправление. Ответьте на это сообщение текстом, например «в 15:00»."
+                        followup = await bot.send_message(owner_id, hint)
+                        await asyncio.to_thread(
+                            mark_prompt,
+                            database,
+                            Question(reply.token, hint),
+                            [followup.message_id],
+                        )
+                if reply or (
+                    job.classify
+                    and await handle_context(
+                        bot, message_id, job.created, transcript, voice=True
+                    )
+                ):
+                    await finish()
+                    return
+            except (TelegramAPIError, OSError):
+                await warn(
+                    bot, database, MessageKey(bot.id, owner_id, message_id), clock()
+                )
+                return
+        await deliver(bot, message_id, None, transcript=transcript)
+
     @dispatcher.callback_query()
     async def choose(query: CallbackQuery, bot: Bot) -> None:
         message = query.message
@@ -322,6 +542,19 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if speech and re.fullmatch("voice:[0-9a-f]{32}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await listen(bot, UUID(hex=data[6:]))
+            return
+        if re.fullmatch(
+            r"ctx:[0-9a-f]{32}:(?:yes|cancel|single|future|rule:[A-Za-z0-9]+|[1-9][0-9]{0,8})",
+            data,
+        ):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await handle_context(bot, message.message_id, message.date, callback=data)
+            return
         if data in VIEWS or OPEN.fullmatch(data) or data in ("/menu", "/settings"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -343,7 +576,7 @@ def create_dispatcher(
                 await show_view(bot, data)
             return
         if not re.fullmatch(
-            "(abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
+            "(create|edit[0-9]+|abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
             data,
         ):
             return
@@ -468,9 +701,13 @@ def create_dispatcher(
         return True
 
     @dispatcher.startup()
-    async def recover(bot: Bot) -> None:
+    async def recover(bot: Bot, schedules_ready: asyncio.Event | None = None) -> None:
         if database is not None:
             try:
+                if speech:
+                    await asyncio.to_thread(
+                        speech.clean, database, bot.id, owner_id, clock()
+                    )
                 ids = await asyncio.to_thread(unanswered, database, bot.id, owner_id)
                 tokens = await asyncio.to_thread(
                     pending_actions, database, bot.id, owner_id
@@ -480,11 +717,60 @@ def create_dispatcher(
             for token in tokens:
                 await handle_action(bot, token)
             for message_id in ids:
-                await deliver(bot, message_id, None)
+                with suppress(TelegramAPIError, OSError):
+                    await deliver(bot, message_id, None)
             await asyncio.to_thread(
                 record_restart, database, bot.id, owner_id, vault, clock()
             )
             await synchronize(bot, owner_id, vault, database, clock(), rebuild=True)
+            if schedules_ready:
+                schedules_ready.set()
+            if speech:
+                for message_id in await asyncio.to_thread(
+                    interrupted_voice, database, bot.id, owner_id
+                ):
+                    with suppress(TelegramAPIError, OSError):
+                        await listen(bot, message_id)
+
+    async def send_pages(
+        bot: Bot,
+        text: str,
+        rows: list[list[InlineKeyboardButton]] | None = None,
+        *,
+        question: Question | None = None,
+    ) -> None:
+        ids: list[int] = []
+
+        async def send(
+            part: str, buttons: list[list[InlineKeyboardButton]] | None = None
+        ) -> None:
+            sent = await bot.send_message(
+                owner_id,
+                part,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+                if buttons
+                else None,
+            )
+            ids.append(sent.message_id)
+
+        complete = False
+        try:
+            # Keep each part below Telegram's limit even for non-BMP characters.
+            while len(text) > 2000:
+                await send(text[:2000])
+                text = text[2000:]
+            while rows and len(rows) > 50:
+                # Keep the final confirmation and cancellation controls together.
+                await send(text, rows[:48])
+                rows = rows[48:]
+                text = "Действия со списком"
+            await send(text, rows)
+            complete = True
+        finally:
+            if database and question and ids:
+                await asyncio.to_thread(
+                    mark_prompt, database, question, ids, incomplete=not complete
+                )
 
     def confirmation(
         kind: DocumentKind, name: str, properties: dict[str, object]
@@ -500,6 +786,8 @@ def create_dispatcher(
         token: UUID | None = None,
         correction: str | None = None,
         choice: str | None = None,
+        transcript: str | None = None,
+        voice_reply: UUID | None = None,
     ) -> None:
         try:
             if database is None:
@@ -523,8 +811,29 @@ def create_dispatcher(
                     correction,
                     choice,
                     fast,
+                    transcript,
+                    speech.directory if speech else None,
+                    voice_reply,
                 )
+            except (psycopg.Error, OSError):
+                await registration_failed(bot)
+            try:
                 if outcome is None:
+                    return
+                if speech and not isinstance(outcome, Question):
+                    await asyncio.to_thread(
+                        speech.clean, database, bot.id, owner_id, clock()
+                    )
+                if isinstance(outcome, BatchReceipt):
+                    await send_pages(bot, outcome.text)
+                    if outcome.complete:
+                        if outcome.events:
+                            await warn_overlaps(bot, *outcome.events)
+                        await asyncio.to_thread(
+                            mark_answered, database, outcome.identifier
+                        )
+                    elif speech and outcome.partial:
+                        await warn(bot, database, key, clock())
                     return
                 if isinstance(outcome, Cancelled):
                     await bot.send_message(owner_id, "Создание отменено.")
@@ -551,8 +860,9 @@ def create_dispatcher(
                             )
                             for label in outcome.categories
                         ]
-                    if not outcome.intent:
-                        options.append(("abort", "Отмена"))
+                    options.append(("abort", "Отмена"))
+                    if outcome.buttons:
+                        options = list(outcome.buttons)
                     rows = [
                         [
                             InlineKeyboardButton(
@@ -562,14 +872,7 @@ def create_dispatcher(
                         ]
                         for action, label in options
                     ]
-                    reply = await bot.send_message(
-                        owner_id,
-                        outcome.text,
-                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-                    )
-                    await asyncio.to_thread(
-                        mark_prompt, database, outcome, reply.message_id
-                    )
+                    await send_pages(bot, outcome.text, rows, question=outcome)
                     return
                 (
                     document_id,
@@ -580,7 +883,7 @@ def create_dispatcher(
                     source_name,
                     notice,
                 ) = outcome
-            except (psycopg.Error, OSError):
+            except psycopg.Error:
                 await registration_failed(bot)
         except PartialPublication as partial:
             await bot.send_message(
@@ -589,6 +892,8 @@ def create_dispatcher(
                 f"Задача и расписание не подтверждены. UUID задачи {partial.task_id}\n"
                 "Проверьте хранилище и базу данных. Сохраните все версии и перезапустите бота.",
             )
+            if speech and database:
+                await warn(bot, database, key, clock())
             return
         except AmbiguousNote as error:
             await bot.send_message(
@@ -597,6 +902,8 @@ def create_dispatcher(
                 "в хранилище с исходным сообщением. Сохраните все версии. "
                 "Не переходите по символическим ссылкам.",
             )
+            if speech and database:
+                await warn(bot, database, key, clock())
             return
         except WriteFailure as failure:
             if isinstance(failure.error, FileExistsError):
@@ -614,6 +921,8 @@ def create_dispatcher(
                     "свободное место и содержимое Inbox. Затем перезапустите бота."
                 )
             await bot.send_message(owner_id, advice)
+            if speech and database:
+                await warn(bot, database, key, clock())
             return
         lock = "🔒 " if properties.get("private") else ""
         if result is None:
@@ -642,11 +951,11 @@ def create_dispatcher(
                 await warn_overlaps(bot, document_id)
         await asyncio.to_thread(mark_answered, database, document_id)
 
-    async def warn_overlaps(bot: Bot, document_id: UUID) -> None:
+    async def warn_overlaps(bot: Bot, *document_ids: UUID) -> None:
         assert database is not None
         session = TaskSession(database, vault, bot.id, owner_id)
         for overlap in await asyncio.to_thread(
-            event_notices, session, {document_id}, clock()
+            event_notices, session, set(document_ids), clock()
         ):
             await bot.send_message(owner_id, overlap.text, reply_markup=overlap.markup)
 
@@ -675,9 +984,25 @@ def _safe_diagnostic(record: logging.LogRecord) -> bool:
 async def run_bot(
     bot: Bot, owner_id: int, vault: Path, database: str, *, clock: Clock = utc_now
 ) -> None:
-    dispatcher = create_dispatcher(owner_id, vault, database, clock=clock)
+    speech = configured_speech()
+    dispatcher = create_dispatcher(
+        owner_id, vault, database, clock=clock, speech=speech
+    )
+
+    schedules_ready = asyncio.Event()
+
+    async def expire_voice() -> None:
+        await schedules_ready.wait()
+        assert speech
+        while True:
+            await asyncio.sleep(1)
+            with suppress(psycopg.OperationalError):
+                await asyncio.to_thread(
+                    speech.clean, database, bot.id, owner_id, clock()
+                )
 
     async def worker() -> None:
+        await schedules_ready.wait()
         failed = False
         while True:
             # A transient database outage must not cancel polling in the middle
@@ -692,6 +1017,7 @@ async def run_bot(
             await asyncio.sleep(1)
 
     async def refresh() -> None:
+        await schedules_ready.wait()
         while True:
             await asyncio.sleep(60)
             try:
@@ -705,6 +1031,7 @@ async def run_bot(
                     await bot.send_message(owner_id, warning)
 
     async def poll() -> None:
+        await dispatcher.emit_startup(bot=bot, schedules_ready=schedules_ready)
         offset = None
         while True:
             try:
@@ -726,12 +1053,13 @@ async def run_bot(
         if identity.username:
             with suppress(TelegramAPIError, OSError):
                 await register_commands(bot, owner_id)
-        await dispatcher.emit_startup(bot=bot)
         jobs = [
             asyncio.create_task(poll()),
             asyncio.create_task(worker()),
             asyncio.create_task(refresh()),
         ]
+        if speech:
+            jobs.append(asyncio.create_task(expire_voice()))
         try:
             await asyncio.gather(*jobs)
         finally:

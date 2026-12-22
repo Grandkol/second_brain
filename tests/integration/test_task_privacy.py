@@ -18,8 +18,9 @@ pytestmark = pytest.mark.usefixtures("database")
 class Recognizer:
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.requests: list[tuple[str, datetime, str]] = []
         self.percent = 0
-        self.response: object = {"kind": "task", "when": "через два часа"}
+        self.response: object = {"kind": "task"}
         self.on_usage: Callable[[], None] | None = None
         self.on_retry: Callable[[], object] | None = None
 
@@ -31,6 +32,7 @@ class Recognizer:
 
     def submit(self, text: str, created: datetime, zone: str) -> Future[object]:
         self.calls.append(text)
+        self.requests.append((text, created, zone))
         response: Future[object] = Future()
         if self.on_retry and len(self.calls) == 1:
             self.on_retry()
@@ -86,9 +88,11 @@ def test_mode_survives_restart_and_keeps_context_local(tmp_path: Path) -> None:
     app.restart()
     app.message("/private_on", 1)
     app.message("/note Исходный текст", 4)
-    app.message("Материал", 5)
-    app.message("Материал", 5)
-    assert fast.calls == ["Материал"]
+    fast.response = {"kind": "task", "when": "через два часа"}
+    question = app.message("/task Материал черреез два часа", 5)
+    app.click(question, "Подтвердить срок")
+    app.message("/task Материал черреез два часа", 5)
+    assert fast.calls == ["Материал черреез два часа"]
     (private,) = [p for p in tmp_path.rglob("*.md") if "Приватная" in p.read_text()]
     assert "private: true" in private.read_text()
     assert "01:30" in app.messages[-2].text
@@ -115,7 +119,8 @@ def test_budget_changes_after_preflight(tmp_path: Path) -> None:
     fast = Recognizer()
     fast.on_usage = lambda: setattr(fast, "percent", 100)
     app = Scenario(tmp_path, fast=fast)
-    assert "100%" in app.message("Завтра позвонить").text
+    assert "100%" in app.message("Может, завтра позвонить?").text
+    app.click(app.messages[-1], "Создать задачу")
     assert fast.calls == []
     assert app.read()["due"] == "2026-10-06"
 
@@ -244,7 +249,7 @@ def test_invalid_or_unavailable_provider_has_no_write_authority(
     app.click(app.message("Текст", 5), "Сохранить заметку")
     assert "Заметка" in app.messages[-1].text
     assert task.read_bytes() == original
-    assert len(fast.calls) == 5
+    assert fast.calls == ["request-marker", "Дата", "Может, завтра позвонить?", "Текст"]
     assert isinstance(ask.reply_markup, InlineKeyboardMarkup)
     data = ask.reply_markup.inline_keyboard[0][0].callback_data
     assert data and data not in caplog.text
@@ -331,3 +336,41 @@ def test_local_deadline_precedes_uncertain_proposal(tmp_path: Path) -> None:
     app = Scenario(tmp_path, fast=fast)
     app.message("/task Завтра в 15:00 отчёт")
     assert app.read()["due"] == "2026-10-06T15:00"
+
+
+def test_private_matches_digest_and_overlap_stay_local_on_retry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    fast = Recognizer()
+    app = Scenario(tmp_path, fast=fast)
+    app.message("/private_on", 1)
+    app.message("/note История Полярис", 2)
+    app.message("/task Завтра с 14 до 16 репетиция Орион", 3)
+    warning = app.message("/task Завтра 15:30–16:30 концерт Сириус", 4)
+    assert "Пересечение · 30 мин" in warning.text
+    app.click(warning, "Оставить оба")
+    app.message("/task Оплатить интернет Антарес", 5)
+    app.message("/task Оплатить интернет Вега", 6)
+    digest = app.message("/tasks", 7)
+    names = ("Орион", "Сириус", "Антарес", "Вега")
+    assert all(name in digest.text for name in names)
+    summary = (tmp_path / "Сводки" / "Задачи.md").read_text()
+    assert "private: true" in summary and all(name in summary for name in names)
+    choice = app.message("Я уже оплатил интернет", 8)
+    assert "Антарес" in choice.text and "Вега" in choice.text
+
+    app.message("/private_off", 9)
+    start = len(app.messages)
+    app.click(choice, "Выбрать 1")
+    assert "Уточните" in app.message("Лучше в 17", 10).text
+    fast.on_retry = lambda: None
+    fast.response = {"kind": "task", "when": "завтра вечером"}
+    request = "Просьба мне завтрраа вечирм позвонить"
+    assert "06.10.2026 20:00" in app.message(request, 11).text
+    assert fast.requests == [(request, app.sent, "Europe/Moscow")] * 2
+    for marker in (*names, "Полярис", "Пересечение", "15:30", "Я уже оплатил"):
+        assert all(marker not in msg.text for msg in app.messages[start:])
+        assert marker not in caplog.text
+    for marker in (request, "завтра вечером", "synthetic-secret", "type: digest"):
+        assert marker not in caplog.text

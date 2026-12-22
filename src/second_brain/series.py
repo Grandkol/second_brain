@@ -15,7 +15,9 @@ from second_brain.calendar_series import (
 )
 from second_brain.dates import (
     DAY,
+    MONTH_DAY,
     NATURAL_DAY,
+    ORDINAL,
     Clarify,
     local_time,
     parse_schedule,
@@ -136,7 +138,13 @@ def parse_task_schedule(
     )
     if correction and not re.search(repeat, phrase) and re.search(repeat, text.lower()):
         original = re.split(r"\bнапомни(?:ть)?\b", text.lower())[0]
-        phrase = re.sub(CLOCK, "", re.sub(DAY, "", original)) + " " + phrase
+        # Keep recurrence weekdays, but a full correction replaces the start date.
+        dates = (
+            rf"{DAY}|\b(?:{MONTH_DAY}|{ORDINAL})\b"
+            if re.search(NATURAL_DAY, phrase)
+            else DAY
+        )
+        phrase = re.sub(CLOCK, "", re.sub(dates, "", original)) + " " + phrase
     if not re.search(repeat, phrase):
         return parse_schedule(
             phrase, created, zone, now, next_week=next_week, clock=clock

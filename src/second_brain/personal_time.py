@@ -162,8 +162,56 @@ def unquoted(text: str) -> str:
     )
 
 
+SPOKEN = [
+    "ноль",
+    "один",
+    "два",
+    "три",
+    "четыре",
+    "пять",
+    "шесть",
+    "семь",
+    "восемь",
+    "девять",
+    "десять",
+    "одиннадцать",
+    "двенадцать",
+    "тринадцать",
+    "четырнадцать",
+    "пятнадцать",
+    "шестнадцать",
+    "семнадцать",
+    "восемнадцать",
+    "девятнадцать",
+    "двадцать",
+]
+WORD_HOUR = re.compile(
+    r"\bв (двадцать (?:"
+    + "|".join(SPOKEN[1:10])
+    + ")|"
+    + "|".join(SPOKEN)
+    + r")\b(?! раз[а]?\b)"
+)
+
+
+def spoken_hour(match: re.Match[str]) -> str:
+    # A numeral followed by a counted noun, as in "в два банка", is not a clock.
+    following = match.string[match.end() :]
+    if re.match(r" [а-яё]+", following) and not re.match(
+        r" (?:час(?:а|ов)?|утра|дня|вечера|ночи|встреча|звонок|в|завтра|сегодня|"
+        r"послезавтра|кажд\w+|ежедневно|[а-яё]+(?:ть|ти)(?:ся)?|тридцать|сорок|пятьдесят|шестьдесят|"
+        + "|".join(SPOKEN)
+        + r")\b",
+        following,
+    ):
+        return match[0]
+    hour = sum(SPOKEN.index(word) for word in match[1].split())
+    return f"в {hour}"
+
+
 def normalized(text: str) -> str:
     words = " ".join(unquoted(text).lower().split())
+    words = WORD_HOUR.sub(spoken_hour, words)
     words = re.sub(r"\b(\d{1,2})го\b", r"\1-го", words)
     words = re.sub(
         r"\b(?:в|до|к|не позднее) \d+(?:[,.]\d+)?\s*"

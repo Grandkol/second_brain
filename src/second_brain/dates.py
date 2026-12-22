@@ -7,6 +7,7 @@ from second_brain.personal_time import (
     CLOCK,
     DEFAULT_CLOCK,
     MONTHS,
+    SPOKEN,
     WEEKDAYS,
     PersonalClock,
     clock_time,
@@ -252,6 +253,13 @@ def parse_when(
                 )
         except (ValueError, OverflowError):
             raise Clarify(invalid_date=True, hour=hour) from None
+    if re.search(
+        r"\bв \d{1,2} (?:час(?:а|ов)? )?(?:\d{1,2}|тридцать|сорок|пятьдесят|шестьдесят|"
+        + "|".join(SPOKEN)
+        + r")\b",
+        without_dates,
+    ):
+        raise Clarify(day, reason="Проверьте часы и минуты. ")
     remaining = re.sub(CLOCK, "", without_dates)
     if len(times) > 1:
         options = []

@@ -249,3 +249,65 @@ def read_document(vault: Path, relative: Path) -> bytes:
                 ):
                     raise OSError("Document changed")
             return data
+
+
+@contextmanager
+def private_directory(path: Path) -> Iterator[int]:
+    if not path.is_absolute() or len(path.parts) < 3 or ".." in path.parts:
+        raise OSError("Unsafe audio path")
+    with ExitStack() as stack:
+        parent = stack.enter_context(_directory(path.anchor))
+        for component in path.parts[1:-1]:
+            parent = stack.enter_context(_directory(component, parent))
+        with suppress(FileExistsError):
+            os.mkdir(path.name, 0o700, dir_fd=parent)
+        os.fsync(parent)
+        with _directory(path.name, parent) as folder:
+            info = os.fstat(folder)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise OSError("Unsafe audio permissions")
+            yield folder
+
+
+def read_audio(folder: int, name: str) -> bytes:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("Unsafe audio file")
+        return stream.read()
+
+
+def store_audio(folder: int, name: str, data: bytes) -> None:
+    fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=folder)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(fd)
+        try:
+            os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=folder)
+        except FileExistsError:
+            if read_audio(folder, name) != data:
+                raise OSError("Conflicting audio file") from None
+        os.fsync(folder)
+
+
+def attach_audio(vault: Path, spool: Path | None, identifier: UUID) -> str:
+    name = identifier.hex + ".ogg"
+    if spool is None:
+        raise WriteFailure(OSError("Missing voice configuration"))
+    try:
+        with private_directory(spool) as folder:
+            data = read_audio(folder, name)
+        with private_directory(vault / "Голос") as target:
+            store_audio(target, ".private", b"")
+            store_audio(target, name, data)
+            with private_directory(vault / "Голос") as current:
+                if (
+                    not os.path.sameopenfile(target, current)
+                    or read_audio(current, name) != data
+                ):
+                    raise OSError("Audio directory changed")
+        return f"[[Голос/{name}]]"
+    except OSError as error:
+        raise WriteFailure(error) from error

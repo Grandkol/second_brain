@@ -392,3 +392,30 @@ def test_task_survives_restart_and_redelivery_after_owner_edit(tmp_path: Path) -
     telegram.run(incoming(message_id=3, text=f"/task\n{body}"))
     (other,) = set(vault.rglob("*.md")) - {moved}
     assert assert_saved_task(other, body) != task_id
+
+
+@pytest.mark.usefixtures("database")
+def test_voice_registration_io_error_stops_before_download(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    vault = tmp_path / "server"
+    vault.mkdir()
+    telegram = Telegram(vault, 200014)
+    telegram.env.update(
+        VOICE_PYTHON="/python",
+        VOICE_MODEL_DIR="/model",
+        VOICE_SPOOL_DIR=str(tmp_path / "spool"),
+    )
+    voice = {"file_id": "voice-file", "file_unique_id": "one", "duration": 4}
+    with (
+        patch("os.urandom", side_effect=OSError("secret-marker")),
+        patch.object(Bot, "download") as download,
+        pytest.raises(SystemExit) as stopped,
+    ):
+        telegram.run(incoming(text=None, voice=voice))
+    assert telegram.offsets == [None]
+    download.assert_not_awaited()
+    (warning,) = telegram.replies
+    assert "Проверьте" in warning and "сохранена на сервере" not in warning
+    assert not list(vault.iterdir())
+    assert "secret-marker" not in caplog.text + str(stopped.value)

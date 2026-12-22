@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
@@ -7,33 +7,49 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
-from second_brain.dates import Clarify, has_deadline, keep_interval, with_known_part
+from second_brain.dates import Clarify, with_known_part
 from second_brain.intent import local_intent
-from second_brain.personal_time import DEFAULT_CLOCK, PersonalClock
+from second_brain.personal_time import PersonalClock
 from second_brain.preferences import (
     initialize_preferences,
     read_preferences,
     reminder_preferences,
+    voice_retention,
 )
 from second_brain.privacy import initialize_privacy, privacy_mode, shareable
-from second_brain.recognition import Fast, Proposal, recognize
+from second_brain.recognition import (
+    Fast,
+    Proposal,
+    confirm_time,
+    needs_recognition,
+    recognize,
+    time_candidate,
+)
 from second_brain.reminder_rules import (
     ReminderQuestion,
-    categories,
     correct_reminder,
-    needs_hour,
-    requested_rules,
     split_reminders,
 )
 from second_brain.reminders import initialize_queue, reconcile
-from second_brain.series import parse_task_schedule
 from second_brain.task_actions import initialize_actions
+from second_brain.task_batches import (
+    BatchReceipt,
+    Entry,
+    Planning,
+    Progress,
+    instructions,
+    preview,
+    publish,
+)
+from second_brain.task_context import initialize_context
+from second_brain.task_planning import TaskTiming
 from second_brain.task_versions import Connection, remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import (
     AmbiguousNote,
     DocumentKind,
     WriteFailure,
+    attach_audio,
     note_markdown,
     read_document,
     save_document,
@@ -59,6 +75,7 @@ def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
         initialize_queue(db)
         initialize_actions(db)
+        initialize_context(db)
         initialize_preferences(db)
         initialize_privacy(db)
         db.execute("""
@@ -77,10 +94,16 @@ def initialize(database: str) -> None:
         # Captures registered before /task always represent notes.
         db.execute("""
             ALTER TABLE telegram_captures
+            ADD COLUMN IF NOT EXISTS voice_file text,
+            ADD COLUMN IF NOT EXISTS voice_mode boolean,
+            ADD COLUMN IF NOT EXISTS voice_failed_at timestamptz,
+            ADD COLUMN IF NOT EXISTS voice_retry uuid,
+            ADD COLUMN IF NOT EXISTS voice_notified boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'note'
             CHECK (kind IN ('note', 'task')),
             ADD COLUMN IF NOT EXISTS zone text NOT NULL DEFAULT 'Europe/Moscow',
             ADD COLUMN IF NOT EXISTS plan jsonb,
+            ADD COLUMN IF NOT EXISTS batch jsonb,
             ADD COLUMN IF NOT EXISTS personal_clock jsonb NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS category_plan jsonb,
             ADD COLUMN IF NOT EXISTS reminder_prompt jsonb,
@@ -98,6 +121,8 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS reply_to bigint,
             ADD COLUMN IF NOT EXISTS private boolean NOT NULL DEFAULT false
         """)
+        db.execute("""UPDATE telegram_captures SET batch='true'::jsonb
+            WHERE pending_text IS NULL AND batch ? 'items' AND (plan->>'saved')::int=jsonb_array_length(plan->'ids')""")
 
 
 def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
@@ -105,7 +130,9 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
         rows = db.execute(
             """
             SELECT message_id FROM telegram_captures
-            WHERE bot_id = %s AND chat_id = %s AND NOT answered AND (plan IS NOT NULL OR cardinality(prompt_ids)=0)
+            WHERE bot_id = %s AND chat_id = %s AND NOT answered AND (voice_retry IS NULL OR (batch IS NOT NULL AND plan IS NOT NULL))
+              AND (voice_file IS NULL OR pending_text IS DISTINCT FROM '')
+              AND (plan IS NOT NULL OR cardinality(prompt_ids)=0)
             ORDER BY message_id
             """,
             (bot_id, owner_id),
@@ -123,6 +150,7 @@ class Question(NamedTuple):
     intent: bool = False
     categories: tuple[str, ...] = ()
     options: tuple[str, ...] = ()
+    buttons: tuple[tuple[str, str], ...] = ()
 
 
 def prompt_key(
@@ -137,24 +165,74 @@ def prompt_key(
         return MessageKey(bot_id, owner_id, row[0]) if row else None
 
 
+class DraftReply(NamedTuple):
+    message_id: int
+    token: UUID | None
+    private: bool
+    source: int | None
+
+
+def draft_reply(
+    db: Connection, bot_id: int, owner_id: int, prompt_id: int
+) -> DraftReply | None:
+    row = db.execute(
+        """SELECT message_id,CASE WHEN %s=ANY(prompt_ids) AND plan IS NULL
+          AND (batch IS NULL OR batch->>'editing' IS NOT NULL)
+          AND coalesce((batch->>'mode')::boolean,voice_mode,
+              CASE WHEN p.last_command>message_id THEN private ELSE p.enabled END)=p.enabled
+          THEN prompt END, private, reply_to
+        FROM telegram_captures c LEFT JOIN capture_privacy p ON p.bot_id=c.bot_id AND p.owner_id=c.chat_id
+        WHERE c.bot_id=%s AND c.chat_id=%s AND NOT classify
+        AND %s=ANY(prompt_ids || previous_prompt_ids)""",
+        (prompt_id, bot_id, owner_id, prompt_id),
+    ).fetchone()
+    return DraftReply(*row) if row else None
+
+
+def protect_draft(db: Connection, token: UUID) -> bool:
+    return bool(
+        db.execute(
+            """UPDATE telegram_captures SET private=true
+        WHERE prompt=%s AND pending_text IS NOT NULL AND plan IS NULL""",
+            (token,),
+        ).rowcount
+    )
+
+
 def reply_key(
-    database: str, bot_id: int, owner_id: int, message_id: int
+    database: str, bot_id: int, owner_id: int, message_id: int, *, text_id: int
 ) -> tuple[int, UUID | None] | None:
     with psycopg.connect(database) as db:
-        row = db.execute(
-            """SELECT message_id,CASE WHEN %s=ANY(prompt_ids) THEN prompt END
-            FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND NOT classify
-            AND %s=ANY(prompt_ids || previous_prompt_ids)""",
-            (message_id, bot_id, owner_id, message_id),
-        ).fetchone()
-        return (row[0], row[1]) if row else None
+        _, consume = privacy_mode(db, bot_id, owner_id)
+        reply = draft_reply(db, bot_id, owner_id, message_id)
+        if not reply:
+            return None
+        if consume and reply.token and protect_draft(db, reply.token):
+            db.execute(
+                "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s AND last_command<%s",
+                (bot_id, owner_id, text_id),
+            )
+        return reply.message_id, reply.token
 
 
-def mark_prompt(database: str, question: Question, message_id: int) -> None:
+def mark_prompt(
+    database: str,
+    question: Question,
+    message_ids: list[int],
+    *,
+    incomplete: bool = False,
+) -> None:
     with psycopg.connect(database) as db:
+        # A partial send must stay closed and allow recovery of the complete question.
         db.execute(
-            """UPDATE telegram_captures SET prompt_ids=array_append(prompt_ids,%s) WHERE prompt=%s AND plan IS NULL""",
-            (message_id, question.token),
+            """UPDATE telegram_captures SET prompt_ids=prompt_ids || %s::bigint[],
+                previous_prompt_ids=previous_prompt_ids || %s::bigint[]
+                WHERE prompt=%s AND plan IS NULL""",
+            (
+                [] if incomplete else message_ids,
+                message_ids if incomplete else [],
+                question.token,
+            ),
         )
 
 
@@ -202,8 +280,8 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
             inserted = db.execute(
                 """
                 INSERT INTO telegram_captures
-                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week, personal_clock)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week, personal_clock,voice_mode)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,%s)
                 ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
                 """,
                 (
@@ -213,6 +291,7 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
                     enabled or once,
                     current.next_week,
                     Jsonb(current.clock._asdict()),
+                    enabled,
                 ),
             )
             resume = inserted.rowcount == 0
@@ -225,34 +304,16 @@ def register_capture(db: Connection, key: MessageKey, payload: Capture | None) -
 
 
 def choose_schedule(
-    pending: str,
-    created: datetime,
-    zone: str,
-    now: datetime,
+    main: str,
+    timing: TaskTiming,
     correction: str | None,
     proposal: Proposal | None,
-    *,
-    next_week: bool = False,
-    clock: PersonalClock = DEFAULT_CLOCK,
+    candidate: str | None,
 ) -> dict[str, object]:
-    main, _ = split_reminders(pending)
-    if correction:
-        correction = keep_interval(main, correction)
-    properties = parse_task_schedule(
-        main, created, zone, now, correction, next_week=next_week, clock=clock
-    )
-    if not properties and proposal and proposal.when:
-        if proposal.when == "unclear":
-            raise Clarify()
-        properties = parse_task_schedule(proposal.when, created, zone, now)
-    if (
-        correction
-        and "due" in properties
-        and "event_end" not in properties
-        and has_deadline(main)
-    ):
-        properties["due_kind"] = "deadline"
-    if correction and not properties:
+    if candidate and not correction:
+        raise confirm_time(main, candidate, proposal, timing)
+    properties = timing.plan(main, correction)
+    if not properties and (correction or (proposal and proposal.when)):
         raise Clarify()
     return properties
 
@@ -267,7 +328,10 @@ def capture_message(
     correction: str | None = None,
     choice: str | None = None,
     fast: Fast | None = None,
-) -> Publication | Question | Cancelled | None:
+    transcript: str | None = None,
+    spool: Path | None = None,
+    voice_reply: UUID | None = None,
+) -> Publication | BatchReceipt | Question | Cancelled | None:
     with psycopg.connect(database, autocommit=True) as db:
         # Session close releases the lock, including on failure. Hash collisions
         # only serialize unrelated messages. The complete key identifies each row.
@@ -276,9 +340,16 @@ def capture_message(
             (f"{key.bot_id}:{key.chat_id}:{key.message_id}",),
         )
         resume = register_capture(db, key, payload)
+        if transcript is not None:
+            resume = not db.execute(
+                """UPDATE telegram_captures SET pending_text=%s
+               WHERE bot_id=%s AND chat_id=%s AND message_id=%s
+               AND voice_file IS NOT NULL AND pending_text=''""",
+                (transcript, *key),
+            ).rowcount
         row = db.execute(
             """
-            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt FROM telegram_captures
+            SELECT note_id, created, pending_text, kind, zone,plan,prompt,prompt_text,classify,source_id,source_name,private,reply_to,category_plan,next_week,day_options,personal_clock,known_part,reminder_prompt,batch,prompt_ids,voice_file,voice_retry,voice_failed_at,answered FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND message_id = %s
             """,
             key,
@@ -305,8 +376,43 @@ def capture_message(
             personal_clock,
             known_part,
             reminder_prompt,
+            batch,
+            prompt_ids,
+            voice_file,
+            voice_retry,
+            voice_failed_at,
+            answered,
         ) = row
-        clock = PersonalClock(**personal_clock)
+        if transcript is not None and resume:
+            return None
+        if not (batch and plan) and (
+            voice_retry
+            or (
+                voice_file
+                and (
+                    not spool
+                    or pending == ""
+                    or (
+                        voice_failed_at and now - voice_failed_at >= timedelta(hours=24)
+                    )
+                )
+            )
+        ):
+            return None
+
+        def original(note: bool) -> str | None:
+            if not voice_file:
+                return None
+            retention = voice_retention(
+                db, key.bot_id, key.chat_id, created, key.message_id
+            )
+            if retention == "всегда" or (note and retention == "заметки"):
+                return attach_audio(vault, spool, document_id)
+            return None
+
+        timing = TaskTiming(
+            created, zone, now, next_week, PersonalClock(**personal_clock)
+        )
         if (
             token
             and token == prompt
@@ -316,11 +422,94 @@ def capture_message(
         ):
             db.execute(
                 """UPDATE telegram_captures
-                SET pending_text=NULL,prompt=NULL,answered=true,category_plan=NULL,reminder_prompt=NULL
+                SET pending_text=NULL,prompt=NULL,batch=NULL,answered=true,category_plan=NULL,reminder_prompt=NULL
                 WHERE note_id=%s""",
                 (document_id,),
             )
             return Cancelled()
+        selected_task = bool(
+            classify and prompt and token == prompt and choice == "task"
+        )
+        parts = []
+        if pending and not batch and plan is None and source_id is None:
+            task_input = kind == "task" or (
+                classify and local_intent(pending) == "task"
+            )
+            if selected_task or (not prompt and task_input):
+                parts = instructions(pending)
+        if batch or parts:
+            if (token and token != prompt) or (not token and prompt_ids):
+                return None
+            if plan and pending is None:
+                return Progress(**plan).receipt(
+                    document_id, private, notify=not answered
+                )
+            mode, _ = privacy_mode(db, key.bot_id, key.chat_id)
+            if batch and not plan and mode != batch["mode"]:
+                return BatchReceipt(
+                    document_id,
+                    "Для работы со списком вернитесь в прежний режим приватности.",
+                    False,
+                )
+            private = private or not shareable(
+                db, vault, key.bot_id, key.chat_id, reply_to
+            )
+            planning = Planning(
+                timing,
+                reminder_preferences(
+                    db, key.bot_id, key.chat_id, created, key.message_id
+                ),
+            )
+            entries = (
+                [Entry(**item) for item in batch["items"]]
+                if batch
+                else planning.entries(parts)
+            )
+            if not plan:
+                planning.check_deadlines(entries)
+            editing = batch["editing"] if batch else None
+            if choice and choice.startswith("edit"):
+                editing = int(choice[4:])
+                if not 1 <= editing <= len(entries):
+                    return None
+            elif correction and editing is not None:
+                entries[editing - 1] = planning.edit(entries[editing - 1], correction)
+                editing = None
+            elif choice == "resend":
+                if (
+                    not batch
+                    or plan
+                    or editing
+                    or prompt_ids
+                    or batch.get("voice_reply") != str(voice_reply)
+                ):
+                    return None
+            elif plan or (
+                choice == "create"
+                and editing is None
+                and not any(row.warning for row in entries)
+            ):
+                return publish(
+                    db,
+                    vault,
+                    (key.bot_id, key.chat_id),
+                    document_id,
+                    pending,
+                    entries,
+                    private,
+                    created,
+                    now,
+                    Progress(**plan) if plan else None,
+                    original,
+                )
+            elif token and not selected_task and choice != "create":
+                return None
+            prompt, text, buttons = preview(
+                db, document_id, entries, private, now, editing, mode, voice_reply
+            )
+            return Question(prompt, text, buttons=tuple(buttons))
+        if choice and (choice.startswith("edit") or choice == "create"):
+            return None
         if token and choice and choice.startswith("day"):
             index = int(choice[3:])
             if not 0 <= index < len(options):
@@ -331,7 +520,7 @@ def capture_message(
         ):
             return None
         if pending is None:
-            if kind == "task" and plan is None:
+            if classify or kind == "task" and plan is None:
                 return None
             return Publication(
                 document_id, kind, None, {"private": private}, source_id, source_name
@@ -340,11 +529,24 @@ def capture_message(
         def allowed() -> bool:
             return shareable(db, vault, key.bot_id, key.chat_id, reply_to)
 
+        local_kind = local_intent(pending) if classify else kind
+        candidate = (
+            time_candidate(split_reminders(pending)[0])
+            if classify or kind == "task"
+            else None
+        )
+        if candidate and classify and local_kind == "note":
+            local_kind = local_intent(candidate)
         notice = ""
         proposal = None
         if not private:
-            if fast and not resume and (classify or kind == "task"):
-                proposal, notice = recognize(fast, pending, created, zone, now, allowed)
+            if (
+                fast
+                and not resume
+                and (classify or kind == "task")
+                and needs_recognition(pending, local_kind, candidate)
+            ):
+                proposal, notice = recognize(fast, pending, timing, allowed)
             if not allowed():
                 proposal = None
                 private = True
@@ -354,8 +556,8 @@ def capture_message(
                 )
         lock = "🔒 " if private else ""
         if classify:
-            kind = choice or (None if prompt else local_intent(pending))
-            if proposal:
+            kind = choice or (None if prompt else local_kind)
+            if proposal and local_kind == "note":
                 kind = None if proposal.kind == "unclear" else proposal.kind
             if kind is None:
                 if not prompt:
@@ -396,20 +598,8 @@ def capture_message(
                         properties
                         or category_plan
                         or choose_schedule(
-                            pending,
-                            created,
-                            zone,
-                            now,
-                            correction,
-                            proposal,
-                            next_week=next_week,
-                            clock=clock,
+                            main, timing, correction, proposal, candidate
                         )
-                    )
-                    matches = (
-                        ["крайний срок"]
-                        if properties.get("due_kind") == "deadline"
-                        else categories(main)
                     )
                     if category_plan or reminder_prompt:
                         saved_due = schedule(properties).due
@@ -421,58 +611,32 @@ def capture_message(
                             and saved_due < now.astimezone(ZoneInfo(zone)).date()
                         ):
                             raise Clarify(saved_due, past=True)
-                    if requested:
-                        due = schedule(properties).due
-                        if not due:
-                            raise Clarify()
-                        properties["reminders"] = requested_rules(
-                            requested,
-                            due,
-                            created,
-                            zone,
-                            now,
-                            next_week=next_week,
-                            clock=clock,
-                        )
-                    elif (
-                        "due" in properties
-                        and matches
-                        and properties.get("repeat") != "until_done"
-                    ):
-                        category = matches[0]
-                        if len(matches) > 1:
-                            category = (
-                                (correction or "").strip().lower()
-                                if category_plan
-                                else ""
-                            )
-                            if category not in matches:
-                                question = Question(
-                                    prompt if category_plan else uuid4(),
-                                    lock + "Выберите категорию напоминаний",
-                                    categories=tuple(matches),
-                                )
-                                db.execute(
-                                    """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,
-                                    category_plan=%s,day_options='{}',previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
-                                    (
-                                        question.token,
-                                        question.text,
-                                        Jsonb(properties),
-                                        document_id,
-                                    ),
-                                )
-                                return question
-                        defaults = reminder_preferences(
+                    matches = timing.apply_reminders(
+                        properties,
+                        main,
+                        requested,
+                        reminder_preferences(
                             db, key.bot_id, key.chat_id, created, key.message_id
+                        ),
+                        (correction or "").strip().lower() if category_plan else "",
+                    )
+                    if matches:
+                        question = Question(
+                            prompt if category_plan else uuid4(),
+                            lock + "Выберите категорию напоминаний",
+                            categories=matches,
                         )
-                        exact = isinstance(schedule(properties).due, datetime)
-                        properties["reminders"] = [
-                            rule
-                            for rule in defaults[category]
-                            if exact or not needs_hour(rule)
-                        ]
-                    schedule(properties)
+                        db.execute(
+                            """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,
+                            category_plan=%s,day_options='{}',previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
+                            (
+                                question.token,
+                                question.text,
+                                Jsonb(properties),
+                                document_id,
+                            ),
+                        )
+                        return question
                     if proposal and "series_id" in properties:
                         notice += proposal.suggestion()
                 except Clarify as error:
@@ -516,12 +680,19 @@ def capture_message(
             )
         if private:
             properties["private"] = True
+        audio = original(kind == "note" or source_id is not None)
+        if audio:
+            if kind == "task":
+                properties["audio_link"] = audio
+            if kind == "note":
+                pending += f"\n\n!{audio}"
+        source_text = pending + (f"\n\n!{audio}" if audio and source_id else "")
         if source_id:
             if source_name is None:
                 source_name = save_document(
                     vault,
                     created,
-                    pending,
+                    source_text,
                     source_id,
                     resume=resume,
                     properties=properties,
@@ -534,7 +705,9 @@ def capture_message(
                 except psycopg.Error as error:
                     raise PartialPublication(source_id, document_id) from error
             else:
-                verify_source(vault, source_name, source_id, created, pending, private)
+                verify_source(
+                    vault, source_name, source_id, created, source_text, private
+                )
             properties["source_id"] = str(source_id)
             properties["source_link"] = f"[[Inbox/{Path(source_name).stem}]]"
         try:
@@ -564,7 +737,9 @@ def capture_message(
             ):
                 raise AmbiguousNote(document_id)
             if source_id:
-                verify_source(vault, source_name, source_id, created, pending, private)
+                verify_source(
+                    vault, source_name, source_id, created, source_text, private
+                )
             with db.transaction():
                 if task:
                     remember(db, (key.bot_id, key.chat_id, task.id), task)

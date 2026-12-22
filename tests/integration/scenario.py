@@ -10,6 +10,7 @@ from ruamel.yaml import YAML
 
 from second_brain.bot import create_dispatcher
 from second_brain.recognition import Fast
+from second_brain.voice import Speech
 from tests.test_capture import DATABASE, OWNER, TOKEN, incoming
 
 DB = DATABASE + " dbname=recovery"
@@ -17,9 +18,15 @@ DB = DATABASE + " dbname=recovery"
 
 class Scenario:
     def __init__(
-        self, vault: Path, zone: str = "Europe/Moscow", *, fast: Fast | None = None
+        self,
+        vault: Path,
+        zone: str = "Europe/Moscow",
+        *,
+        fast: Fast | None = None,
+        speech: Speech | None = None,
     ) -> None:
         self.fast = fast
+        self.speech = speech
         self.zone = zone
         self.vault = vault
         self.bot = Bot(TOKEN)
@@ -36,6 +43,7 @@ class Scenario:
             clock=lambda: self.now,
             zone=self.zone,
             fast=self.fast,
+            speech=self.speech,
         )
         with patch.object(self.bot.session, "make_request", side_effect=self.exchange):
             asyncio.run(self.dispatcher.emit_startup(bot=self.bot))
