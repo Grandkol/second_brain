@@ -223,3 +223,56 @@ def test_alias_disambiguates_task_and_note_links(tmp_path: Path) -> None:
         (target,) = (tmp_path / folder).glob("*.md")
         assert read(target)["source_link"] == "[[02 Материалы/Статьи/Тема|Тема]]"
     assert (tmp_path / "тема.md").read_text() == "Другая запись"
+
+
+@pytest.mark.parametrize("stage", ["open", "close", "outage"])
+def test_cancelled_worker_closes_late_connection(tmp_path: Path, stage: str) -> None:
+    from threading import Event
+
+    import psycopg
+
+    from tests.integration.article_site import process
+    from tests.integration.scenario import DB
+
+    app = Scenario(tmp_path)
+
+    async def interrupt(db: psycopg.Connection[tuple[object, ...]]) -> None:
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Event()
+        release = Event()
+        close = db.close
+
+        def delay(phase: str) -> None:
+            if stage == phase:
+                loop.call_soon_threadsafe(ready.set)
+                assert release.wait(5)
+
+        def connect(
+            *args: object, **kwargs: object
+        ) -> psycopg.Connection[tuple[object, ...]]:
+            if stage == "outage":
+                delay("outage")
+                raise psycopg.OperationalError
+            delay("open")
+            return db
+
+        def disconnect() -> None:
+            delay("close")
+            close()
+
+        with (
+            patch("psycopg.connect", new=connect),
+            patch.object(db, "close", new=disconnect),
+        ):
+            worker = asyncio.create_task(process(app))
+            await asyncio.wait_for(ready.wait(), timeout=5)
+            worker.cancel()
+            await asyncio.sleep(0)
+            stopped_early = worker.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+            assert not stopped_early and (stage == "outage" or db.closed)
+
+    with psycopg.connect(DB, autocommit=True) as db:
+        asyncio.run(interrupt(db))

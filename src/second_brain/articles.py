@@ -3,6 +3,7 @@ import os
 import re
 import unicodedata
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -140,9 +141,18 @@ def claim(db: Connection, bot_id: int, owner_id: int, now: datetime) -> Job | No
 async def process_article(
     bot: Bot, owner_id: int, vault: Path, database: str, clock: Callable[[], datetime]
 ) -> bool:
-    db: Connection = await asyncio.to_thread(
-        lambda: psycopg.connect(database, autocommit=True)
+    # A worker thread can finish opening the session after polling has stopped.
+    opening = asyncio.create_task(
+        asyncio.to_thread(lambda: psycopg.connect(database, autocommit=True))
     )
+    try:
+        db: Connection = await asyncio.shield(opening)
+    except asyncio.CancelledError:
+        # A concurrent connection error must not restart a cancelled worker.
+        with suppress(psycopg.Error, OSError):
+            db = await opening
+            await asyncio.to_thread(db.close)
+        raise
     try:
         job = await asyncio.to_thread(claim, db, bot.id, owner_id, clock())
         if not job:
@@ -184,7 +194,13 @@ async def process_article(
         )
         return True
     finally:
-        await asyncio.to_thread(db.close)
+        closing = asyncio.create_task(asyncio.to_thread(db.close))
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            with suppress(psycopg.Error, OSError):
+                await closing
+            raise
 
 
 def authorized(
