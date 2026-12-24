@@ -105,12 +105,14 @@ MIB = 1024**2
 @pytest.mark.parametrize(
     ("sizes", "saved", "requested"),
     [
+        ([len(PNG)] * 20, 20, 20),
+        ([8 * MIB] * 4, 4, 4),
         ([len(PNG)] * 21, 20, 20),
         ([8 * MIB] * 4 + [len(PNG)], 4, 4),
         ([8 * MIB] * 3 + [8 * MIB - len(PNG) + 1, len(PNG)], 4, 5),
         ([8 * MIB + 1, len(PNG)], 1, 2),
     ],
-    ids=["count", "sum", "sum-overflow", "individual"],
+    ids=["count-exact", "sum-exact", "count", "sum", "sum-overflow", "individual"],
 )
 def test_image_limits(
     tmp_path: Path, sizes: list[int], saved: int, requested: int
@@ -134,9 +136,13 @@ def test_image_limits(
         )
 
     assert len(download(app, serve)) == 1 + requested
-    assert len(list(tmp_path.rglob("*.png"))) == saved
-    assert str(app.read()["body"]).count("Иллюстрация пропущена") == 1
-    assert "изображен" in app.messages[-1].text
+    images = list(tmp_path.rglob("*.png"))
+    assert len(images) == saved
+    missing = len(sizes) - saved
+    assert str(app.read()["body"]).count("Иллюстрация пропущена") == missing
+    assert ("пропущены" in app.messages[-1].text) == bool(missing)
+    if not missing:
+        assert sorted(p.stat().st_size for p in images) == sorted(sizes)
 
 
 def test_shared_deadline_keeps_finished_images(tmp_path: Path) -> None:
