@@ -27,6 +27,7 @@ from second_brain.article_plans import (
     answer_plan,
     article_input,
     choose_plan,
+    pending_previews,
     send_plan,
     start_plan,
 )
@@ -812,6 +813,10 @@ def create_dispatcher(
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
+            for preview in await asyncio.to_thread(
+                pending_previews, database, bot.id, owner_id
+            ):
+                await send_plan(bot, owner_id, database, preview)
             for identifier in await asyncio.to_thread(
                 pending_acceptance, database, bot.id, owner_id
             ):

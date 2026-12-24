@@ -9,9 +9,8 @@ from uuid import UUID
 from PIL import Image
 
 from second_brain.article_content import Article, image_url
+from second_brain.article_documents import Progress
 from second_brain.article_http import PRIVATE, ImageBudget, Resource, Unavailable, fetch
-from second_brain.task_versions import Connection
-from second_brain.vault import publish_file
 
 IMAGES = Path("08 Вложения/Изображения")
 MISSING = "Некоторые изображения пропущены."
@@ -74,15 +73,21 @@ async def collect(
         article.fields["reason"] = MISSING
 
 
-def publish_images(
-    db: Connection, vault: Path, identifier: UUID, private: bool
-) -> None:
-    for path, data in db.execute(
+def publish_images(progress: Progress, private: bool) -> None:
+    folder = IMAGES / progress.identifier.hex
+    count = 0
+    for path, data in progress.db.execute(
         "SELECT path,data FROM article_images WHERE note_id=%s",
-        (identifier,),
+        (progress.identifier,),
         binary=True,
     ):
-        folder = IMAGES / identifier.hex
-        if private:
-            publish_file(vault, folder / ".private", b"")
-        publish_file(vault, folder / Path(path).name, data)
+        progress.pending = (
+            f"Проверено изображений — {count}. Запись вложений не подтверждена."
+        )
+        if private and not count:
+            progress.publish(folder / ".private", b"")
+        progress.publish(folder / Path(path).name, data)
+        count += 1
+    if count:
+        progress.saved.append(f"Сохранено изображений — {count}.")
+        progress.pending = "Запись материала не подтверждена."

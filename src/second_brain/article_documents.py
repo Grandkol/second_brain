@@ -1,6 +1,9 @@
 """Publish the confirmed results after verifying the source document."""
 
 import asyncio
+import os
+import unicodedata
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -16,14 +19,35 @@ from second_brain.reminders import reconcile
 from second_brain.series import POLICIES, series_hint
 from second_brain.task_actions import action_buttons
 from second_brain.task_versions import Connection, TaskSession, head, remember
-from second_brain.tasks import InvalidTask, frontmatter, read_task
-from second_brain.vault import publish_file, read_document, task_markdown
+from second_brain.tasks import InvalidTask, Task, frontmatter, read_task
+from second_brain.vault import (
+    publication_directory,
+    publish_file,
+    read_audio,
+    read_document,
+    task_markdown,
+)
+
+
+def check_name(vault: Path, path: Path) -> None:
+    def canonical(name: str) -> str:
+        return unicodedata.normalize("NFC", name).casefold()
+
+    try:
+        with publication_directory(vault, path.parent) as folder:
+            names = os.listdir(folder)
+    except FileNotFoundError:
+        return
+    blocked = {canonical(path.name), canonical(f".{path.name}.conflict")}
+    if any(name != path.name and canonical(name) in blocked for name in names):
+        raise OSError("Ambiguous publication name")
 
 
 def check_identity(vault: Path, expected: Path, identifier: UUID) -> None:
     def fail(error: OSError) -> None:
         raise error
 
+    check_name(vault, expected)
     for folder, _, names in vault.walk(on_error=fail):
         for name in names:
             relative = (folder / name).relative_to(vault)
@@ -50,20 +74,52 @@ def with_comment(db: Connection, identifier: UUID, body: str) -> str:
     return body
 
 
+@dataclass
+class Progress:
+    db: Connection
+    vault: Path
+    identifier: UUID
+    verified: list[str] = field(default_factory=list)
+    task: tuple[int, int, Task] | None = None
+    saved: list[str] = field(default_factory=list)
+    pending: str = "Запись материала не подтверждена."
+
+    def publish(self, path: Path, data: bytes) -> None:
+        check_name(self.vault, path)
+        if str(path) in self.verified:
+            with publication_directory(self.vault, path.parent) as folder:
+                if read_audio(folder, path.name) != data:
+                    raise OSError("Confirmed file changed")
+            return
+        publish_file(self.vault, path, data)
+        self.db.execute(
+            "UPDATE article_jobs SET verified=array_append(verified,%s) WHERE note_id=%s",
+            (str(path), self.identifier),
+        )
+        self.verified.append(str(path))
+
+    def schedule(self, now: datetime) -> None:
+        if self.task:
+            bot_id, owner_id, task = self.task
+            remember(self.db, (bot_id, owner_id, task.id), task)
+            reconcile(self.db, bot_id, owner_id, task, now)
+            self.saved.append(
+                f"Задача сохранена · {task.path.name}\n{task.schedule.describe()}{series_hint(task.properties)}"
+            )
+
+
 def publish_results(
-    db: Connection,
-    vault: Path,
-    identifier: UUID,
+    progress: Progress,
     path: Path | None,
-    now: datetime,
     expected: bytes | None = None,
-) -> str:
+) -> None:
+    db, vault, identifier = progress.db, progress.vault, progress.identifier
     row = db.execute(
         "SELECT bot_id,chat_id,created,private,article_plan FROM telegram_captures WHERE note_id=%s AND article_plan IS NOT NULL",
         (identifier,),
     ).fetchone()
     if not row:
-        return ""
+        return
     bot_id, owner_id, created, private, plan = row
     source = (
         {"source_id": str(identifier), "source_link": f"[[{path.with_suffix('')}]]"}
@@ -76,14 +132,16 @@ def publish_results(
         "private": private,
         **source,
     }
-    result = "\nКомментарий сохранён" if plan["comment"] else ""
+    if plan["comment"] and not plan["separate"]:
+        progress.saved.append("Комментарий сохранён")
     if plan["separate"]:
         note_id = UUID(plan["separate"])
         note = Path("01 Заметки") / f"Заметка {note_id}.md"
         raw = task_markdown({**fields, "id": str(note_id)}, plan["comment"]).encode()
+        progress.pending = "Запись заметки не подтверждена."
         check_identity(vault, note, note_id)
-        publish_file(vault, note, raw)
-        result = f"\nЗаметка сохранена · {note.name}"
+        progress.publish(note, raw)
+        progress.saved.append(f"Заметка сохранена · {note.name}")
     if plan["task"]:
         task_id = UUID(plan["task_id"])
         target = Path("04 Задачи") / f"Задача {task_id}.md"
@@ -97,17 +155,18 @@ def publish_results(
         raw = task_markdown(
             fields, plan["task"] if path else plan["task"] + "\n\n" + plan["url"]
         ).encode()
+        progress.pending = "Задача не подтверждена."
         check_identity(vault, target, task_id)
-        publish_file(vault, target, raw)
+        if path:
+            progress.publish(target, raw)
+        else:
+            publish_file(vault, target, raw)
         task = read_task(vault, target)
         if task.raw != raw:
             raise OSError("Task changed")
         if path and read_document(vault, path) != expected:
             raise OSError("Source changed during task publication")
-        remember(db, (bot_id, owner_id, task_id), task)
-        reconcile(db, bot_id, owner_id, task, now)
-        result += f"\nЗадача сохранена · {target.name}\n{task.schedule.describe()}{series_hint(task.properties)}"
-    return result
+        progress.task = bot_id, owner_id, task
 
 
 class Receipt(NamedTuple):
@@ -179,7 +238,10 @@ def standalone(
             ).fetchone()
             if row and row[0]:
                 return str(row[0])
-            result = publish_results(db, vault, identifier, None, now).strip()
+            progress = Progress(db, vault, identifier)
+            publish_results(progress, None)
+            progress.schedule(now)
+            result = "\n".join(progress.saved)
             if row and row[1]:
                 result = "🔒 " + result
             db.execute(
