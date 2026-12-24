@@ -24,6 +24,8 @@ from aiogram.types import (
 
 from second_brain.article_documents import pending_standalone, standalone
 from second_brain.article_plans import (
+    PlanStatus,
+    ReviewInput,
     answer_plan,
     article_input,
     choose_plan,
@@ -350,8 +352,7 @@ def create_dispatcher(
                 else None,
             )
             try:
-                url, extra = parts
-                if not url or extra:
+                if isinstance(parts, ReviewInput):
                     result = await asyncio.to_thread(
                         start_plan,
                         database,
@@ -369,7 +370,7 @@ def create_dispatcher(
                     vault,
                     MessageKey(bot.id, owner_id, message.message_id),
                     payload,
-                    url,
+                    parts.url,
                 )
                 if article:
                     await accept(bot, owner_id, database, *article)
@@ -622,11 +623,15 @@ def create_dispatcher(
             return
         data = query.data
         if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+", data):
-            with suppress(TelegramAPIError, OSError):
-                await query.answer()
             decision = await asyncio.to_thread(
                 choose_plan, database, vault, bot.id, owner_id, data, clock()
             )
+            with suppress(TelegramAPIError, OSError):
+                await query.answer(
+                    text=decision.text if isinstance(decision, PlanStatus) else None
+                )
+            if isinstance(decision, PlanStatus):
+                return
             if isinstance(decision, MessageKey):
                 await deliver(bot, decision.message_id, None)
             elif decision:
@@ -827,7 +832,8 @@ def create_dispatcher(
                 result = await asyncio.to_thread(
                     standalone, database, vault, identifier, clock()
                 )
-                await send_plan(bot, owner_id, database, result)
+                with suppress(TelegramAPIError, OSError):
+                    await send_plan(bot, owner_id, database, result)
             for token in tokens:
                 await handle_action(bot, token)
             for message_id in ids:

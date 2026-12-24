@@ -19,7 +19,7 @@ from psycopg.types.json import Jsonb
 
 from second_brain.article_access import allowed, grant
 from second_brain.article_documents import Receipt, standalone
-from second_brain.articles import accept
+from second_brain.articles import ACCEPTED, accept
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
 from second_brain.preferences import read_preferences, reminder_preferences
@@ -127,7 +127,18 @@ class Plan:
         return "\n".join(lines)
 
 
-def article_input(message: Message) -> tuple[str, str] | None:
+@dataclass(frozen=True)
+class SingleLink:
+    url: str
+
+
+@dataclass(frozen=True)
+class ReviewInput:
+    url: str = ""
+    text: str = ""
+
+
+def article_input(message: Message) -> SingleLink | ReviewInput | None:
     text = message.text or ""
     if any(e.type == "text_link" for e in message.entities or ()) or re.search(
         r"\]\(https?://", text, re.IGNORECASE
@@ -141,21 +152,21 @@ def article_input(message: Message) -> tuple[str, str] | None:
     if entities:
         entity = entities[0]
         if len(entities) != 1 or entity.offset * 2 != len(head.encode("utf-16-le")):
-            return "", ""
+            return ReviewInput()
         try:
             url = entity.extract_from(text)
         except UnicodeError:
-            return "", ""
+            return ReviewInput()
         if len(url.encode("utf-16-le")) != entity.length * 2 or not match[0].startswith(
             url
         ):
-            return "", ""
+            return ReviewInput()
         tail = text[match.start() + len(url) :]
         if re.search(r"https?://", head + tail, re.IGNORECASE):
-            return "", ""
+            return ReviewInput()
     else:
         if len(re.findall(r"https?://", text, re.IGNORECASE)) != 1:
-            return "", ""
+            return ReviewInput()
         url = match[0].rstrip(".,;:!?…")
     for left, right in ("()", "[]", "<>", "«»", '""'):
         if not head.rstrip().endswith(left):
@@ -171,10 +182,11 @@ def article_input(message: Message) -> tuple[str, str] | None:
     if not re.match(r"https?://[^/\s?#<>]", url, re.IGNORECASE) or (
         not entities and url.count("(") != url.count(")")
     ):
-        return "", ""
+        return ReviewInput()
     if not tail.strip().strip(".,;:!?…"):
         tail = ""
-    return url, (head + tail).strip()
+    extra = (head + tail).strip()
+    return ReviewInput(url, extra) if extra else SingleLink(url)
 
 
 def planner(
@@ -211,6 +223,8 @@ def store_plan(db: Connection, vault: Path, identifier: UUID, plan: Plan) -> Pla
 def multiple_tasks(text: str) -> bool:
     return bool(
         instructions(text)
+        or sum(local_intent(part) == "task" for part in re.split(r"[.!?…]+\s+", text))
+        > 1
         or re.search(rf"{ACTION}.*?\sи\s+{ACTION}", text, re.IGNORECASE)
         or sum(bool(line.strip()) for line in text.splitlines()) > 1
     )
@@ -221,7 +235,7 @@ def start_plan(
     vault: Path,
     key: MessageKey,
     payload: Capture,
-    parts: tuple[str, str],
+    parts: ReviewInput,
     now: datetime,
 ) -> Plan | UUID | str:
     with psycopg.connect(database) as db:
@@ -248,7 +262,7 @@ def start_plan(
                 return str(job[0]) if job[0] else identifier
             return "Проверьте результат записи задачи."
         planning = planner(db, key, payload, now)
-        url, text = parts
+        url, text = parts.url, parts.text
         comments = []
         task = ""
         uncertain = False
@@ -324,7 +338,13 @@ def answer_plan(
                 plan.uncertain = False
                 entry = planning.parse(plan.task, None)
             else:
-                entry = planning.parse(plan.task, plan.known, payload.text)
+                due = re.sub(
+                    r"https?://[^\s<>]+", " ", payload.text, flags=re.IGNORECASE
+                ).strip()
+                if not due:
+                    plan.editing = "due"
+                    return store_plan(db, vault, identifier, plan)
+                entry = planning.parse(plan.task, plan.known, due)
             if plan.editing != "wording" and not entry.warning and not entry.plan:
                 entry.warning = "Уточните дату или время задачи"
             plan.timing, plan.known, plan.warning = (
@@ -336,9 +356,14 @@ def answer_plan(
         return store_plan(db, vault, identifier, plan)
 
 
+@dataclass(frozen=True)
+class PlanStatus:
+    text: str
+
+
 def choose_plan(
     database: str, vault: Path, bot_id: int, owner_id: int, data: str, now: datetime
-) -> Plan | UUID | str | MessageKey | Receipt | None:
+) -> Plan | UUID | str | MessageKey | Receipt | PlanStatus | None:
     _, token, action = data.split(":")
     with psycopg.connect(database) as db:
         row = db.execute(
@@ -347,7 +372,21 @@ def choose_plan(
             (bot_id, owner_id, token),
         ).fetchone()
         if not row:
-            return None
+            previous = db.execute(
+                """SELECT COALESCE(receipt, article_plan->>'receipt')
+                   FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
+                   WHERE bot_id=%s AND chat_id=%s AND article_plan->>'decision'=%s""",
+                (bot_id, owner_id, data),
+            ).fetchone()
+            if not previous:
+                return None
+            if previous[0]:
+                return PlanStatus(str(previous[0])[:200])
+            return PlanStatus(
+                "Задача принята. Проверьте результат записи."
+                if action == "task"
+                else ACCEPTED
+            )
         identifier, stored, message_id = row
         plan = Plan(**stored)
         if action not in plan.buttons():
@@ -373,7 +412,7 @@ def choose_plan(
             receipt = "План отменён."
             db.execute(
                 """UPDATE telegram_captures SET article_plan=%s,answered=true,pending_text=NULL WHERE note_id=%s""",
-                (Jsonb({"receipt": receipt}), identifier),
+                (Jsonb({"receipt": receipt, "decision": data}), identifier),
             )
             return receipt
         if not plan.private and not allowed(db, vault, identifier):
@@ -392,7 +431,7 @@ def choose_plan(
         plan.token = ""
         db.execute(
             "UPDATE telegram_captures SET article_plan=%s WHERE note_id=%s",
-            (Jsonb(asdict(plan)), identifier),
+            (Jsonb({**asdict(plan), "decision": data}), identifier),
         )
         assert isinstance(identifier, UUID)
         if action != "task":

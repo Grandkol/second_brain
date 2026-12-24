@@ -5,7 +5,7 @@ import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from ruamel.yaml.error import YAMLError
 
-from second_brain.article_access import grant
+from second_brain.article_access import allowed, grant
 from second_brain.task_versions import Connection
 from second_brain.tasks import frontmatter
 from second_brain.vault import read_document
@@ -57,7 +57,11 @@ def choose(database: str, vault: Path, bot_id: int, owner_id: int, data: str) ->
                 "UPDATE article_jobs SET choice=NULL WHERE note_id=%s", (identifier,)
             )
             return "Закладка оставлена без загрузки."
-        permission = grant(db, vault, identifier) if private else None
+        permission = (
+            grant(db, vault, identifier, bookmark=True)
+            if private or allowed(db, vault, identifier, bookmark=True)
+            else None
+        )
         db.execute(
             """UPDATE article_jobs SET choice=NULL,previous=COALESCE(previous, content),content=NULL,
             receipt=NULL,notified=false,started=false,scope=%s,grant_token=%s WHERE note_id=%s""",
@@ -110,7 +114,7 @@ def changed(
                WHERE note_id=%s""",
             (current.decode(), uuid4(), receipt, identifier),
         )
-        if fields["private"]:
+        if fields["private"] or not allowed(db, vault, identifier, bookmark=True):
             db.execute(
                 "UPDATE telegram_captures SET private=true WHERE note_id=%s",
                 (identifier,),

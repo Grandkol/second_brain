@@ -117,17 +117,42 @@ def markdown(node: html.HtmlElement, article: Article) -> str:
     return result
 
 
+def html_encoding(resource: Resource) -> str:
+    if resource.charset:
+        return resource.charset
+    # Inspect the header before falling back to UTF-8. libxml defaults to Latin-1.
+    prefix = resource.data[:4096]
+    if b"charset" in prefix.lower():
+        header = html.document_fromstring(
+            prefix, parser=html.HTMLParser(no_network=True)
+        )
+        for node in header.iter("meta"):
+            if encoding := node.get("charset"):
+                return encoding.strip()
+            if node.get("http-equiv", "").lower() == "content-type":
+                match = re.search(
+                    r"charset\s*=\s*([a-z0-9._-]+)",
+                    node.get("content", ""),
+                    re.IGNORECASE,
+                )
+                if match:
+                    return match[1]
+    return "utf-8"
+
+
 def extract(resource: Resource) -> Article:
     if resource.mime not in ("text/html", "application/xhtml+xml"):
         raise Unavailable("Сайт вернул документ другого формата.")
     try:
         parser = html.HTMLParser(
-            encoding=resource.charset or "utf-8", no_network=True, remove_comments=True
+            encoding=html_encoding(resource), no_network=True, remove_comments=True
         )
         page = html.document_fromstring(resource.data, parser=parser)
     except (ValueError, LookupError, etree.LxmlError):
         raise Unavailable(NO_TEXT) from None
-    password = page.find(".//input[@type='password']") is not None
+    password = any(
+        node.get("type", "").lower() == "password" for node in page.iter("input")
+    )
     meta = {
         (m.get("property") or m.get("name") or "").lower(): plain(m.get("content", ""))
         for m in page.iter("meta")
@@ -167,14 +192,21 @@ def extract(resource: Resource) -> Article:
         title = heading.text_content() or title
         heading.drop_tree()
     text = plain(main.text_content())
+    login_heading = main.tag != "article" and re.fullmatch(
+        r"вход|авторизация|sign in|log ?in", plain(title), re.IGNORECASE
+    )
+    credentials = re.search(
+        r"(?:введите|укажите|enter).{0,60}(?:пароль|password)", text, re.IGNORECASE
+    )
+    gated = re.search(
+        r"(?:войдите|авторизуйтесь).{0,60}(?:чтобы|для чтения|в аккаунт)|(?:sign in|log ?in) (?:to |required)|требуется (?:вход|авторизация)",
+        text,
+        re.IGNORECASE,
+    )
     if (
         (password and not text)
         or len(text) < 1000
-        and re.search(
-            r"(?:войдите|авторизуйтесь).{0,60}(?:чтобы|для чтения|в аккаунт)|(?:sign in|log ?in) (?:to |required)|требуется (?:вход|авторизация)",
-            text,
-            re.IGNORECASE,
-        )
+        and (gated or (password and (login_heading or credentials)))
     ):
         raise Unavailable("Для чтения требуется вход на сайт.")
     if not text:

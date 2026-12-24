@@ -3,12 +3,10 @@ from uuid import UUID, uuid5
 
 from ruamel.yaml.error import YAMLError
 
-from second_brain.article_images import IMAGES
+from second_brain.article_paths import ARTICLES, IMAGES, NOTES, TASKS
 from second_brain.privacy import open_folder, open_sources, reply_sources, shareable
 from second_brain.task_versions import Connection
 from second_brain.vault import WriteFailure
-
-ARTICLES = Path("02 Материалы/Статьи")
 
 
 def permissions(
@@ -29,9 +27,9 @@ def permissions(
         Path("Inbox"),
     ]
     if plan.get("task"):
-        folders.append(Path("04 Задачи"))
+        folders.append(TASKS)
     if plan.get("separate"):
-        folders.append(Path("01 Заметки"))
+        folders.append(NOTES)
     result = []
     for folder in folders:
         for parent in (folder, *folder.parents):
@@ -45,7 +43,9 @@ def permissions(
     return result
 
 
-def allowed(db: Connection, vault: Path, identifier: UUID) -> bool:
+def allowed(
+    db: Connection, vault: Path, identifier: UUID, *, bookmark: bool = False
+) -> bool:
     row = db.execute(
         """SELECT bot_id,chat_id,reply_to FROM telegram_captures
                     WHERE note_id=%s AND NOT private""",
@@ -56,13 +56,30 @@ def allowed(db: Connection, vault: Path, identifier: UUID) -> bool:
             row
             and all(permissions(db, vault, identifier))
             and shareable(db, vault, *row)
+            and (
+                not bookmark or open_sources(vault, {identifier}, db, (row[0], row[1]))
+            )
         )
-    except (OSError, WriteFailure):
+    except (
+        OSError,
+        WriteFailure,
+        ValueError,
+        TypeError,
+        KeyError,
+        YAMLError,
+        RecursionError,
+        OverflowError,
+    ):
         return False
 
 
 def grant(
-    db: Connection, vault: Path, identifier: UUID, *, own_marker: bool = False
+    db: Connection,
+    vault: Path,
+    identifier: UUID,
+    *,
+    own_marker: bool = False,
+    bookmark: bool = False,
 ) -> UUID | None:
     """Bind the explicit download choice to a known source and current restrictions."""
     row = db.execute(
@@ -78,6 +95,8 @@ def grant(
     sources = reply_sources(db, bot, owner, reply, include_private=True)
     if sources is None:
         return None
+    if bookmark:
+        sources.add(identifier)
     try:
         versions: list[tuple[str, bool]] = []
         if sources and not open_sources(

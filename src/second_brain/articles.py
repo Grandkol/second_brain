@@ -3,16 +3,17 @@ import os
 import re
 import unicodedata
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
 import psycopg
 from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import LinkPreviewOptions
 
-from second_brain.article_access import ARTICLES, allowed, grant
+from second_brain.article_access import allowed, grant
 from second_brain.article_content import Article, escape, extract
 from second_brain.article_documents import (
     Progress,
@@ -23,7 +24,8 @@ from second_brain.article_documents import (
     with_comment,
 )
 from second_brain.article_http import BLOCKED, PRIVATE, Unavailable, fetch
-from second_brain.article_images import IMAGES, MISSING, collect, publish_images
+from second_brain.article_images import MISSING, collect, publish_images
+from second_brain.article_paths import ARTICLES, IMAGES
 from second_brain.article_retry import changed, controls, preserve
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.task_versions import Connection
@@ -118,7 +120,7 @@ def pending_acceptance(database: str, bot_id: int, owner_id: int) -> list[UUID]:
         ]
 
 
-def claim(db: Connection, bot_id: int, owner_id: int) -> Job | None:
+def claim(db: Connection, bot_id: int, owner_id: int, now: datetime) -> Job | None:
     lock = db.execute(
         "SELECT pg_try_advisory_lock(hashtextextended(%s,0))",
         (f"articles:{bot_id}:{owner_id}",),
@@ -129,8 +131,9 @@ def claim(db: Connection, bot_id: int, owner_id: int) -> Job | None:
         return cursor.execute(
             """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token,verified
             FROM article_jobs JOIN telegram_captures USING(note_id)
-            WHERE bot_id=%s AND chat_id=%s AND accepted AND NOT notified ORDER BY message_id LIMIT 1""",
-            (bot_id, owner_id),
+            WHERE bot_id=%s AND chat_id=%s AND accepted AND NOT notified
+            AND (notify_after IS NULL OR notify_after <= %s) ORDER BY message_id LIMIT 1""",
+            (bot_id, owner_id, now),
         ).fetchone()
 
 
@@ -141,7 +144,7 @@ async def process_article(
         lambda: psycopg.connect(database, autocommit=True)
     )
     try:
-        job = await asyncio.to_thread(claim, db, bot.id, owner_id)
+        job = await asyncio.to_thread(claim, db, bot.id, owner_id, clock())
         if not job:
             return False
         receipt = job.receipt
@@ -160,10 +163,23 @@ async def process_article(
                 confirmation, db, vault, job.identifier, receipt, clock(), markup
             )
         )
-        await result.send(bot, owner_id, database)
+        try:
+            await result.send(bot, owner_id, database)
+        except (TelegramAPIError, OSError) as exc:
+            await asyncio.to_thread(
+                db.execute,
+                """UPDATE article_jobs SET notify_after=%s, notify_failures=notify_failures+1,
+                   notify_error=%s WHERE note_id=%s""",
+                (
+                    clock() + timedelta(minutes=1),
+                    "telegram" if isinstance(exc, TelegramAPIError) else "transport",
+                    job.identifier,
+                ),
+            )
+            raise
         await asyncio.to_thread(
             db.execute,
-            "UPDATE article_jobs SET notified=true WHERE note_id=%s",
+            "UPDATE article_jobs SET notified=true,notify_after=NULL,notify_error=NULL WHERE note_id=%s",
             (job.identifier,),
         )
         return True
@@ -175,14 +191,20 @@ def authorized(
     db: Connection, vault: Path, job: Job, *, own_marker: bool = False
 ) -> bool:
     if job.scope == "auto":
-        return allowed(db, vault, job.identifier)
+        if not job.previous:
+            return allowed(db, vault, job.identifier)
+        if not allowed(db, vault, job.identifier, bookmark=True):
+            return False
     if not job.grant_token:
         return False
-    if grant(db, vault, job.identifier) == job.grant_token:
+    if grant(db, vault, job.identifier, bookmark=bool(job.previous)) == job.grant_token:
         return True
     return bool(
         own_marker
-        and grant(db, vault, job.identifier, own_marker=True) == job.grant_token
+        and grant(
+            db, vault, job.identifier, own_marker=True, bookmark=bool(job.previous)
+        )
+        == job.grant_token
     )
 
 
@@ -279,14 +301,16 @@ def prepare(
     }
     title = ""
     if article:
+        summary = f"[[05 Конспекты/{job.identifier}-v1]]"
         fields.update(article.fields)
         fields.update(
             type="article",
             version=1,
-            summary_link=f"[[05 Конспекты/{job.identifier}-v1]]",
+            summary_link=summary,
         )
         title = article.fields.get("title", "")
         body = (f"# {escape(title)}\n\n" if title else "") + article.body
+        body += f"\n\n!{summary}"
     else:
         body = reason
         fields["reason"] = reason

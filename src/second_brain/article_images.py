@@ -11,8 +11,8 @@ from PIL import Image
 from second_brain.article_content import Article, image_url
 from second_brain.article_documents import Progress
 from second_brain.article_http import PRIVATE, ImageBudget, Resource, Unavailable, fetch
+from second_brain.article_paths import ARTICLES, IMAGES
 
-IMAGES = Path("08 Вложения/Изображения")
 MISSING = "Некоторые изображения пропущены."
 FORMATS = {
     "image/png": ("PNG", "png"),
@@ -63,7 +63,7 @@ async def collect(
                 if ext:
                     path = IMAGES / identifier.hex / f"{len(seen)}.{ext}"
                     article.images[url] = (
-                        os.path.relpath(path, "02 Материалы/Статьи"),
+                        os.path.relpath(path, ARTICLES),
                         image.data,
                     )
                     continue

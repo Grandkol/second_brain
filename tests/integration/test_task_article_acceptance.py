@@ -85,9 +85,13 @@ def test_control_article_survives_restart_and_offline_copy(tmp_path: Path) -> No
     ]
     positions = [body.index(block) for block in blocks]
     assert positions == sorted(positions)
+    assert (
+        body.count("![[") == 1
+        and f"![[05 Конспекты/{props['id']}-v1]]" in body.splitlines()
+    )
     assert all(
         fragment not in body
-        for fragment in ("Меню", "Реклама", "run()", "<img", "![[", "![фото]")
+        for fragment in ("Меню", "Реклама", "run()", "<img", "![[Включение", "![фото]")
     )
     paths = [
         (article.parent / unquote(link)).resolve()

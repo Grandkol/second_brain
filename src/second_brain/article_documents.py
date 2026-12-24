@@ -14,6 +14,8 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 from ruamel.yaml.error import YAMLError
 
+from second_brain.article_access import allowed
+from second_brain.article_paths import NOTES, TASKS
 from second_brain.event_choices import event_notices
 from second_brain.reminders import reconcile
 from second_brain.series import POLICIES, series_hint
@@ -29,10 +31,23 @@ from second_brain.vault import (
 )
 
 
-def check_name(vault: Path, path: Path) -> None:
-    def canonical(name: str) -> str:
-        return unicodedata.normalize("NFC", name).casefold()
+def canonical(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
 
+
+def source_link(vault: Path, path: Path) -> str:
+    target = path.with_suffix("")
+    name = canonical(path.name)
+    for folder, _, names in vault.walk():
+        if any(
+            canonical(entry) == name and folder / entry != vault / path
+            for entry in names
+        ):
+            return f"[[{target}|{path.stem}]]"
+    return f"[[{target}]]"
+
+
+def check_name(vault: Path, path: Path) -> None:
     try:
         with publication_directory(vault, path.parent) as folder:
             names = os.listdir(folder)
@@ -122,7 +137,7 @@ def publish_results(
         return
     bot_id, owner_id, created, private, plan = row
     source = (
-        {"source_id": str(identifier), "source_link": f"[[{path.with_suffix('')}]]"}
+        {"source_id": str(identifier), "source_link": source_link(vault, path)}
         if path
         else {}
     )
@@ -136,7 +151,7 @@ def publish_results(
         progress.saved.append("Комментарий сохранён")
     if plan["separate"]:
         note_id = UUID(plan["separate"])
-        note = Path("01 Заметки") / f"Заметка {note_id}.md"
+        note = NOTES / f"Заметка {note_id}.md"
         raw = task_markdown({**fields, "id": str(note_id)}, plan["comment"]).encode()
         progress.pending = "Запись заметки не подтверждена."
         check_identity(vault, note, note_id)
@@ -144,7 +159,7 @@ def publish_results(
         progress.saved.append(f"Заметка сохранена · {note.name}")
     if plan["task"]:
         task_id = UUID(plan["task_id"])
-        target = Path("04 Задачи") / f"Задача {task_id}.md"
+        target = TASKS / f"Задача {task_id}.md"
         fields = {
             "id": str(task_id),
             **fields,
@@ -173,6 +188,7 @@ class Receipt(NamedTuple):
     text: str
     markup: InlineKeyboardMarkup | None = None
     event: tuple[Path, UUID, datetime] | None = None
+    standalone_id: UUID | None = None
 
     async def send(self, bot: Bot, owner_id: int, database: str) -> None:
         disabled = LinkPreviewOptions(is_disabled=True)
@@ -192,6 +208,16 @@ class Receipt(NamedTuple):
                     link_preview_options=disabled,
                 )
 
+        if self.standalone_id:
+            await asyncio.to_thread(mark_sent, database, self.standalone_id)
+
+
+def mark_sent(database: str, identifier: UUID) -> None:
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE telegram_captures SET answered=true WHERE note_id=%s", (identifier,)
+        )
+
 
 def confirmation(
     db: Connection,
@@ -203,8 +229,8 @@ def confirmation(
 ) -> Receipt:
     row = db.execute(
         """SELECT bot_id,chat_id,COALESCE((article_plan->>'task_id')::uuid,note_id)
-           FROM telegram_captures WHERE note_id=%s AND answered AND
-           (article_plan->>'task'<>'' OR article_plan ? 'receipt')""",
+           FROM telegram_captures WHERE note_id=%s AND
+           ((answered AND article_plan->>'task'<>'') OR article_plan ? 'receipt')""",
         (identifier,),
     ).fetchone()
     if row and (current := head(db, (row[0], row[1], row[2]))) and not current.conflict:
@@ -231,25 +257,42 @@ def standalone(
     database: str, vault: Path, identifier: UUID, now: datetime
 ) -> str | Receipt:
     try:
-        with psycopg.connect(database) as db:
+        with psycopg.connect(database, autocommit=True) as db:
+            db.execute(
+                "SELECT pg_advisory_lock(hashtextextended(%s,0))", (str(identifier),)
+            )
             row = db.execute(
-                "SELECT article_plan->>'receipt',private FROM telegram_captures WHERE note_id=%s FOR UPDATE",
+                "SELECT article_plan->>'receipt' FROM telegram_captures WHERE note_id=%s",
                 (identifier,),
             ).fetchone()
             if row and row[0]:
-                return str(row[0])
+                return confirmation(db, vault, identifier, str(row[0]), now)._replace(
+                    standalone_id=identifier
+                )
+            private = not allowed(db, vault, identifier)
+            if private:
+                db.execute(
+                    "UPDATE telegram_captures SET private=true WHERE note_id=%s",
+                    (identifier,),
+                )
             progress = Progress(db, vault, identifier)
             publish_results(progress, None)
-            progress.schedule(now)
-            result = "\n".join(progress.saved)
-            if row and row[1]:
-                result = "🔒 " + result
-            db.execute(
-                """UPDATE telegram_captures SET answered=true,pending_text=NULL,article_plan=jsonb_build_object('receipt',%s::text)
-                WHERE note_id=%s""",
-                (result, identifier),
+            if not private and not allowed(db, vault, identifier):
+                raise OSError("Access changed during task publication")
+            with db.transaction():
+                progress.schedule(now)
+                result = "\n".join(progress.saved)
+                if private:
+                    result = "🔒 " + result
+                db.execute(
+                    """UPDATE telegram_captures SET pending_text=NULL,article_plan=jsonb_build_object(
+                    'receipt',%s::text,'task_id',note_id::text,'decision',article_plan->>'decision')
+                    WHERE note_id=%s""",
+                    (result, identifier),
+                )
+            return confirmation(db, vault, identifier, result, now)._replace(
+                standalone_id=identifier
             )
-            return confirmation(db, vault, identifier, result, now)
     except (OSError, InvalidTask):
         return "Запись задачи не подтверждена. Проверьте хранилище."
 

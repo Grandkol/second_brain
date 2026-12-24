@@ -113,6 +113,9 @@ def initialize(database: str) -> None:
         """)
         db.execute("""
             ALTER TABLE article_jobs
+            ADD COLUMN IF NOT EXISTS notify_after timestamptz,
+            ADD COLUMN IF NOT EXISTS notify_failures integer NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS notify_error text,
             ADD COLUMN IF NOT EXISTS previous text,
             ADD COLUMN IF NOT EXISTS verified text[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS partial boolean NOT NULL DEFAULT false,

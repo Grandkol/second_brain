@@ -1,6 +1,6 @@
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from io import StringIO
@@ -116,22 +116,28 @@ def _verify_inbox(vault: Path, root: int, inbox: int) -> None:
 
 
 def _publish(vault: Path, root: int, inbox: int, fd: int, name: str) -> None:
-    _verify_inbox(vault, root, inbox)
-    os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=inbox)
+    _link_verified(inbox, fd, name, lambda: _verify_inbox(vault, root, inbox))
+
+
+def _link_verified(
+    directory: int, fd: int, name: str, verify: Callable[[], None]
+) -> None:
+    verify()
+    os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=directory)
     try:
-        os.fsync(inbox)
+        os.fsync(directory)
     finally:
         try:
-            _verify_inbox(vault, root, inbox)
+            verify()
         except OSError:
             # Remove only our link if the open directory left the Vault.
-            entry = os.stat(name, dir_fd=inbox, follow_symlinks=False)
+            entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if os.path.samestat(entry, os.fstat(fd)):
-                os.unlink(name, dir_fd=inbox)
-                os.fsync(inbox)
+                os.unlink(name, dir_fd=directory)
+                os.fsync(directory)
             raise
     if not os.path.samestat(
-        os.stat(name, dir_fd=inbox, follow_symlinks=False), os.fstat(fd)
+        os.stat(name, dir_fd=directory, follow_symlinks=False), os.fstat(fd)
     ):
         raise OSError("Published file changed")
 
@@ -346,21 +352,7 @@ def publish_file(vault: Path, path: Path, data: bytes) -> None:
                 stream.write(data)
                 stream.flush()
                 os.fsync(fd)
-                verify()
-                os.link(f"/proc/self/fd/{fd}", path.name, dst_dir_fd=directory)
-                try:
-                    os.fsync(directory)
-                finally:
-                    try:
-                        verify()
-                    except OSError:
-                        entry = os.stat(
-                            path.name, dir_fd=directory, follow_symlinks=False
-                        )
-                        if os.path.samestat(entry, os.fstat(fd)):
-                            os.unlink(path.name, dir_fd=directory)
-                            os.fsync(directory)
-                        raise
+                _link_verified(directory, fd, path.name, verify)
         else:
             os.fsync(directory)
         if read_audio(directory, path.name) != data:
