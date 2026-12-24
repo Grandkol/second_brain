@@ -14,7 +14,12 @@ from aiogram.types import LinkPreviewOptions, Message
 
 from second_brain.article_access import ARTICLES, allowed, grant
 from second_brain.article_content import Article, escape, extract
-from second_brain.article_documents import check_identity, publish_results, with_comment
+from second_brain.article_documents import (
+    Progress,
+    check_identity,
+    publish_results,
+    with_comment,
+)
 from second_brain.article_http import BLOCKED, PRIVATE, Unavailable, fetch
 from second_brain.article_images import MISSING, collect, publish_images
 from second_brain.article_retry import changed, controls, preserve
@@ -24,7 +29,6 @@ from second_brain.task_write import replace_document
 from second_brain.tasks import InvalidTask, frontmatter
 from second_brain.vault import (
     publication_directory,
-    publish_file,
     read_document,
     task_markdown,
 )
@@ -114,10 +118,18 @@ class Job(NamedTuple):
     previous: str | None
     scope: str
     grant_token: UUID | None
+    verified: list[str]
 
 
 def pending_acceptance(database: str, bot_id: int, owner_id: int) -> list[UUID]:
     with psycopg.connect(database) as db:
+        # Retry a local failure once per startup, keeping the prepared bytes.
+        db.execute(
+            """UPDATE article_jobs j SET partial=false,receipt=NULL,notified=false
+            FROM telegram_captures c WHERE j.note_id=c.note_id AND c.bot_id=%s AND c.chat_id=%s
+            AND j.partial""",
+            (bot_id, owner_id),
+        )
         return [
             row[0]
             for row in db.execute(
@@ -137,7 +149,7 @@ def claim(db: Connection, bot_id: int, owner_id: int) -> Job | None:
         return None
     with db.cursor(row_factory=psycopg.rows.class_row(Job)) as cursor:
         return cursor.execute(
-            """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token
+            """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token,verified
             FROM article_jobs JOIN telegram_captures USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND accepted AND NOT notified ORDER BY message_id LIMIT 1""",
             (bot_id, owner_id),
@@ -313,12 +325,41 @@ def prepare(
     return job._replace(content=content, path=path)
 
 
+def restrict_prepared(
+    progress: Progress, path: Path, fields: dict[str, object], body: str
+) -> tuple[Path, bytes]:
+    """Close a staged document only while it is still unpublished."""
+    if str(path) in progress.verified:
+        raise OSError("Access changed after publication")
+    try:
+        read_document(progress.vault, path)
+    except FileNotFoundError:
+        pass
+    else:
+        raise OSError("Cannot replace a published document")
+    fields["private"] = True
+    content = task_markdown(fields, body)
+    label = "Статья" if fields["type"] == "article" else "Закладка"
+    path = ARTICLES / material_name(progress.vault, progress.identifier, "", label)
+    check_identity(progress.vault, path, progress.identifier)
+    with progress.db.transaction():
+        progress.db.execute(
+            "UPDATE article_jobs SET path=%s, content=%s WHERE note_id=%s",
+            (str(path), content, progress.identifier),
+        )
+        progress.db.execute(
+            "UPDATE telegram_captures SET private=true WHERE note_id=%s",
+            (progress.identifier,),
+        )
+    return path, content.encode()
+
+
 def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
     assert job.content and job.path
     raw = job.content.encode()
-    fields, _ = frontmatter(raw)
+    fields, body = frontmatter(raw)
     path = Path(job.path)
-    receipt = ""
+    progress = Progress(db, vault, job.identifier, job.verified)
     choice = None
     try:
         check_identity(vault, path, job.identifier)
@@ -328,7 +369,16 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
                 return changed(db, vault, job.identifier, path, job.url)
             if current != raw and not authorized(db, vault, job):
                 return changed(db, vault, job.identifier, path, job.url, access=True)
-        publish_images(db, vault, job.identifier, bool(fields["private"]))
+        private = bool(fields["private"]) or (
+            not job.previous and not allowed(db, vault, job.identifier)
+        )
+        publish_images(progress, private)
+        if not job.previous and not fields["private"]:
+            if not private and not allowed(db, vault, job.identifier):
+                # Stop if a folder was closed during image publication.
+                raise OSError("Access changed during publication")
+            if private:
+                path, raw = restrict_prepared(progress, path, fields, body)
         if job.previous:
             if read_document(vault, path) != raw:
                 if not authorized(db, vault, job):
@@ -344,7 +394,7 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
             if read_document(vault, path) != raw:
                 raise OSError("Unverified publication")
         else:
-            publish_file(vault, path, raw)
+            progress.publish(path, raw)
         receipt = (
             f"Сохранена только ссылка\n{path.name}\n{fields['reason']}"
             if fields["type"] == "bookmark"
@@ -353,9 +403,13 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
         )
         if fields["private"] and "🔒" not in receipt:
             receipt = "🔒 " + receipt
+        progress.saved.insert(0, receipt)
+        if not job.previous:
+            publish_results(progress, path, raw)
         with db.transaction():
-            if not job.previous:
-                receipt += publish_results(db, vault, job.identifier, path, now, raw)
+            progress.schedule(now)
+            receipt = "\n".join(progress.saved)
+            db.execute("DELETE FROM article_images WHERE note_id=%s", (job.identifier,))
             if fields["type"] == "bookmark" and fields["reason"] != BLOCKED:
                 choice = uuid4()
                 receipt += "\nУспешная загрузка дополнит эту закладку."
@@ -364,17 +418,20 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
                 (job.identifier,),
             )
             db.execute(
-                "UPDATE article_jobs SET receipt=%s,choice=%s,previous=NULL WHERE note_id=%s",
+                "UPDATE article_jobs SET receipt=%s,choice=%s,previous=NULL,verified='{}' WHERE note_id=%s",
                 (receipt, choice, job.identifier),
             )
     except (OSError, InvalidTask):
-        receipt = (
-            f"{receipt}\nЗапись связанных файлов не подтверждена. Проверьте версии в хранилище."
-            if receipt
-            else "Не удалось завершить сохранение. Проверьте доступ к хранилищу и запись материала."
+        receipt = "\n".join(
+            [
+                "Не удалось завершить сохранение.",
+                f"UUID материала — {job.identifier}",
+                *progress.saved,
+                f"{progress.pending} Проверьте доступ к хранилищу и версии файлов. После сверки перезапустите бота.",
+            ]
         )
         db.execute(
-            "UPDATE article_jobs SET receipt=%s WHERE note_id=%s",
+            "UPDATE article_jobs SET receipt=%s,partial=true WHERE note_id=%s",
             (receipt, job.identifier),
         )
     return receipt

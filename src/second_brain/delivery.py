@@ -114,6 +114,8 @@ def initialize(database: str) -> None:
         db.execute("""
             ALTER TABLE article_jobs
             ADD COLUMN IF NOT EXISTS previous text,
+            ADD COLUMN IF NOT EXISTS verified text[] NOT NULL DEFAULT '{}',
+            ADD COLUMN IF NOT EXISTS partial boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS scope text NOT NULL DEFAULT 'auto',
             ADD COLUMN IF NOT EXISTS grant_token uuid,
             ADD COLUMN IF NOT EXISTS choice uuid UNIQUE
@@ -126,6 +128,7 @@ def initialize(database: str) -> None:
         db.execute("""
             ALTER TABLE telegram_captures
             ADD COLUMN IF NOT EXISTS article_plan jsonb,
+            ADD COLUMN IF NOT EXISTS article_preview_pending boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS voice_file text,
             ADD COLUMN IF NOT EXISTS voice_mode boolean,
             ADD COLUMN IF NOT EXISTS voice_failed_at timestamptz,

@@ -177,7 +177,7 @@ def planner(
 def store_plan(db: Connection, vault: Path, identifier: UUID, plan: Plan) -> Plan:
     plan.token = uuid4().hex
     db.execute(
-        """UPDATE telegram_captures SET article_plan=%s,private=%s,
+        """UPDATE telegram_captures SET article_plan=%s,private=%s,article_preview_pending=true,
         previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
         (Jsonb(asdict(plan)), plan.private, identifier),
     )
@@ -385,11 +385,25 @@ def choose_plan(
     return standalone(database, vault, identifier, now)
 
 
-def mark_edit(database: str, token: str, message_id: int) -> None:
+def pending_previews(database: str, bot_id: int, owner_id: int) -> list[Plan]:
+    with psycopg.connect(database) as db:
+        return [
+            Plan(**plan)
+            for (plan,) in db.execute(
+                """SELECT article_plan FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
+                AND article_preview_pending AND article_plan->>'token'<>'' ORDER BY message_id""",
+                (bot_id, owner_id),
+            )
+        ]
+
+
+def mark_preview(database: str, token: str, prompt: int | None) -> None:
     with psycopg.connect(database) as db:
         db.execute(
-            "UPDATE telegram_captures SET prompt_ids=array_append(prompt_ids,%s::bigint) WHERE article_plan->>'token'=%s",
-            (message_id, token),
+            """UPDATE telegram_captures SET article_preview_pending=false,
+            prompt_ids=CASE WHEN %s::bigint IS NULL THEN prompt_ids ELSE array_append(prompt_ids,%s::bigint) END
+            WHERE article_plan->>'token'=%s""",
+            (prompt, prompt, token),
         )
 
 
@@ -420,7 +434,9 @@ async def send_plan(
     sent = await bot.send_message(
         owner_id, text, reply_markup=markup, link_preview_options=disabled
     )
-    if result.editing in ("comment", "due", "wording") or (
+    expects_reply = result.editing in ("comment", "due", "wording") or (
         result.warning and not result.editing
-    ):
-        await asyncio.to_thread(mark_edit, database, result.token, sent.message_id)
+    )
+    await asyncio.to_thread(
+        mark_preview, database, result.token, sent.message_id if expects_reply else None
+    )
