@@ -103,6 +103,25 @@ def initialize(database: str) -> None:
                 notified boolean NOT NULL DEFAULT false
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS article_images (
+                note_id uuid REFERENCES article_jobs(note_id),
+                path text NOT NULL,
+                data bytea NOT NULL,
+                PRIMARY KEY (note_id,path)
+            )
+        """)
+        db.execute("""
+            ALTER TABLE article_jobs
+            ADD COLUMN IF NOT EXISTS previous text,
+            ADD COLUMN IF NOT EXISTS scope text NOT NULL DEFAULT 'auto',
+            ADD COLUMN IF NOT EXISTS grant_token uuid,
+            ADD COLUMN IF NOT EXISTS choice uuid UNIQUE
+        """)
+        # A previous dispatcher's private choice never authorizes fresh requests.
+        db.execute(
+            "UPDATE article_jobs SET grant_token=NULL WHERE grant_token IS NOT NULL AND NOT started"
+        )
         # Captures registered before /task always represent notes.
         db.execute("""
             ALTER TABLE telegram_captures

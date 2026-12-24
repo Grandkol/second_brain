@@ -1,8 +1,8 @@
 """Translate untrusted HTML to a small, inert Markdown vocabulary."""
 
 import re
+from dataclasses import dataclass, field
 from html import escape as escape_html
-from typing import NamedTuple
 from urllib.parse import quote, urljoin, urlsplit
 
 from lxml import etree, html
@@ -16,9 +16,25 @@ NOISE = re.compile(
 )
 
 
-class Article(NamedTuple):
+@dataclass
+class Article:
     fields: dict[str, str]
-    body: str
+    root: html.HtmlElement
+    images: dict[str, tuple[str, bytes]] = field(default_factory=dict)
+
+    @property
+    def body(self) -> str:
+        return markdown(self.root, self).strip()
+
+
+def image_url(node: html.HtmlElement, base: str) -> str:
+    try:
+        src = node.get("src", "").strip()
+        if src and not src.startswith("#"):
+            return urljoin(base, src).partition("#")[0]
+    except ValueError:
+        pass
+    return ""
 
 
 def plain(text: str) -> str:
@@ -44,12 +60,17 @@ def link(url: str) -> str:
     return ""
 
 
-def markdown(node: html.HtmlElement, base: str) -> str:
+def markdown(node: html.HtmlElement, article: Article) -> str:
+    base = article.fields["final_url"]
     tag = node.tag
     if tag == "br":
         return "\n"
     if tag == "img":
-        return " [Иллюстрация пропущена] " + escape(node.get("alt", ""))
+        alt = escape(node.get("alt", ""))
+        image = article.images.get(image_url(node, base))
+        if image:
+            return f"![{alt}]({quote(image[0])})"
+        return " [Иллюстрация пропущена] " + alt
     if tag in ("pre", "code"):
         text = node.text_content()
         width = max((len(run) for run in re.findall(r"`+", text)), default=0) + 1
@@ -63,7 +84,9 @@ def markdown(node: html.HtmlElement, base: str) -> str:
         rows = []
         for row in node.iter("tr"):
             cells = [
-                plain(markdown(cell, base)) for cell in row if cell.tag in {"th", "td"}
+                plain(markdown(cell, article))
+                for cell in row
+                if cell.tag in {"th", "td"}
             ]
             if cells:
                 rows.append("| " + " | ".join(cells) + " |")
@@ -71,7 +94,7 @@ def markdown(node: html.HtmlElement, base: str) -> str:
                     rows.append("| " + " | ".join("---" for _ in cells) + " |")
         return "\n\n" + "\n".join(rows) + "\n\n"
     result = escape(node.text or "") + "".join(
-        markdown(child, base) + escape(child.tail or "") for child in node
+        markdown(child, article) + escape(child.tail or "") for child in node
     )
     text = result.strip()
     if tag == "a" and text:
@@ -160,5 +183,4 @@ def extract(resource: Resource) -> Article:
         "published": meta.get("article:published_time", "") or meta.get("date", ""),
         "final_url": resource.url,
     }
-    body = markdown(main, resource.url).strip()
-    return Article({k: v for k, v in fields.items() if v}, body)
+    return Article({k: v for k, v in fields.items() if v}, main)

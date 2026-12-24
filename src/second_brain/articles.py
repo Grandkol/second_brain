@@ -6,29 +6,29 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 from aiogram import Bot
 from aiogram.types import LinkPreviewOptions, Message
 from ruamel.yaml.error import YAMLError
 
+from second_brain.article_access import ARTICLES, allowed, grant
 from second_brain.article_content import Article, escape, extract
-from second_brain.article_http import PRIVATE, Unavailable, fetch
+from second_brain.article_http import BLOCKED, PRIVATE, Unavailable, fetch
+from second_brain.article_images import MISSING, collect, publish_images
+from second_brain.article_retry import changed, controls, preserve
 from second_brain.delivery import Capture, MessageKey, register_capture
-from second_brain.privacy import open_folder, shareable
 from second_brain.task_versions import Connection
+from second_brain.task_write import replace_document
 from second_brain.tasks import frontmatter
 from second_brain.vault import (
-    WriteFailure,
     publication_directory,
     publish_file,
     read_document,
     task_markdown,
 )
 
-ARTICLES = Path("02 Материалы/Статьи")
-IMAGES = Path("08 Вложения/Изображения")
 ACCEPTED = "Ссылка принята"
 
 
@@ -54,32 +54,6 @@ def single_url(message: Message) -> str | None:
     if raw.count("(") != raw.count(")"):
         return None
     return raw
-
-
-def folders_open(vault: Path) -> bool:
-    for folder in (ARTICLES, IMAGES):
-        for parent in (folder, *folder.parents):
-            try:
-                if not open_folder(vault, parent):
-                    return False
-                break
-            except FileNotFoundError:
-                continue
-        else:
-            return False
-    return True
-
-
-def allowed(db: Connection, vault: Path, identifier: UUID) -> bool:
-    row = db.execute(
-        """SELECT bot_id,chat_id,reply_to FROM telegram_captures
-                    WHERE note_id=%s AND NOT private""",
-        (identifier,),
-    ).fetchone()
-    try:
-        return bool(row and folders_open(vault) and shareable(db, vault, *row))
-    except (OSError, WriteFailure):
-        return False
 
 
 def register_article(
@@ -137,6 +111,9 @@ class Job(NamedTuple):
     path: str | None
     content: str | None
     receipt: str | None
+    previous: str | None
+    scope: str
+    grant_token: UUID | None
 
 
 def pending_acceptance(database: str, bot_id: int, owner_id: int) -> list[UUID]:
@@ -160,7 +137,7 @@ def claim(db: Connection, bot_id: int, owner_id: int) -> Job | None:
         return None
     with db.cursor(row_factory=psycopg.rows.class_row(Job)) as cursor:
         return cursor.execute(
-            """SELECT note_id AS identifier,url,created,started,path,content,receipt
+            """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token
             FROM article_jobs JOIN telegram_captures USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND accepted AND NOT notified ORDER BY message_id LIMIT 1""",
             (bot_id, owner_id),
@@ -186,7 +163,10 @@ async def process_article(
                 )
             receipt = await asyncio.to_thread(publish, db, vault, job)
         await bot.send_message(
-            owner_id, receipt, link_preview_options=LinkPreviewOptions(is_disabled=True)
+            owner_id,
+            receipt,
+            reply_markup=await asyncio.to_thread(controls, db, job.identifier),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
         await asyncio.to_thread(
             db.execute,
@@ -198,7 +178,27 @@ async def process_article(
         await asyncio.to_thread(db.close)
 
 
+def authorized(db: Connection, vault: Path, job: Job) -> bool:
+    if job.scope == "auto":
+        return allowed(db, vault, job.identifier)
+    return bool(job.grant_token and grant(db, vault, job.identifier) == job.grant_token)
+
+
 async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | None, str]:
+    if job.scope == "bookmark":
+        return None, "Вы выбрали сохранение ссылки без загрузки."
+
+    def permitted() -> bool:
+        if job.previous and job.path:
+            try:
+                path = Path(job.path)
+                check_identity(vault, path, job.identifier)
+                if read_document(vault, path) != job.previous.encode():
+                    return False
+            except OSError:
+                return False
+        return authorized(db, vault, job)
+
     if job.started:
         return None, "Предыдущая загрузка была прервана."
     await asyncio.to_thread(
@@ -207,10 +207,17 @@ async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | Non
         (job.identifier,),
     )
     try:
+        article = None
         async with asyncio.timeout(30):
-            page = await fetch(job.url, lambda: allowed(db, vault, job.identifier))
-            return await asyncio.to_thread(extract, page), ""
+            page = await fetch(job.url, permitted)
+            article = await asyncio.to_thread(extract, page)
+            if job.scope != "text":
+                await collect(article, job.identifier, permitted)
+            return article, ""
     except TimeoutError:
+        if article:
+            article.fields["reason"] = MISSING
+            return article, ""
         return None, "Время ожидания сайта истекло."
     except Unavailable as error:
         return None, str(error)
@@ -249,7 +256,9 @@ def prepare(
     article: Article | None,
     reason: str,
 ) -> Job:
-    private = reason == PRIVATE or not allowed(db, vault, job.identifier)
+    private = (not job.previous and reason == PRIVATE) or not allowed(
+        db, vault, job.identifier
+    )
     fields: dict[str, object] = {
         "id": str(job.identifier),
         "url": job.url,
@@ -272,8 +281,10 @@ def prepare(
     else:
         body = reason
         fields["reason"] = reason
+    if job.previous:
+        body = preserve(job.previous, fields, body)
     content = task_markdown(fields, body)
-    path = str(
+    path = job.path or str(
         ARTICLES
         / material_name(
             vault,
@@ -283,6 +294,12 @@ def prepare(
         )
     )
     with db.transaction():
+        if article:
+            for path_name, data in article.images.values():
+                db.execute(
+                    "INSERT INTO article_images(note_id,path,data) VALUES (%s,%s,%b)",
+                    (job.identifier, path_name, data),
+                )
         db.execute(
             "UPDATE article_jobs SET path=%s, content=%s WHERE note_id=%s",
             (path, content, job.identifier),
@@ -319,14 +336,43 @@ def publish(db: Connection, vault: Path, job: Job) -> str:
     raw = job.content.encode()
     fields, _ = frontmatter(raw)
     path = Path(job.path)
+    choice = None
     try:
         check_identity(vault, path, job.identifier)
-        publish_file(vault, path, raw)
+        if job.previous:
+            current = read_document(vault, path)
+            if current not in (raw, job.previous.encode()):
+                return changed(db, vault, job.identifier, path, job.url)
+            if current != raw and not authorized(db, vault, job):
+                return changed(db, vault, job.identifier, path, job.url, access=True)
+        publish_images(db, vault, job.identifier, bool(fields["private"]))
+        if job.previous:
+            if read_document(vault, path) != raw:
+                if not authorized(db, vault, job):
+                    return changed(
+                        db, vault, job.identifier, path, job.url, access=True
+                    )
+                try:
+                    replace_document(vault, path, job.previous.encode(), raw)
+                except OSError:
+                    if read_document(vault, path) != job.previous.encode():
+                        return changed(db, vault, job.identifier, path, job.url)
+                    raise
+            if read_document(vault, path) != raw:
+                raise OSError("Unverified publication")
+        else:
+            publish_file(vault, path, raw)
         receipt = (
             f"Сохранена только ссылка\n{path.name}\n{fields['reason']}"
             if fields["type"] == "bookmark"
             else f"Статья сохранена на сервере\n{path.name}"
+            + (f"\n{fields['reason']}" if "reason" in fields else "")
         )
+        if fields["private"] and "🔒" not in receipt:
+            receipt = "🔒 " + receipt
+        if fields["type"] == "bookmark" and fields["reason"] != BLOCKED:
+            choice = uuid4()
+            receipt += "\nУспешная загрузка дополнит эту закладку."
     except OSError:
         receipt = "Не удалось завершить сохранение. Проверьте доступ к хранилищу и запись материала."
     else:
@@ -335,6 +381,7 @@ def publish(db: Connection, vault: Path, job: Job) -> str:
             (job.identifier,),
         )
     db.execute(
-        "UPDATE article_jobs SET receipt=%s WHERE note_id=%s", (receipt, job.identifier)
+        "UPDATE article_jobs SET receipt=%s,choice=%s,previous=NULL WHERE note_id=%s",
+        (receipt, choice, job.identifier),
     )
     return receipt

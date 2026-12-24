@@ -21,6 +21,7 @@ from aiogram.types import (
     Message,
 )
 
+from second_brain.article_retry import choose as choose_article
 from second_brain.articles import (
     accept,
     pending_acceptance,
@@ -576,6 +577,15 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch("book:(?:auto|text|images|keep):[0-9a-f]{32}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await message.answer(
+                await asyncio.to_thread(
+                    choose_article, database, vault, bot.id, owner_id, data
+                )
+            )
+            return
         if speech and re.fullmatch("voice:[0-9a-f]{32}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
