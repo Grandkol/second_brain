@@ -1,0 +1,384 @@
+"""Review a mixed Telegram message before queuing any network or file operation."""
+
+import asyncio
+import re
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import psycopg
+from aiogram import Bot
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
+from psycopg.types.json import Jsonb
+
+from second_brain.article_documents import standalone
+from second_brain.articles import accept, allowed
+from second_brain.delivery import Capture, MessageKey, register_capture
+from second_brain.intent import ACTION, local_intent
+from second_brain.preferences import read_preferences, reminder_preferences
+from second_brain.privacy import privacy_mode
+from second_brain.task_batches import Planning, instructions
+from second_brain.task_planning import TaskTiming
+from second_brain.task_versions import Connection
+from second_brain.tasks import schedule
+
+
+@dataclass
+class Plan:
+    token: str
+    url: str
+    private: bool
+    comment: str
+    task: str
+    timing: dict[str, object]
+    task_id: str
+
+    uncertain: bool = False
+    separate: str = ""
+    editing: str = ""
+    warning: str = ""
+    known: str | None = None
+
+    def buttons(self) -> dict[str, str]:
+        buttons: dict[str, str] = {}
+        if not self.url:
+            buttons["note"] = "Сохранить заметку"
+        elif self.editing == "edit":
+            buttons["comment"] = "Комментарий"
+            buttons["wording"] = "Поручение"
+            if self.task:
+                buttons["due"] = "Срок"
+        elif not self.editing:
+            if self.warning:
+                buttons.update(due="Уточнить срок", undated="Без срока")
+            else:
+                buttons["all"] = "Создать всё"
+            buttons["material"] = "Только материал"
+            if self.task and not self.warning:
+                buttons["task"] = "Только задача"
+            if self.comment:
+                buttons["separate"] = (
+                    "В комментарий" if self.separate else "Отдельная заметка"
+                )
+            buttons["edit"] = "Изменить"
+        buttons["cancel"] = "Отмена"
+        return buttons
+
+    def preview(self) -> str:
+        if not self.url:
+            return (
+                ("🔒 " if self.private else "")
+                + "Не могу выделить один адрес и одно поручение. Сохраните весь текст как заметку или пришлите материал отдельно."
+            )
+        if self.editing == "edit":
+            return "Что изменить в плане?"
+        if self.editing:
+            field = {
+                "comment": "новый комментарий",
+                "due": "новый срок",
+                "wording": "одно поручение со сроком",
+            }[self.editing]
+            return f"Пришлите {field} в ответ на это сообщение."
+        mode = "🔒 Приватный" if self.private else "Обычный"
+        scope = "Только ссылка без загрузки" if self.private else "Текст и изображения"
+        lines = [f"Проверьте план · {mode}", self.url, scope]
+        if self.comment:
+            kind = "Отдельная заметка" if self.separate else "Комментарий"
+            lines.append(f"{kind} · {self.comment}")
+        if self.uncertain:
+            lines.append(
+                "Это поручение? Для сохранения фразы как комментария выберите «Только материал»."
+            )
+        if self.task:
+            lines.extend(
+                [
+                    f"Задача · {self.task}",
+                    self.warning or schedule(self.timing).describe(),
+                ]
+            )
+        return "\n".join(lines)
+
+
+def mixed(message: Message) -> tuple[str, str] | None:
+    text = message.text or ""
+    if any(e.type == "text_link" for e in message.entities or ()) or re.search(
+        r"\]\(https?://", text, re.IGNORECASE
+    ):
+        return None
+    match = re.search(r"https?://[^\s<>]+", text, re.IGNORECASE)
+    if not match:
+        return None
+    if len(re.findall(r"https?://", text, re.IGNORECASE)) != 1:
+        return "", ""
+    for entity in message.entities or ():
+        if entity.type == "url":
+            extracted = entity.extract_from(text)
+            if match[0].startswith(extracted) and extracted:
+                return extracted, (
+                    text[: match.start()] + text[match.start() + len(extracted) :]
+                ).strip()
+            return "", ""
+    url = match[0].rstrip(".,;:!?…")
+    head, tail = text[: match.start()], text[match.end() :]
+    for left, right in ("()", "[]", "«»"):
+        if (
+            head.endswith(left)
+            and url.endswith(right)
+            and url.count(right) > url.count(left)
+        ):
+            head, url = head[:-1], url[:-1]
+    if url.count("(") != url.count(")") or not re.match(
+        r"https?://[^/\s?#]", url, re.IGNORECASE
+    ):
+        return "", ""
+    return url, (head + tail).strip()
+
+
+def planner(
+    db: Connection, key: MessageKey, payload: Capture, now: datetime
+) -> Planning:
+    prefs = read_preferences(
+        db, key.bot_id, key.chat_id, payload.zone, payload.created, key.message_id
+    )
+    return Planning(
+        TaskTiming(payload.created, prefs.zone, now, prefs.next_week, prefs.clock),
+        reminder_preferences(
+            db, key.bot_id, key.chat_id, payload.created, key.message_id
+        ),
+    )
+
+
+def store_plan(db: Connection, identifier: UUID, plan: Plan) -> Plan:
+    plan.token = uuid4().hex
+    db.execute(
+        """UPDATE telegram_captures SET article_plan=%s,private=%s,
+        previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
+        (Jsonb(asdict(plan)), plan.private, identifier),
+    )
+    return plan
+
+
+def start_plan(
+    database: str,
+    vault: Path,
+    key: MessageKey,
+    payload: Capture,
+    parts: tuple[str, str],
+    now: datetime,
+) -> Plan | UUID | str:
+    with psycopg.connect(database) as db:
+        resume = register_capture(db, key, payload)
+        identifier, stored = (
+            db.execute(
+                "SELECT note_id,article_plan FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s",
+                key,
+            ).fetchone()
+            or ()
+        )
+        if resume:
+            if not stored:
+                return "Ввод уже принят."
+            if stored.get("token"):
+                return Plan(**stored)
+            if stored.get("receipt"):
+                return str(stored["receipt"])
+            job = db.execute(
+                "SELECT receipt FROM article_jobs WHERE note_id=%s", (identifier,)
+            ).fetchone()
+            if job:
+                assert isinstance(identifier, UUID)
+                return str(job[0]) if job[0] else identifier
+            return "Проверьте результат записи задачи."
+        planning = planner(db, key, payload, now)
+        url, text = parts
+        comments = []
+        task = ""
+        uncertain = False
+        for line in text.splitlines():
+            intent = local_intent(line)
+            if intent != "note":
+                uncertain = intent is None
+                if (
+                    task
+                    or instructions(line)
+                    or re.search(rf"{ACTION}.*?\sи\s+{ACTION}", line, re.IGNORECASE)
+                ):
+                    url = ""
+                    break
+                task = line
+            else:
+                comments.append(line)
+        entry = planning.parse(task, None)
+        title = re.sub(
+            r"(?i)^прочитать(?=\s+(?:завтра|сегодня)|$)", "Прочитать статью", task
+        )
+        plan = Plan(
+            "",
+            url,
+            not allowed(db, vault, identifier),
+            "\n".join(comments),
+            title,
+            entry.plan,
+            str(uuid4()),
+            uncertain=uncertain,
+            warning=entry.warning,
+            known=entry.known,
+        )
+        return store_plan(db, identifier, plan)
+
+
+def answer_plan(
+    database: str, vault: Path, key: MessageKey, payload: Capture, now: datetime
+) -> Plan | str | None:
+    with psycopg.connect(database) as db:
+        row = db.execute(
+            """SELECT note_id,article_plan,%s=ANY(prompt_ids) FROM telegram_captures
+            WHERE bot_id=%s AND chat_id=%s AND article_plan IS NOT NULL AND %s=ANY(prompt_ids||previous_prompt_ids)
+            FOR UPDATE""",
+            (payload.reply_to, key.bot_id, key.chat_id, payload.reply_to),
+        ).fetchone()
+        if not row:
+            return None
+        identifier, stored, current = row
+        if not current or not stored.get("token"):
+            return "Ответьте на актуальный вопрос."
+        plan = Plan(**stored)
+        enabled, once = privacy_mode(db, key.bot_id, key.chat_id)
+        plan.private = (
+            plan.private or enabled or once or not allowed(db, vault, identifier)
+        )
+        if once:
+            db.execute(
+                "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s AND last_command<%s",
+                key,
+            )
+        if plan.editing == "comment":
+            plan.comment = payload.text
+        else:
+            planning = planner(db, key, payload, now)
+            if plan.editing == "wording":
+                if instructions(payload.text) or re.search(
+                    r"https?://", payload.text, re.IGNORECASE
+                ):
+                    plan.warning = "Пришлите одно поручение без ссылки."
+                    return store_plan(db, identifier, plan)
+                plan.task = payload.text
+                plan.uncertain = False
+                entry = planning.parse(plan.task, None)
+            else:
+                entry = planning.parse(plan.task, plan.known, payload.text)
+            if plan.editing != "wording" and not entry.warning and not entry.plan:
+                entry.warning = "Уточните дату или время задачи"
+            plan.timing, plan.known, plan.warning = (
+                entry.plan,
+                entry.known,
+                entry.warning,
+            )
+        plan.editing = ""
+        return store_plan(db, identifier, plan)
+
+
+def choose_plan(
+    database: str, vault: Path, bot_id: int, owner_id: int, data: str, now: datetime
+) -> Plan | UUID | str | MessageKey | None:
+    _, token, action = data.split(":")
+    with psycopg.connect(database) as db:
+        row = db.execute(
+            """SELECT note_id,article_plan,message_id FROM telegram_captures
+            WHERE bot_id=%s AND chat_id=%s AND article_plan->>'token'=%s FOR UPDATE""",
+            (bot_id, owner_id, token),
+        ).fetchone()
+        if not row:
+            return None
+        identifier, stored, message_id = row
+        plan = Plan(**stored)
+        if action not in plan.buttons():
+            return None
+        if action == "undated":
+            plan.timing = {}
+            plan.warning = ""
+            plan.known = None
+            return store_plan(db, identifier, plan)
+        if action == "separate":
+            plan.separate = "" if plan.separate else str(uuid4())
+            return store_plan(db, identifier, plan)
+        if action == "note":
+            db.execute(
+                "UPDATE telegram_captures SET article_plan=NULL WHERE note_id=%s",
+                (identifier,),
+            )
+            return MessageKey(bot_id, owner_id, message_id)
+        if action == "cancel":
+            receipt = "План отменён."
+            db.execute(
+                """UPDATE telegram_captures SET article_plan=%s,answered=true,pending_text=NULL WHERE note_id=%s""",
+                (Jsonb({"receipt": receipt}), identifier),
+            )
+            return receipt
+        if action == "material":
+            if plan.uncertain:
+                plan.comment = (plan.comment + "\n" + plan.task).strip()
+            plan.task = ""
+            plan.timing = {}
+        elif action not in ("all", "task"):
+            plan.editing = action
+            return store_plan(db, identifier, plan)
+        if action == "task":
+            plan.task_id = str(identifier)
+            plan.comment = plan.separate = ""
+        plan.token = ""
+        db.execute(
+            "UPDATE telegram_captures SET article_plan=%s WHERE note_id=%s",
+            (Jsonb(asdict(plan)), identifier),
+        )
+        assert isinstance(identifier, UUID)
+        if action != "task":
+            db.execute(
+                "INSERT INTO article_jobs(note_id,url) VALUES (%s,%s)",
+                (identifier, plan.url),
+            )
+            return identifier
+    return standalone(database, vault, identifier, now)
+
+
+def mark_edit(database: str, token: str, message_id: int) -> None:
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE telegram_captures SET prompt_ids=array_append(prompt_ids,%s::bigint) WHERE article_plan->>'token'=%s",
+            (message_id, token),
+        )
+
+
+async def send_plan(
+    bot: Bot, owner_id: int, database: str, result: Plan | UUID | str
+) -> None:
+    if isinstance(result, UUID):
+        await accept(bot, owner_id, database, result, None)
+        return
+    disabled = LinkPreviewOptions(is_disabled=True)
+    if isinstance(result, str):
+        await bot.send_message(owner_id, result, link_preview_options=disabled)
+        return
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=label, callback_data=f"plan:{result.token}:{action}"
+                )
+            ]
+            for action, label in result.buttons().items()
+        ]
+    )
+    sent = await bot.send_message(
+        owner_id, result.preview(), reply_markup=markup, link_preview_options=disabled
+    )
+    if result.editing in ("comment", "due", "wording") or (
+        result.warning and not result.editing
+    ):
+        await asyncio.to_thread(mark_edit, database, result.token, sent.message_id)

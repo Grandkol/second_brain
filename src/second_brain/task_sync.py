@@ -141,11 +141,13 @@ def scan(
             row[0]
             for row in db.execute(
                 """SELECT note_id FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND pending_text IS NOT NULL
+                UNION ALL SELECT (article_plan->>'task_id')::uuid FROM telegram_captures
+                WHERE bot_id=%s AND chat_id=%s AND pending_text IS NOT NULL AND article_plan ? 'task_id'
                 UNION ALL SELECT id::uuid FROM telegram_captures,
                 jsonb_array_elements_text(plan->'ids') WITH ORDINALITY AS items(id, position)
                 WHERE bot_id=%s AND chat_id=%s AND batch IS NOT NULL AND pending_text IS NOT NULL
                   AND position > (plan->>'saved')::int""",
-                (*owner, *owner),
+                (*owner, *owner, *owner),
             )
         }
         seen = {doc.identifier for doc in files}

@@ -11,19 +11,18 @@ from uuid import UUID
 import psycopg
 from aiogram import Bot
 from aiogram.types import LinkPreviewOptions, Message
-from ruamel.yaml.error import YAMLError
 
 from second_brain.article_content import Article, escape, extract
+from second_brain.article_documents import check_identity, publish_results, with_comment
 from second_brain.article_http import PRIVATE, Unavailable, fetch
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.privacy import open_folder, shareable
 from second_brain.task_versions import Connection
-from second_brain.tasks import frontmatter
+from second_brain.tasks import InvalidTask, frontmatter
 from second_brain.vault import (
     WriteFailure,
     publication_directory,
     publish_file,
-    read_document,
     task_markdown,
 )
 
@@ -184,7 +183,7 @@ async def process_article(
                 job = await asyncio.to_thread(
                     prepare, db, vault, job, clock(), article, reason
                 )
-            receipt = await asyncio.to_thread(publish, db, vault, job)
+            receipt = await asyncio.to_thread(publish, db, vault, job, clock())
         await bot.send_message(
             owner_id, receipt, link_preview_options=LinkPreviewOptions(is_disabled=True)
         )
@@ -272,7 +271,7 @@ def prepare(
     else:
         body = reason
         fields["reason"] = reason
-    content = task_markdown(fields, body)
+    content = task_markdown(fields, with_comment(db, job.identifier, body))
     path = str(
         ARTICLES
         / material_name(
@@ -294,31 +293,12 @@ def prepare(
     return job._replace(content=content, path=path)
 
 
-def check_identity(vault: Path, expected: Path, identifier: UUID) -> None:
-    def fail(error: OSError) -> None:
-        raise error
-
-    for folder, _, names in vault.walk(on_error=fail):
-        for name in names:
-            relative = (folder / name).relative_to(vault)
-            if relative == expected or relative.suffix.lower() != ".md":
-                continue
-            raw = read_document(vault, relative)
-            if identifier.hex.encode() not in raw.lower().replace(b"-", b""):
-                continue
-            try:
-                fields, _ = frontmatter(raw)
-                if "id" in fields and UUID(str(fields["id"])) == identifier:
-                    raise OSError("Document moved or duplicated")
-            except (ValueError, TypeError, YAMLError, OverflowError, RecursionError):
-                raise OSError("Ambiguous document") from None
-
-
-def publish(db: Connection, vault: Path, job: Job) -> str:
+def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
     assert job.content and job.path
     raw = job.content.encode()
     fields, _ = frontmatter(raw)
     path = Path(job.path)
+    receipt = ""
     try:
         check_identity(vault, path, job.identifier)
         publish_file(vault, path, raw)
@@ -327,14 +307,24 @@ def publish(db: Connection, vault: Path, job: Job) -> str:
             if fields["type"] == "bookmark"
             else f"Статья сохранена на сервере\n{path.name}"
         )
-    except OSError:
-        receipt = "Не удалось завершить сохранение. Проверьте доступ к хранилищу и запись материала."
-    else:
-        db.execute(
-            "UPDATE telegram_captures SET pending_text=NULL,answered=true WHERE note_id=%s",
-            (job.identifier,),
+        with db.transaction():
+            receipt += publish_results(db, vault, job.identifier, path, now, raw)
+            db.execute(
+                "UPDATE telegram_captures SET pending_text=NULL,answered=true WHERE note_id=%s",
+                (job.identifier,),
+            )
+            db.execute(
+                "UPDATE article_jobs SET receipt=%s WHERE note_id=%s",
+                (receipt, job.identifier),
+            )
+    except (OSError, InvalidTask):
+        receipt = (
+            f"{receipt}\nЗапись связанных файлов не подтверждена. Проверьте версии в хранилище."
+            if receipt
+            else "Не удалось завершить сохранение. Проверьте доступ к хранилищу и запись материала."
         )
-    db.execute(
-        "UPDATE article_jobs SET receipt=%s WHERE note_id=%s", (receipt, job.identifier)
-    )
+        db.execute(
+            "UPDATE article_jobs SET receipt=%s WHERE note_id=%s",
+            (receipt, job.identifier),
+        )
     return receipt

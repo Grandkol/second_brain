@@ -21,6 +21,14 @@ from aiogram.types import (
     Message,
 )
 
+from second_brain.article_documents import pending_standalone, standalone
+from second_brain.article_plans import (
+    answer_plan,
+    choose_plan,
+    mixed,
+    send_plan,
+    start_plan,
+)
 from second_brain.articles import (
     accept,
     pending_acceptance,
@@ -272,6 +280,23 @@ def create_dispatcher(
                     sent=message.date,
                 ):
                     return
+                change = await asyncio.to_thread(
+                    answer_plan,
+                    database,
+                    vault,
+                    MessageKey(bot.id, owner_id, message.message_id),
+                    Capture(
+                        message.date,
+                        text,
+                        "note",
+                        zone,
+                        reply_to=message.reply_to_message.message_id,
+                    ),
+                    clock(),
+                )
+                if change:
+                    await send_plan(bot, owner_id, database, change)
+                    return
                 reply = await asyncio.to_thread(
                     reply_key,
                     database,
@@ -304,7 +329,12 @@ def create_dispatcher(
                 else "Пришлите текст заметки отдельно или после /note."
             )
             return
-        if database and not command and not prompted and (url := single_url(message)):
+        if (
+            database
+            and not command
+            and not prompted
+            and ((url := single_url(message)) or (parts := mixed(message)))
+        ):
             payload = Capture(
                 message.date,
                 text,
@@ -318,6 +348,19 @@ def create_dispatcher(
                 else None,
             )
             try:
+                if not url:
+                    assert parts
+                    result = await asyncio.to_thread(
+                        start_plan,
+                        database,
+                        vault,
+                        MessageKey(bot.id, owner_id, message.message_id),
+                        payload,
+                        parts,
+                        clock(),
+                    )
+                    await send_plan(bot, owner_id, database, result)
+                    return
                 article = await asyncio.to_thread(
                     register_article,
                     database,
@@ -576,6 +619,17 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            decision = await asyncio.to_thread(
+                choose_plan, database, vault, bot.id, owner_id, data, clock()
+            )
+            if isinstance(decision, MessageKey):
+                await deliver(bot, decision.message_id, None)
+            elif decision:
+                await send_plan(bot, owner_id, database, decision)
+            return
         if speech and re.fullmatch("voice:[0-9a-f]{32}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -752,6 +806,13 @@ def create_dispatcher(
                 pending_acceptance, database, bot.id, owner_id
             ):
                 await accept(bot, owner_id, database, identifier, None)
+            for identifier in await asyncio.to_thread(
+                pending_standalone, database, bot.id, owner_id
+            ):
+                result = await asyncio.to_thread(
+                    standalone, database, vault, identifier, clock()
+                )
+                await send_plan(bot, owner_id, database, result)
             for token in tokens:
                 await handle_action(bot, token)
             for message_id in ids:

@@ -106,6 +106,7 @@ def initialize(database: str) -> None:
         # Captures registered before /task always represent notes.
         db.execute("""
             ALTER TABLE telegram_captures
+            ADD COLUMN IF NOT EXISTS article_plan jsonb,
             ADD COLUMN IF NOT EXISTS voice_file text,
             ADD COLUMN IF NOT EXISTS voice_mode boolean,
             ADD COLUMN IF NOT EXISTS voice_failed_at timestamptz,
@@ -143,6 +144,7 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
             """
             SELECT message_id FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND NOT answered
+              AND article_plan IS NULL
               AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id)
               AND (voice_retry IS NULL OR (batch IS NOT NULL AND plan IS NOT NULL))
               AND (voice_file IS NULL OR pending_text IS DISTINCT FROM '')
