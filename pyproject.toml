@@ -4,6 +4,8 @@ version = "0.1.0"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "aiogram>=3,<4",
+    "aiohttp>=3.14.5,<4",
+    "lxml>=6,<7",
     "psycopg[binary]>=3,<4",
     "ruamel-yaml>=0.18,<0.20",
 ]
@@ -17,7 +19,12 @@ required-version = "==0.11.12"
 cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
 
 [dependency-groups]
-dev = ["ruff", "mypy", { include-group = "integration" }]
+dev = [
+    "ruff",
+    "mypy",
+    "types-lxml>=2026.2.16",
+    { include-group = "integration" },
+]
 integration = ["pytest"]
 
 [tool.mypy]

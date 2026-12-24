@@ -21,6 +21,13 @@ from aiogram.types import (
     Message,
 )
 
+from second_brain.articles import (
+    accept,
+    pending_acceptance,
+    process_article,
+    register_article,
+    single_url,
+)
 from second_brain.calendar_series import choice_label
 from second_brain.delivery import (
     Cancelled,
@@ -297,6 +304,33 @@ def create_dispatcher(
                 else "Пришлите текст заметки отдельно или после /note."
             )
             return
+        if database and not command and not prompted and (url := single_url(message)):
+            payload = Capture(
+                message.date,
+                text,
+                "note",
+                zone,
+                False,
+                message.reply_to_message.message_id
+                if message.reply_to_message
+                else -1
+                if message.external_reply
+                else None,
+            )
+            try:
+                article = await asyncio.to_thread(
+                    register_article,
+                    database,
+                    vault,
+                    MessageKey(bot.id, owner_id, message.message_id),
+                    payload,
+                    url,
+                )
+                if article:
+                    await accept(bot, owner_id, database, *article)
+                    return
+            except psycopg.Error:
+                await registration_failed(bot)
         if (
             database
             and not command
@@ -714,6 +748,10 @@ def create_dispatcher(
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
+            for identifier in await asyncio.to_thread(
+                pending_acceptance, database, bot.id, owner_id
+            ):
+                await accept(bot, owner_id, database, identifier, None)
             for token in tokens:
                 await handle_action(bot, token)
             for message_id in ids:
@@ -1016,6 +1054,14 @@ async def run_bot(
                 failed = True
             await asyncio.sleep(1)
 
+    async def articles() -> None:
+        await schedules_ready.wait()
+        while True:
+            with suppress(psycopg.OperationalError, TelegramAPIError, OSError):
+                if await process_article(bot, owner_id, vault, database, clock):
+                    continue
+            await asyncio.sleep(1)
+
     async def refresh() -> None:
         await schedules_ready.wait()
         while True:
@@ -1056,6 +1102,7 @@ async def run_bot(
         jobs = [
             asyncio.create_task(poll()),
             asyncio.create_task(worker()),
+            asyncio.create_task(articles()),
             asyncio.create_task(refresh()),
         ]
         if speech:

@@ -91,6 +91,18 @@ def initialize(database: str) -> None:
                 CHECK (NOT answered OR pending_text IS NULL)
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS article_jobs (
+                note_id uuid PRIMARY KEY REFERENCES telegram_captures(note_id),
+                url text NOT NULL,
+                accepted boolean NOT NULL DEFAULT false,
+                started boolean NOT NULL DEFAULT false,
+                path text,
+                content text,
+                receipt text,
+                notified boolean NOT NULL DEFAULT false
+            )
+        """)
         # Captures registered before /task always represent notes.
         db.execute("""
             ALTER TABLE telegram_captures
@@ -130,7 +142,9 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
         rows = db.execute(
             """
             SELECT message_id FROM telegram_captures
-            WHERE bot_id = %s AND chat_id = %s AND NOT answered AND (voice_retry IS NULL OR (batch IS NOT NULL AND plan IS NOT NULL))
+            WHERE bot_id = %s AND chat_id = %s AND NOT answered
+              AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id)
+              AND (voice_retry IS NULL OR (batch IS NOT NULL AND plan IS NOT NULL))
               AND (voice_file IS NULL OR pending_text IS DISTINCT FROM '')
               AND (plan IS NOT NULL OR cardinality(prompt_ids)=0)
             ORDER BY message_id

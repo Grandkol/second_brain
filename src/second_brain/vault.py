@@ -311,3 +311,58 @@ def attach_audio(vault: Path, spool: Path | None, identifier: UUID) -> str:
         return f"[[Голос/{name}]]"
     except OSError as error:
         raise WriteFailure(error) from error
+
+
+@contextmanager
+def publication_directory(
+    vault: Path, folder: Path, *, create: bool = False
+) -> Iterator[int]:
+    if folder.is_absolute() or ".." in folder.parts or not folder.parts:
+        raise OSError("Unsafe publication path")
+    with ExitStack() as stack:
+        parent = stack.enter_context(document_directory(vault, Path("root.md")))
+        for component in folder.parts:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(component, 0o700, dir_fd=parent)
+                os.fsync(parent)
+            parent = stack.enter_context(_directory(component, parent))
+        yield parent
+
+
+def publish_file(vault: Path, path: Path, data: bytes) -> None:
+    """Publish complete immutable bytes or verify the same interrupted write."""
+    with publication_directory(vault, path.parent, create=True) as directory:
+
+        def verify() -> None:
+            with publication_directory(vault, path.parent) as current:
+                if not os.path.sameopenfile(directory, current):
+                    raise OSError("Publication directory changed")
+
+        verify()
+        if path.name not in os.listdir(directory):
+            fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(fd)
+                verify()
+                os.link(f"/proc/self/fd/{fd}", path.name, dst_dir_fd=directory)
+                try:
+                    os.fsync(directory)
+                finally:
+                    try:
+                        verify()
+                    except OSError:
+                        entry = os.stat(
+                            path.name, dir_fd=directory, follow_symlinks=False
+                        )
+                        if os.path.samestat(entry, os.fstat(fd)):
+                            os.unlink(path.name, dir_fd=directory)
+                            os.fsync(directory)
+                        raise
+        else:
+            os.fsync(directory)
+        if read_audio(directory, path.name) != data:
+            raise OSError("Published content differs")
+        verify()
