@@ -1,14 +1,21 @@
 """Publish the confirmed results after verifying the source document."""
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 from uuid import UUID
 
 import psycopg
+from aiogram import Bot
+from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 from ruamel.yaml.error import YAMLError
 
+from second_brain.event_choices import event_notices
 from second_brain.reminders import reconcile
-from second_brain.task_versions import Connection, remember
+from second_brain.series import POLICIES, series_hint
+from second_brain.task_actions import action_buttons
+from second_brain.task_versions import Connection, TaskSession, head, remember
 from second_brain.tasks import InvalidTask, frontmatter, read_task
 from second_brain.vault import publish_file, read_document, task_markdown
 
@@ -99,26 +106,88 @@ def publish_results(
             raise OSError("Source changed during task publication")
         remember(db, (bot_id, owner_id, task_id), task)
         reconcile(db, bot_id, owner_id, task, now)
-        result += f"\nЗадача сохранена · {target.name}\n{task.schedule.describe()}"
+        result += f"\nЗадача сохранена · {target.name}\n{task.schedule.describe()}{series_hint(task.properties)}"
     return result
 
 
-def standalone(database: str, vault: Path, identifier: UUID, now: datetime) -> str:
+class Receipt(NamedTuple):
+    text: str
+    markup: InlineKeyboardMarkup | None = None
+    event: tuple[Path, UUID, datetime] | None = None
+
+    async def send(self, bot: Bot, owner_id: int, database: str) -> None:
+        disabled = LinkPreviewOptions(is_disabled=True)
+        await bot.send_message(
+            owner_id, self.text, reply_markup=self.markup, link_preview_options=disabled
+        )
+        if self.event:
+            vault, task_id, now = self.event
+            session = TaskSession(database, vault, bot.id, owner_id)
+            for notice in await asyncio.to_thread(
+                event_notices, session, {task_id}, now
+            ):
+                await bot.send_message(
+                    owner_id,
+                    notice.text,
+                    reply_markup=notice.markup,
+                    link_preview_options=disabled,
+                )
+
+
+def confirmation(
+    db: Connection,
+    vault: Path,
+    identifier: UUID,
+    text: str,
+    now: datetime,
+    markup: InlineKeyboardMarkup | None = None,
+) -> Receipt:
+    row = db.execute(
+        """SELECT bot_id,chat_id,COALESCE((article_plan->>'task_id')::uuid,note_id)
+           FROM telegram_captures WHERE note_id=%s AND answered AND
+           (article_plan->>'task'<>'' OR article_plan ? 'receipt')""",
+        (identifier,),
+    ).fetchone()
+    if row and (current := head(db, (row[0], row[1], row[2]))) and not current.conflict:
+        try:
+            task = read_task(vault, Path(current.path))
+        except (OSError, InvalidTask):
+            return Receipt(text, markup)
+        if task.version == current.version and task.status == "active":
+            if "series_id" in task.properties and not task.properties.get(
+                "missed_policy"
+            ):
+                buttons = action_buttons(
+                    db, row[0], row[1], task, list(POLICIES.items())
+                )
+                if markup:
+                    buttons.inline_keyboard.extend(markup.inline_keyboard)
+                markup = buttons
+            if task.schedule.event_end:
+                return Receipt(text, markup, (vault, task.id, now))
+    return Receipt(text, markup)
+
+
+def standalone(
+    database: str, vault: Path, identifier: UUID, now: datetime
+) -> str | Receipt:
     try:
         with psycopg.connect(database) as db:
             row = db.execute(
-                "SELECT article_plan->>'receipt' FROM telegram_captures WHERE note_id=%s FOR UPDATE",
+                "SELECT article_plan->>'receipt',private FROM telegram_captures WHERE note_id=%s FOR UPDATE",
                 (identifier,),
             ).fetchone()
             if row and row[0]:
                 return str(row[0])
             result = publish_results(db, vault, identifier, None, now).strip()
+            if row and row[1]:
+                result = "🔒 " + result
             db.execute(
                 """UPDATE telegram_captures SET answered=true,pending_text=NULL,article_plan=jsonb_build_object('receipt',%s::text)
                 WHERE note_id=%s""",
                 (result, identifier),
             )
-            return result
+            return confirmation(db, vault, identifier, result, now)
     except (OSError, InvalidTask):
         return "Запись задачи не подтверждена. Проверьте хранилище."
 

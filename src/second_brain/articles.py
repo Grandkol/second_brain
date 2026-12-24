@@ -10,11 +10,17 @@ from uuid import UUID, uuid4
 
 import psycopg
 from aiogram import Bot
-from aiogram.types import LinkPreviewOptions, Message
+from aiogram.types import LinkPreviewOptions
 
 from second_brain.article_access import ARTICLES, allowed, grant
 from second_brain.article_content import Article, escape, extract
-from second_brain.article_documents import check_identity, publish_results, with_comment
+from second_brain.article_documents import (
+    Receipt,
+    check_identity,
+    confirmation,
+    publish_results,
+    with_comment,
+)
 from second_brain.article_http import BLOCKED, PRIVATE, Unavailable, fetch
 from second_brain.article_images import MISSING, collect, publish_images
 from second_brain.article_retry import changed, controls, preserve
@@ -30,30 +36,6 @@ from second_brain.vault import (
 )
 
 ACCEPTED = "Ссылка принята"
-
-
-def single_url(message: Message) -> str | None:
-    text = message.text or ""
-    if len(re.findall(r"https?://", text, re.IGNORECASE)) != 1:
-        return None
-    if any(entity.type == "text_link" for entity in message.entities or ()):
-        return None
-    raw = text.strip().rstrip(".,;:!?…")
-    for left, right in ("()", "[]", "<>", "«»", '""'):
-        if raw.startswith(left) and raw.endswith(right):
-            raw = raw[1:-1].strip()
-    if not re.fullmatch(r"https?://[^/\s?#]+[^\s<>]*", raw, re.IGNORECASE):
-        return None
-    for entity in message.entities or ():
-        if entity.type == "url":
-            extracted = entity.extract_from(text)
-            if extracted.rstrip(".,;:!?…") != raw:
-                return None
-            if text.strip() == extracted:
-                return extracted
-    if raw.count("(") != raw.count(")"):
-        return None
-    return raw
 
 
 def register_article(
@@ -162,12 +144,15 @@ async def process_article(
                     prepare, db, vault, job, clock(), article, reason
                 )
             receipt = await asyncio.to_thread(publish, db, vault, job, clock())
-        await bot.send_message(
-            owner_id,
-            receipt,
-            reply_markup=await asyncio.to_thread(controls, db, job.identifier),
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        markup = await asyncio.to_thread(controls, db, job.identifier)
+        result = (
+            Receipt(receipt, markup)
+            if job.previous
+            else await asyncio.to_thread(
+                confirmation, db, vault, job.identifier, receipt, clock(), markup
+            )
         )
+        await result.send(bot, owner_id, database)
         await asyncio.to_thread(
             db.execute,
             "UPDATE article_jobs SET notified=true WHERE note_id=%s",
@@ -178,10 +163,24 @@ async def process_article(
         await asyncio.to_thread(db.close)
 
 
-def authorized(db: Connection, vault: Path, job: Job) -> bool:
+def authorized(
+    db: Connection, vault: Path, job: Job, *, publishing: bool = False
+) -> bool:
     if job.scope == "auto":
         return allowed(db, vault, job.identifier)
-    return bool(job.grant_token and grant(db, vault, job.identifier) == job.grant_token)
+    if not job.grant_token:
+        return False
+    if grant(db, vault, job.identifier) == job.grant_token:
+        return True
+    return bool(
+        publishing
+        and db.execute(
+            """SELECT 1 FROM article_images JOIN telegram_captures USING(note_id)
+            WHERE note_id=%s AND private LIMIT 1""",
+            (job.identifier,),
+        ).fetchone()
+        and grant(db, vault, job.identifier, own_marker=True) == job.grant_token
+    )
 
 
 async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | None, str]:
@@ -220,6 +219,13 @@ async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | Non
             return article, ""
         return None, "Время ожидания сайта истекло."
     except Unavailable as error:
+        if article and str(error) == PRIVATE and not job.previous:
+            article.fields["reason"] = (
+                "Изменились условия доступа. Загрузка изображений остановлена. "
+                "Оставьте полученную копию или пришлите ссылку заново с /save_private "
+                "и выберите объём загрузки. Новое сообщение создаст отдельный материал."
+            )
+            return article, PRIVATE
         return None, str(error)
 
 
@@ -326,12 +332,12 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
             current = read_document(vault, path)
             if current not in (raw, job.previous.encode()):
                 return changed(db, vault, job.identifier, path, job.url)
-            if current != raw and not authorized(db, vault, job):
+            if current != raw and not authorized(db, vault, job, publishing=True):
                 return changed(db, vault, job.identifier, path, job.url, access=True)
         publish_images(db, vault, job.identifier, bool(fields["private"]))
         if job.previous:
             if read_document(vault, path) != raw:
-                if not authorized(db, vault, job):
+                if not authorized(db, vault, job, publishing=True):
                     return changed(
                         db, vault, job.identifier, path, job.url, access=True
                     )

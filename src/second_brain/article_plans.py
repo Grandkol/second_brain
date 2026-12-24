@@ -18,12 +18,13 @@ from aiogram.types import (
 from psycopg.types.json import Jsonb
 
 from second_brain.article_access import allowed, grant
-from second_brain.article_documents import standalone
+from second_brain.article_documents import Receipt, standalone
 from second_brain.articles import accept
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
 from second_brain.preferences import read_preferences, reminder_preferences
 from second_brain.privacy import privacy_mode
+from second_brain.series import series_hint
 from second_brain.task_batches import Planning, instructions
 from second_brain.task_planning import TaskTiming
 from second_brain.task_versions import Connection
@@ -119,13 +120,14 @@ class Plan:
             lines.extend(
                 [
                     f"Задача · {self.task}",
-                    self.warning or schedule(self.timing).describe(),
+                    self.warning
+                    or schedule(self.timing).describe() + series_hint(self.timing),
                 ]
             )
         return "\n".join(lines)
 
 
-def mixed(message: Message) -> tuple[str, str] | None:
+def article_input(message: Message) -> tuple[str, str] | None:
     text = message.text or ""
     if any(e.type == "text_link" for e in message.entities or ()) or re.search(
         r"\]\(https?://", text, re.IGNORECASE
@@ -134,29 +136,44 @@ def mixed(message: Message) -> tuple[str, str] | None:
     match = re.search(r"https?://[^\s<>]+", text, re.IGNORECASE)
     if not match:
         return None
-    if len(re.findall(r"https?://", text, re.IGNORECASE)) != 1:
-        return "", ""
-    for entity in message.entities or ():
-        if entity.type == "url":
-            extracted = entity.extract_from(text)
-            if match[0].startswith(extracted) and extracted:
-                return extracted, (
-                    text[: match.start()] + text[match.start() + len(extracted) :]
-                ).strip()
-            return "", ""
-    url = match[0].rstrip(".,;:!?…")
     head, tail = text[: match.start()], text[match.end() :]
-    for left, right in ("()", "[]", "«»"):
-        if (
-            head.endswith(left)
-            and url.endswith(right)
-            and url.count(right) > url.count(left)
+    entities = [e for e in message.entities or () if e.type == "url"]
+    if entities:
+        entity = entities[0]
+        if len(entities) != 1 or entity.offset * 2 != len(head.encode("utf-16-le")):
+            return "", ""
+        try:
+            url = entity.extract_from(text)
+        except UnicodeError:
+            return "", ""
+        if len(url.encode("utf-16-le")) != entity.length * 2 or not match[0].startswith(
+            url
         ):
-            head, url = head[:-1], url[:-1]
-    if url.count("(") != url.count(")") or not re.match(
-        r"https?://[^/\s?#]", url, re.IGNORECASE
+            return "", ""
+        tail = text[match.start() + len(url) :]
+        if re.search(r"https?://", head + tail, re.IGNORECASE):
+            return "", ""
+    else:
+        if len(re.findall(r"https?://", text, re.IGNORECASE)) != 1:
+            return "", ""
+        url = match[0].rstrip(".,;:!?…")
+    for left, right in ("()", "[]", "<>", "«»", '""'):
+        if not head.rstrip().endswith(left):
+            continue
+        if tail.lstrip().startswith(right):
+            head, tail = head.rstrip()[:-1], tail.lstrip()[1:]
+        elif (
+            not entities
+            and url.endswith(right)
+            and (left == right or url.count(right) > url.count(left))
+        ):
+            head, url = head.rstrip()[:-1], url[:-1]
+    if not re.match(r"https?://[^/\s?#<>]", url, re.IGNORECASE) or (
+        not entities and url.count("(") != url.count(")")
     ):
         return "", ""
+    if not tail.strip().strip(".,;:!?…"):
+        tail = ""
     return url, (head + tail).strip()
 
 
@@ -189,6 +206,14 @@ def store_plan(db: Connection, vault: Path, identifier: UUID, plan: Plan) -> Pla
             (Jsonb(asdict(plan)), identifier),
         )
     return plan
+
+
+def multiple_tasks(text: str) -> bool:
+    return bool(
+        instructions(text)
+        or re.search(rf"{ACTION}.*?\sи\s+{ACTION}", text, re.IGNORECASE)
+        or sum(bool(line.strip()) for line in text.splitlines()) > 1
+    )
 
 
 def start_plan(
@@ -231,26 +256,23 @@ def start_plan(
             intent = local_intent(line)
             if intent != "note":
                 uncertain = intent is None
-                if (
-                    task
-                    or instructions(line)
-                    or re.search(rf"{ACTION}.*?\sи\s+{ACTION}", line, re.IGNORECASE)
-                ):
+                if task or multiple_tasks(line):
                     url = ""
                     break
                 task = line
             else:
                 comments.append(line)
         entry = planning.parse(task, None)
-        title = re.sub(
-            r"(?i)^прочитать(?=\s+(?:завтра|сегодня)|$)", "Прочитать статью", task
-        )
+        if re.fullmatch(
+            r"прочитать(?: (?:завтра|сегодня)(?: вечером)?)?", task, re.IGNORECASE
+        ):
+            task = f"Прочитать статью\n{task}"
         plan = Plan(
             "",
             url,
             private,
             "\n".join(comments),
-            title,
+            task,
             entry.plan,
             str(uuid4()),
             scope="bookmark" if private else "auto",
@@ -291,7 +313,7 @@ def answer_plan(
         else:
             planning = planner(db, key, payload, now)
             if plan.editing == "wording":
-                if instructions(payload.text) or re.search(
+                if multiple_tasks(payload.text) or re.search(
                     r"https?://", payload.text, re.IGNORECASE
                 ):
                     plan.warning = "Пришлите одно поручение без ссылки."
@@ -314,7 +336,7 @@ def answer_plan(
 
 def choose_plan(
     database: str, vault: Path, bot_id: int, owner_id: int, data: str, now: datetime
-) -> Plan | UUID | str | MessageKey | None:
+) -> Plan | UUID | str | MessageKey | Receipt | None:
     _, token, action = data.split(":")
     with psycopg.connect(database) as db:
         row = db.execute(
@@ -357,7 +379,7 @@ def choose_plan(
         if action == "material":
             if plan.uncertain:
                 plan.comment = (plan.comment + "\n" + plan.task).strip()
-            plan.task = ""
+            plan.task = plan.separate = ""
             plan.timing = {}
         elif action not in ("all", "task"):
             plan.editing = action
@@ -394,12 +416,15 @@ def mark_edit(database: str, token: str, message_id: int) -> None:
 
 
 async def send_plan(
-    bot: Bot, owner_id: int, database: str, result: Plan | UUID | str
+    bot: Bot, owner_id: int, database: str, result: Plan | UUID | str | Receipt
 ) -> None:
     if isinstance(result, UUID):
         await accept(bot, owner_id, database, result, None)
         return
     disabled = LinkPreviewOptions(is_disabled=True)
+    if isinstance(result, Receipt):
+        await result.send(bot, owner_id, database)
+        return
     if isinstance(result, str):
         await bot.send_message(owner_id, result, link_preview_options=disabled)
         return

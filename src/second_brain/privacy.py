@@ -118,6 +118,8 @@ def open_sources(
                 current and (current.conflict or current.version != version)
             ):
                 return False
+            if not isinstance(fields.get("private", False), bool):
+                return False
             visible = open_folder(vault, path.parent)
             if versions is not None:
                 # An explicit site request may refer to a known private source.
@@ -134,6 +136,40 @@ def open_sources(
     return True
 
 
+def reply_sources(
+    db: psycopg.Connection[tuple[object, ...]],
+    bot_id: int,
+    owner_id: int,
+    reply_to: int | None,
+    *,
+    include_private: bool = False,
+) -> set[UUID] | None:
+    sources: set[UUID] = set()
+    while reply_to is not None:
+        row = db.execute(
+            """SELECT note_id,source_id,reply_to,article_plan
+            FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s
+              AND pending_text IS NULL AND (NOT private OR %s)""",
+            (bot_id, owner_id, reply_to, include_private),
+        ).fetchone()
+        if not row or row[0] in sources or not isinstance(row[0], UUID):
+            return None
+        sources.add(row[0])
+        if isinstance(row[1], UUID):
+            sources.add(row[1])
+        plan = row[3]
+        if isinstance(plan, dict):
+            try:
+                if plan.get("separate"):
+                    sources.add(UUID(str(plan["separate"])))
+                if plan.get("task"):
+                    sources.add(UUID(str(plan["task_id"])))
+            except (KeyError, ValueError):
+                return None
+        reply_to = int(str(row[2])) if row[2] is not None else None
+    return sources
+
+
 def shareable(
     db: psycopg.Connection[tuple[object, ...]],
     vault: Path,
@@ -148,20 +184,9 @@ def shareable(
     if not row or row[0] is not False:
         return False
 
-    sources: set[UUID] = set()
-    while reply_to is not None:
-        row = db.execute(
-            """SELECT note_id,source_id,reply_to FROM telegram_captures
-            WHERE bot_id=%s AND chat_id=%s AND message_id=%s
-              AND pending_text IS NULL AND NOT private""",
-            (bot_id, owner_id, reply_to),
-        ).fetchone()
-        if not row or row[0] in sources or not isinstance(row[0], UUID):
-            return False
-        sources.add(row[0])
-        if isinstance(row[1], UUID):
-            sources.add(row[1])
-        reply_to = int(str(row[2])) if row[2] is not None else None
+    sources = reply_sources(db, bot_id, owner_id, reply_to)
+    if sources is None:
+        return False
     try:
         try:
             inbox_open = open_folder(vault, Path("Inbox"))

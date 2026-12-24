@@ -4,7 +4,7 @@ from uuid import UUID, uuid5
 from ruamel.yaml.error import YAMLError
 
 from second_brain.article_images import IMAGES
-from second_brain.privacy import open_folder, open_sources, shareable
+from second_brain.privacy import open_folder, open_sources, reply_sources, shareable
 from second_brain.task_versions import Connection
 from second_brain.vault import WriteFailure
 
@@ -12,7 +12,7 @@ ARTICLES = Path("02 Материалы/Статьи")
 
 
 def permissions(
-    db: Connection, vault: Path, identifier: UUID, *, private: bool = False
+    db: Connection, vault: Path, identifier: UUID, *, own_marker: bool = False
 ) -> list[bool]:
     row = db.execute(
         """SELECT article_plan
@@ -22,7 +22,12 @@ def permissions(
     plan = row[0] if row and row[0] else {}
     # Publishing private images creates a marker inside their own UUID directory.
     # It must not invalidate recovery of that same prepared private article.
-    folders = [ARTICLES, IMAGES if private else IMAGES / identifier.hex, Path("Inbox")]
+    folders = [
+        ARTICLES,
+        IMAGES,
+        IMAGES if own_marker else IMAGES / identifier.hex,
+        Path("Inbox"),
+    ]
     if plan.get("task"):
         folders.append(Path("04 Задачи"))
     if plan.get("separate"):
@@ -56,7 +61,9 @@ def allowed(db: Connection, vault: Path, identifier: UUID) -> bool:
         return False
 
 
-def grant(db: Connection, vault: Path, identifier: UUID) -> UUID | None:
+def grant(
+    db: Connection, vault: Path, identifier: UUID, *, own_marker: bool = False
+) -> UUID | None:
     """Bind the explicit download choice to a known source and current restrictions."""
     row = db.execute(
         """SELECT url,enabled,last_command,chat_id,telegram_captures.bot_id,reply_to
@@ -68,19 +75,9 @@ def grant(db: Connection, vault: Path, identifier: UUID) -> UUID | None:
     if not row:
         return None
     _, _, _, owner, bot, reply = row
-    sources: set[UUID] = set()
-    while reply is not None:
-        source = db.execute(
-            """SELECT note_id,source_id,reply_to FROM telegram_captures
-            WHERE bot_id=%s AND chat_id=%s AND message_id=%s AND pending_text IS NULL""",
-            (bot, owner, reply),
-        ).fetchone()
-        if not source or source[0] in sources:
-            return None
-        sources.add(source[0])
-        if source[1]:
-            sources.add(source[1])
-        reply = source[2]
+    sources = reply_sources(db, bot, owner, reply, include_private=True)
+    if sources is None:
+        return None
     try:
         versions: list[tuple[str, bool]] = []
         if sources and not open_sources(
@@ -92,7 +89,7 @@ def grant(db: Connection, vault: Path, identifier: UUID) -> UUID | None:
             repr(
                 (
                     row,
-                    permissions(db, vault, identifier, private=True),
+                    permissions(db, vault, identifier, own_marker=own_marker),
                     sorted(versions),
                 )
             ),

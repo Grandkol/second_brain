@@ -25,8 +25,8 @@ from aiogram.types import (
 from second_brain.article_documents import pending_standalone, standalone
 from second_brain.article_plans import (
     answer_plan,
+    article_input,
     choose_plan,
-    mixed,
     send_plan,
     start_plan,
 )
@@ -36,7 +36,6 @@ from second_brain.articles import (
     pending_acceptance,
     process_article,
     register_article,
-    single_url,
 )
 from second_brain.calendar_series import choice_label
 from second_brain.delivery import (
@@ -335,7 +334,7 @@ def create_dispatcher(
             database
             and not command
             and not prompted
-            and ((url := single_url(message)) or (parts := mixed(message)))
+            and (parts := article_input(message))
         ):
             payload = Capture(
                 message.date,
@@ -350,8 +349,8 @@ def create_dispatcher(
                 else None,
             )
             try:
-                if not url:
-                    assert parts
+                url, extra = parts
+                if not url or extra:
                     result = await asyncio.to_thread(
                         start_plan,
                         database,

@@ -127,8 +127,7 @@ def extract(resource: Resource) -> Article:
         page = html.document_fromstring(resource.data, parser=parser)
     except (ValueError, LookupError, etree.LxmlError):
         raise Unavailable(NO_TEXT) from None
-    if page.find(".//input[@type='password']") is not None:
-        raise Unavailable("Для чтения требуется вход на сайт.")
+    password = page.find(".//input[@type='password']") is not None
     meta = {
         (m.get("property") or m.get("name") or "").lower(): plain(m.get("content", ""))
         for m in page.iter("meta")
@@ -168,10 +167,14 @@ def extract(resource: Resource) -> Article:
         title = heading.text_content() or title
         heading.drop_tree()
     text = plain(main.text_content())
-    if len(text) < 1000 and re.search(
-        r"(?:войдите|авторизуйтесь).{0,60}(?:чтобы|для чтения|в аккаунт)|(?:sign in|log ?in) (?:to |required)|требуется (?:вход|авторизация)",
-        text,
-        re.IGNORECASE,
+    if (
+        (password and not text)
+        or len(text) < 1000
+        and re.search(
+            r"(?:войдите|авторизуйтесь).{0,60}(?:чтобы|для чтения|в аккаунт)|(?:sign in|log ?in) (?:to |required)|требуется (?:вход|авторизация)",
+            text,
+            re.IGNORECASE,
+        )
     ):
         raise Unavailable("Для чтения требуется вход на сайт.")
     if not text:

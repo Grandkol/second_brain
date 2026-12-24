@@ -9,7 +9,7 @@ from uuid import UUID
 from PIL import Image
 
 from second_brain.article_content import Article, image_url
-from second_brain.article_http import ImageBudget, Resource, Unavailable, fetch
+from second_brain.article_http import PRIVATE, ImageBudget, Resource, Unavailable, fetch
 from second_brain.task_versions import Connection
 from second_brain.vault import publish_file
 
@@ -68,8 +68,9 @@ async def collect(
                         image.data,
                     )
                     continue
-            except Unavailable:
-                pass
+            except Unavailable as error:
+                if str(error) == PRIVATE:
+                    raise
         article.fields["reason"] = MISSING
 
 
