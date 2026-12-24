@@ -67,16 +67,24 @@ def check_url(url: str) -> None:
         raise Unavailable(BLOCKED)
 
 
-async def read_body(response: aiohttp.ClientResponse, limit: int) -> bytes:
+class ImageBudget:
+    remaining = 32 * 1024**2
+
+
+async def read_body(
+    response: aiohttp.ClientResponse, budget: ImageBudget | None
+) -> bytes:
+    limit = min(8 * 1024**2, budget.remaining) if budget else MAX_HTML
     encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
     if encoding not in {"identity", "gzip", "deflate"}:
         raise Unavailable("Сайт использует неподдерживаемое сжатие.")
     decoder = None if encoding == "identity" else zlib.decompressobj(47)
     body = bytearray()
     async for chunk in response.content.iter_chunked(65536):
-        body.extend(
-            decoder.decompress(chunk, limit - len(body) + 1) if decoder else chunk
-        )
+        block = decoder.decompress(chunk, limit - len(body) + 1) if decoder else chunk
+        if budget:
+            budget.remaining -= len(block)
+        body.extend(block)
         if len(body) > limit:
             raise Unavailable("Превышен размер файла.")
         if decoder and decoder.unused_data:
@@ -87,7 +95,7 @@ async def read_body(response: aiohttp.ClientResponse, limit: int) -> bytes:
 
 
 async def fetch(
-    url: str, allowed: Callable[[], bool], limit: int = MAX_HTML
+    url: str, allowed: Callable[[], bool], budget: ImageBudget | None = None
 ) -> Resource:
     attempts = 0
 
@@ -132,7 +140,7 @@ async def fetch(
                         raise Unavailable("Сайт отказал в выдаче страницы.")
                     return Resource(
                         url,
-                        await read_body(response, limit),
+                        await read_body(response, budget),
                         response.content_type,
                         response.charset,
                     )

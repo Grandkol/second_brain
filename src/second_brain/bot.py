@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram import Bot, Dispatcher, loggers
+from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ContentType
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.types import (
@@ -29,6 +30,7 @@ from second_brain.article_plans import (
     send_plan,
     start_plan,
 )
+from second_brain.article_retry import choose as choose_article
 from second_brain.articles import (
     accept,
     pending_acceptance,
@@ -630,6 +632,15 @@ def create_dispatcher(
             elif decision:
                 await send_plan(bot, owner_id, database, decision)
             return
+        if re.fullmatch("book:(?:auto|text|images|keep):[0-9a-f]{32}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await message.answer(
+                await asyncio.to_thread(
+                    choose_article, database, vault, bot.id, owner_id, data
+                )
+            )
+            return
         if speech and re.fullmatch("voice:[0-9a-f]{32}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1197,7 +1208,8 @@ def main() -> None:
     for logger in (loggers.dispatcher, loggers.event, logging.getLogger("psycopg")):
         logger.addFilter(_safe_diagnostic)
     try:
-        asyncio.run(run_bot(Bot(token), int(owner), vault, database))
+        bot = Bot(token, default=DefaultBotProperties(link_preview_is_disabled=True))
+        asyncio.run(run_bot(bot, int(owner), vault, database))
     except (psycopg.Error, RegistrationError):
         raise SystemExit(
             "Проверьте сервер, TEST_DATABASE_URL и доступ к базе данных."

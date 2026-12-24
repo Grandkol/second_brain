@@ -337,3 +337,85 @@ def test_corrected_task_is_linked_and_duplicate_returns_result(tmp_path: Path) -
     (task,) = (tmp_path / "04 Задачи").glob("*.md")
     assert "Проверить предложение" in str(read(task)["body"])
     assert app.message(MESSAGE).text == receipt and not asyncio.run(process(app))
+
+
+@pytest.mark.parametrize(
+    ("private", "selection", "requests"),
+    [
+        (False, "Только ссылка", 0),
+        (True, "Только текст", 1),
+        (True, "Текст и изображения", 2),
+    ],
+    ids=["bookmark", "text", "images"],
+)
+def test_selected_download_mode_visible_before_confirmation(
+    tmp_path: Path, private: bool, selection: str, requests: int
+) -> None:
+    app = Scenario(tmp_path)
+    if private:
+        app.message("/private_on", 1)
+    first = app.message(f"{URL}\n{COMMENT}")
+    app.click(first, selection)
+    review = app.messages[-1]
+    assert selection in review.text and not asyncio.run(process(app))
+    assert not list(tmp_path.rglob("*.md"))
+    app.click(review, "Создать всё")
+    html = response('<article><h1>Проба</h1><p>Текст<img src="/image"></p></article>')
+    assert len(download(app, lambda _: html)) == requests
+    source = app.read()
+    assert source["private"] is private and COMMENT in str(source["body"])
+    assert source["type"] == ("article" if requests else "bookmark")
+    assert "Нет задач" in app.message("/tasks", 3).text
+
+
+def test_private_standalone_reminder_disables_telegram_preview(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.message("/save_private", 1)
+    app.click(app.message(MESSAGE), "Только задача")
+    (signal,) = app.tick("2026-10-06T17:00Z")
+    assert URL in signal.text and app.read()["private"]
+    assert (
+        isinstance(signal.link_preview_options, LinkPreviewOptions)
+        and signal.link_preview_options.is_disabled
+    )
+
+
+def test_long_comment_keeps_all_words_before_confirmation(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    comment = "Мысль · " + "ф" * 3980
+    app.message(f"{URL}\n{comment}")
+    assert len(app.messages) > 1 and all(
+        len(part.text) <= 4096 for part in app.messages
+    )
+    assert comment in "".join(part.text for part in app.messages)
+    app.click(app.messages[-1], "Только материал")
+    download(app, lambda _: PAGE)
+    assert comment in str(app.read()["body"])
+
+
+def test_explicit_commands_keep_urls_as_text(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.message(f"/note {MESSAGE}")
+    app.message("/task Прочитать http://example.test/guide", 3)
+    app.restart()
+    assert not asyncio.run(process(app))
+    items = [read(p) for p in (tmp_path / "Inbox").glob("*.md")]
+    assert len(items) == 2 and any(item["body"] == MESSAGE for item in items)
+    assert any(
+        item.get("type") == "task" and "http://example.test/guide" in str(item["body"])
+        for item in items
+    )
+
+
+def test_closed_task_folder_makes_entire_plan_private(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    folder = tmp_path / "04 Задачи"
+    folder.mkdir()
+    (folder / ".private").touch()
+    plan = app.message(MESSAGE)
+    assert "🔒" in plan.text and "без загрузки" in plan.text
+    app.click(plan, "Создать всё")
+    assert not download(app, lambda _: PAGE)
+    assert len(list(tmp_path.rglob("*.md"))) == 2 and all(
+        read(p)["private"] for p in tmp_path.rglob("*.md")
+    )

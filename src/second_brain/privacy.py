@@ -83,6 +83,8 @@ def open_sources(
     sources: set[UUID],
     db: psycopg.Connection[tuple[object, ...]],
     owner: tuple[int, int],
+    *,
+    versions: list[tuple[str, bool]] | None = None,
 ) -> bool:
     def fail(error: OSError) -> None:
         raise error
@@ -116,9 +118,11 @@ def open_sources(
                 current and (current.conflict or current.version != version)
             ):
                 return False
-            if fields.get("private", False) is not False or not open_folder(
-                vault, path.parent
-            ):
+            visible = open_folder(vault, path.parent)
+            if versions is not None:
+                # An explicit site request may refer to a known private source.
+                versions.append((version, visible))
+            elif fields.get("private", False) is not False or not visible:
                 return False
             if "source_id" not in fields:
                 if "source_link" in fields:

@@ -17,8 +17,9 @@ from aiogram.types import (
 )
 from psycopg.types.json import Jsonb
 
+from second_brain.article_access import allowed, grant
 from second_brain.article_documents import standalone
-from second_brain.articles import accept, allowed
+from second_brain.articles import accept
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
 from second_brain.preferences import read_preferences, reminder_preferences
@@ -27,6 +28,12 @@ from second_brain.task_batches import Planning, instructions
 from second_brain.task_planning import TaskTiming
 from second_brain.task_versions import Connection
 from second_brain.tasks import schedule
+
+SCOPES = {
+    "bookmark": "Только ссылка",
+    "text": "Только текст",
+    "images": "Текст и изображения",
+}
 
 
 @dataclass
@@ -40,6 +47,7 @@ class Plan:
     task_id: str
 
     uncertain: bool = False
+    scope: str = "auto"
     separate: str = ""
     editing: str = ""
     warning: str = ""
@@ -66,6 +74,14 @@ class Plan:
                 buttons["separate"] = (
                     "В комментарий" if self.separate else "Отдельная заметка"
                 )
+            buttons.update(
+                {
+                    mode: label
+                    for mode, label in SCOPES.items()
+                    if mode != self.scope
+                    and not (self.scope == "auto" and mode == "images")
+                }
+            )
             buttons["edit"] = "Изменить"
         buttons["cancel"] = "Отмена"
         return buttons
@@ -86,7 +102,11 @@ class Plan:
             }[self.editing]
             return f"Пришлите {field} в ответ на это сообщение."
         mode = "🔒 Приватный" if self.private else "Обычный"
-        scope = "Только ссылка без загрузки" if self.private else "Текст и изображения"
+        scope = (
+            "Только ссылка без загрузки"
+            if self.scope == "bookmark"
+            else SCOPES.get(self.scope, SCOPES["images"])
+        )
         lines = [f"Проверьте план · {mode}", self.url, scope]
         if self.comment:
             kind = "Отдельная заметка" if self.separate else "Комментарий"
@@ -154,13 +174,20 @@ def planner(
     )
 
 
-def store_plan(db: Connection, identifier: UUID, plan: Plan) -> Plan:
+def store_plan(db: Connection, vault: Path, identifier: UUID, plan: Plan) -> Plan:
     plan.token = uuid4().hex
     db.execute(
         """UPDATE telegram_captures SET article_plan=%s,private=%s,
         previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
         (Jsonb(asdict(plan)), plan.private, identifier),
     )
+    if not plan.private and not allowed(db, vault, identifier):
+        plan.private = True
+        plan.scope = "bookmark"
+        db.execute(
+            "UPDATE telegram_captures SET article_plan=%s,private=true WHERE note_id=%s",
+            (Jsonb(asdict(plan)), identifier),
+        )
     return plan
 
 
@@ -174,9 +201,9 @@ def start_plan(
 ) -> Plan | UUID | str:
     with psycopg.connect(database) as db:
         resume = register_capture(db, key, payload)
-        identifier, stored = (
+        identifier, stored, private = (
             db.execute(
-                "SELECT note_id,article_plan FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s",
+                "SELECT note_id,article_plan,private FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s",
                 key,
             ).fetchone()
             or ()
@@ -221,16 +248,17 @@ def start_plan(
         plan = Plan(
             "",
             url,
-            not allowed(db, vault, identifier),
+            private,
             "\n".join(comments),
             title,
             entry.plan,
             str(uuid4()),
+            scope="bookmark" if private else "auto",
             uncertain=uncertain,
             warning=entry.warning,
             known=entry.known,
         )
-        return store_plan(db, identifier, plan)
+        return store_plan(db, vault, identifier, plan)
 
 
 def answer_plan(
@@ -250,9 +278,9 @@ def answer_plan(
             return "Ответьте на актуальный вопрос."
         plan = Plan(**stored)
         enabled, once = privacy_mode(db, key.bot_id, key.chat_id)
-        plan.private = (
-            plan.private or enabled or once or not allowed(db, vault, identifier)
-        )
+        if enabled or once:
+            plan.private = True
+            plan.scope = "bookmark"
         if once:
             db.execute(
                 "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s AND last_command<%s",
@@ -267,7 +295,7 @@ def answer_plan(
                     r"https?://", payload.text, re.IGNORECASE
                 ):
                     plan.warning = "Пришлите одно поручение без ссылки."
-                    return store_plan(db, identifier, plan)
+                    return store_plan(db, vault, identifier, plan)
                 plan.task = payload.text
                 plan.uncertain = False
                 entry = planning.parse(plan.task, None)
@@ -281,7 +309,7 @@ def answer_plan(
                 entry.warning,
             )
         plan.editing = ""
-        return store_plan(db, identifier, plan)
+        return store_plan(db, vault, identifier, plan)
 
 
 def choose_plan(
@@ -300,14 +328,17 @@ def choose_plan(
         plan = Plan(**stored)
         if action not in plan.buttons():
             return None
+        if action in SCOPES:
+            plan.scope = action
+            return store_plan(db, vault, identifier, plan)
         if action == "undated":
             plan.timing = {}
             plan.warning = ""
             plan.known = None
-            return store_plan(db, identifier, plan)
+            return store_plan(db, vault, identifier, plan)
         if action == "separate":
             plan.separate = "" if plan.separate else str(uuid4())
-            return store_plan(db, identifier, plan)
+            return store_plan(db, vault, identifier, plan)
         if action == "note":
             db.execute(
                 "UPDATE telegram_captures SET article_plan=NULL WHERE note_id=%s",
@@ -321,6 +352,8 @@ def choose_plan(
                 (Jsonb({"receipt": receipt}), identifier),
             )
             return receipt
+        if not plan.private and not allowed(db, vault, identifier):
+            return store_plan(db, vault, identifier, plan)
         if action == "material":
             if plan.uncertain:
                 plan.comment = (plan.comment + "\n" + plan.task).strip()
@@ -328,7 +361,7 @@ def choose_plan(
             plan.timing = {}
         elif action not in ("all", "task"):
             plan.editing = action
-            return store_plan(db, identifier, plan)
+            return store_plan(db, vault, identifier, plan)
         if action == "task":
             plan.task_id = str(identifier)
             plan.comment = plan.separate = ""
@@ -340,9 +373,14 @@ def choose_plan(
         assert isinstance(identifier, UUID)
         if action != "task":
             db.execute(
-                "INSERT INTO article_jobs(note_id,url) VALUES (%s,%s)",
-                (identifier, plan.url),
+                "INSERT INTO article_jobs(note_id,url,scope) VALUES (%s,%s,%s)",
+                (identifier, plan.url, plan.scope),
             )
+            if plan.scope in ("text", "images"):
+                db.execute(
+                    "UPDATE article_jobs SET grant_token=%s WHERE note_id=%s",
+                    (grant(db, vault, identifier), identifier),
+                )
             return identifier
     return standalone(database, vault, identifier, now)
 
@@ -375,8 +413,12 @@ async def send_plan(
             for action, label in result.buttons().items()
         ]
     )
+    text = result.preview()
+    while len(text) > 2000:
+        await bot.send_message(owner_id, text[:2000], link_preview_options=disabled)
+        text = text[2000:]
     sent = await bot.send_message(
-        owner_id, result.preview(), reply_markup=markup, link_preview_options=disabled
+        owner_id, text, reply_markup=markup, link_preview_options=disabled
     )
     if result.editing in ("comment", "due", "wording") or (
         result.warning and not result.editing
