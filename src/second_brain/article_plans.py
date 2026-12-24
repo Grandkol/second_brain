@@ -264,7 +264,9 @@ def start_plan(
                 comments.append(line)
         entry = planning.parse(task, None)
         if re.fullmatch(
-            r"прочитать(?: (?:завтра|сегодня)(?: вечером)?)?", task, re.IGNORECASE
+            r"прочитать(?: (?:завтра|сегодня)(?: вечером| в \d{1,2}(?::\d{2})?)?)?",
+            task,
+            re.IGNORECASE,
         ):
             task = f"Прочитать статью\n{task}"
         plan = Plan(
