@@ -28,6 +28,7 @@ from second_brain.vault import (
     read_audio,
     read_document,
     task_markdown,
+    walk_active,
 )
 
 
@@ -38,7 +39,7 @@ def canonical(name: str) -> str:
 def source_link(vault: Path, path: Path) -> str:
     target = path.with_suffix("")
     name = canonical(path.name)
-    for folder, _, names in vault.walk():
+    for folder, _, names in walk_active(vault):
         if any(
             canonical(entry) == name and folder / entry != vault / path
             for entry in names
@@ -59,11 +60,8 @@ def check_name(vault: Path, path: Path) -> None:
 
 
 def check_identity(vault: Path, expected: Path, identifier: UUID) -> None:
-    def fail(error: OSError) -> None:
-        raise error
-
     check_name(vault, expected)
-    for folder, _, names in vault.walk(on_error=fail):
+    for folder, _, names in walk_active(vault):
         for name in names:
             relative = (folder / name).relative_to(vault)
             if relative == expected or relative.suffix.lower() != ".md":

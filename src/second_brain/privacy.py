@@ -8,7 +8,12 @@ from ruamel.yaml.error import YAMLError
 
 from second_brain.task_versions import head
 from second_brain.tasks import frontmatter
-from second_brain.vault import WriteFailure, document_directory, read_document
+from second_brain.vault import (
+    WriteFailure,
+    document_directory,
+    read_document,
+    walk_active,
+)
 
 
 def initialize_privacy(db: psycopg.Connection[tuple[object, ...]]) -> None:
@@ -86,11 +91,8 @@ def open_sources(
     *,
     versions: list[tuple[str, bool]] | None = None,
 ) -> bool:
-    def fail(error: OSError) -> None:
-        raise error
-
     documents: dict[UUID, tuple[Path, dict[str, object], str]] = {}
-    for root, dirs, files in vault.walk(on_error=fail):
+    for root, dirs, files in walk_active(vault):
         if any((root / name).is_symlink() for name in dirs + files):
             return False
         for name in files:
