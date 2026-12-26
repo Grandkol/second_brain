@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from aiogram import Bot
-from aiogram.methods import AnswerCallbackQuery, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from aiogram.types import Chat, InlineKeyboardMarkup, Message, Update
 from ruamel.yaml import YAML
 
@@ -14,6 +14,15 @@ from second_brain.voice import Speech
 from tests.test_capture import DATABASE, OWNER, TOKEN, incoming
 
 DB = DATABASE + " dbname=recovery"
+
+
+def visible(message: SendMessage) -> str:
+    text = message.text
+    if isinstance(message.reply_markup, InlineKeyboardMarkup):
+        for row in message.reply_markup.inline_keyboard:
+            for button in row:
+                text += "\n" + button.text
+    return text
 
 
 class Scenario:
@@ -33,6 +42,8 @@ class Scenario:
         self.sent = datetime.fromisoformat("2026-10-05T23:30+03:00")
         self.now = datetime.fromisoformat("2026-10-06T00:30+03:00")
         self.messages: list[SendMessage] = []
+        self.edits: list[int] = []
+        self.ids: dict[int, int] = {}
         self.restart()
 
     def restart(self) -> None:
@@ -51,10 +62,24 @@ class Scenario:
     async def exchange(self, bot: Bot, method: object, **kwargs: object) -> object:
         if isinstance(method, AnswerCallbackQuery):
             return True
-        assert isinstance(method, SendMessage) and method.chat_id == OWNER
+        if isinstance(method, EditMessageText):
+            assert method.message_id is not None and method.text is not None
+            assert method.chat_id == OWNER and method.message_id in self.ids.values()
+            message_id = method.message_id
+            self.edits.append(message_id)
+            method = SendMessage(
+                chat_id=OWNER,
+                text=method.text,
+                entities=method.entities,
+                reply_markup=method.reply_markup,
+            )
+        else:
+            assert isinstance(method, SendMessage) and method.chat_id == OWNER
+            message_id = 101 + len(self.messages)
+        self.ids[id(method)] = message_id
         self.messages.append(method)
         return Message(
-            message_id=100 + len(self.messages),
+            message_id=message_id,
             date=self.now,
             chat=Chat(id=OWNER, type="private"),
             text=method.text,
@@ -77,7 +102,10 @@ class Scenario:
             if button.text == label
         ]
         message = incoming(
-            message_id=101, chat={"id": OWNER, "type": "group" if group else "private"}
+            message_id=self.ids.get(id(reply), 101),
+            reply_markup=reply.reply_markup,
+            text=reply.text,
+            chat={"id": OWNER, "type": "group" if group else "private"},
         ).message
         self.feed(
             Update.model_validate(
@@ -103,7 +131,14 @@ class Scenario:
         return self.messages[-1]
 
     def open_task(self, listing: SendMessage, number: int = 1) -> SendMessage:
-        self.click(listing, f"Открыть {number}")
+        assert isinstance(listing.reply_markup, InlineKeyboardMarkup)
+        labels = [
+            button.text
+            for row in listing.reply_markup.inline_keyboard
+            for button in row
+            if button.callback_data and "/open_" in button.callback_data
+        ]
+        self.click(listing, labels[number - 1])
         return self.messages[-1]
 
     def reschedule(self, card: SendMessage, choice: str) -> None:

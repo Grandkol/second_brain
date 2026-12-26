@@ -19,7 +19,6 @@ from aiogram.types import (
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    LinkPreviewOptions,
     Message,
 )
 
@@ -70,7 +69,7 @@ from second_brain.recognition import Fast
 from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
 from second_brain.series import series_hint
-from second_brain.summary_pages import read_page
+from second_brain.summary_pages import Entry, read_page
 from second_brain.task_actions import (
     DatePrompt,
     OpenedTask,
@@ -87,11 +86,11 @@ from second_brain.task_lists import (
     VIEWS,
     active_tasks,
     open_command,
-    telegram_list,
     views,
 )
 from second_brain.task_sync import synchronize
 from second_brain.task_versions import TaskSession, confirm_common
+from second_brain.task_views import NAV, display, list_page, return_to
 from second_brain.tasks import (
     DEFAULT_ZONE,
     Clock,
@@ -298,6 +297,7 @@ def create_dispatcher(
                 if await handle_action(
                     bot,
                     message.reply_to_message.message_id,
+                    source=message.reply_to_message,
                     text=text,
                     sent=message.date,
                 ):
@@ -455,54 +455,48 @@ def create_dispatcher(
             await warn_overlaps(bot, *result.events)
         return True
 
-    async def show_view(bot: Bot, text: str) -> None:
+    async def show_view(
+        bot: Bot,
+        text: str,
+        message: Message | None = None,
+        index: int = 0,
+        back: str = "",
+    ) -> None:
         assert database is not None
         current = await asyncio.to_thread(preferences, database, bot.id, owner_id, zone)
         local = clock().astimezone(ZoneInfo(current.zone))
         tasks = await asyncio.to_thread(active_tasks, vault, database, bot.id, owner_id)
-        if text in VIEWS:
-            lists = views(tasks, local)
-            warning = await asyncio.to_thread(
-                update_file, database, bot.id, owner_id, vault, lists, local
+        lists = views(tasks, local)
+        if text in VIEWS or text in ("morning", "without"):
+            warning = (
+                await asyncio.to_thread(
+                    update_file, database, bot.id, owner_id, vault, lists, local
+                )
+                if message is None
+                else ""
             )
-            title = VIEWS[text]
-            if text == "/today":
-                title += f" · {local:%d.%m.%Y}"
-            if warning:
-                title = f"{warning}\n\n{title}"
             status = await asyncio.to_thread(
                 delivery_status, database, bot.id, owner_id
             )
-            if status:
-                title = f"{status}\n\n{title}"
-            for page in telegram_list(
-                title, lists[text], local, today=text == "/today"
-            ):
-                await bot.send_message(
-                    owner_id,
-                    page.text,
-                    entities=heading(page.text),
-                    reply_markup=page.markup,
-                )
-        else:
-            task = next(
-                (t for t in views(tasks, local)["/tasks"] if open_command(t) == text),
-                None,
+            morning = datetime.combine(local.date(), current.digest_time, local.tzinfo)
+            page = list_page(
+                lists,
+                local,
+                text,
+                index,
+                "\n\n".join(filter(None, (status, warning))),
+                morning,
             )
+        else:
+            task = next((t for t in lists["/tasks"] if open_command(t) == text), None)
             if task:
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, task
                 )
-                card = task.card(local)
-                await bot.send_message(
-                    owner_id,
-                    card,
-                    entities=heading(card),
-                    reply_markup=markup,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                )
+                page = Entry(task.card(local), markup)
             else:
-                await bot.send_message(owner_id, "Активная задача не найдена.")
+                page = Entry("Активная задача не найдена.")
+        await display(bot, owner_id, page, message, back)
 
     async def listen(bot: Bot, request: int | UUID) -> None:
         assert database and speech
@@ -691,6 +685,17 @@ def create_dispatcher(
                 await query.answer()
             await handle_context(bot, message.message_id, message.date, callback=data)
             return
+        if match := NAV.fullmatch(data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await show_view(
+                bot,
+                match[3] or match[1],
+                message,
+                int(match[2]),
+                data.rsplit(":", 1)[0] if match[3] else "",
+            )
+            return
         if data in VIEWS or OPEN.fullmatch(data) or data in ("/menu", "/settings"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -723,11 +728,9 @@ def create_dispatcher(
                 read_page, database, bot.id, owner_id, token
             )
             if result:
-                await message.answer(
-                    result.text,
-                    entities=heading(result.text),
-                    reply_markup=result.markup,
-                )
+                await display(bot, owner_id, result, message)
+            else:
+                await show_view(bot, "/today", message)
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             return
@@ -744,6 +747,7 @@ def create_dispatcher(
                 token,
                 text="отключить" if prefix == "mute" else None,
                 cancel=prefix == "exit",
+                source=message,
                 day_index=int(prefix[4:]) if prefix.startswith("move") else None,
             )
             with suppress(TelegramAPIError, OSError):
@@ -779,6 +783,7 @@ def create_dispatcher(
         sent: datetime | None = None,
         day_index: int | None = None,
         cancel: bool = False,
+        source: Message | None = None,
     ) -> bool:
         assert database is not None
         now = clock()
@@ -796,13 +801,16 @@ def create_dispatcher(
             )
             if result is None:
                 return False
+            back = return_to(source)
+            target = source if back else None
             if isinstance(result, EventNotice):
-                await bot.send_message(
-                    owner_id, result.text, reply_markup=result.markup
+                await display(
+                    bot, owner_id, Entry(result.text, result.markup), target, back
                 )
             elif isinstance(result, DatePrompt):
-                reply = await bot.send_message(
-                    owner_id, result.text, reply_markup=result.markup
+                # Free-form answers need a distinct prompt id for every proposal.
+                reply = await display(
+                    bot, owner_id, Entry(result.text, result.markup), back=back
                 )
                 await asyncio.to_thread(
                     remember_prompt,
@@ -830,13 +838,8 @@ def create_dispatcher(
                         card = task_card.card(None if opened else now)
                         if opened and opened.feedback:
                             card = opened.feedback + "\n\n" + card
-                        await bot.send_message(
-                            owner_id,
-                            card,
-                            entities=heading(card),
-                            reply_markup=markup,
-                            link_preview_options=LinkPreviewOptions(is_disabled=True),
-                        )
+                        await display(bot, owner_id, Entry(card, markup), target, back)
+                        target = None
                 if isinstance(result, MovedEvent):
                     await warn_overlaps(bot, result.task.id)
         except psycopg.Error:

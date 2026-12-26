@@ -5,7 +5,7 @@ from shutil import copyfile
 import pytest
 
 from tests.disk import fail_directory_sync
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.test_capture import incoming
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -15,7 +15,7 @@ def test_only_requested_advance_reminders(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     card = app.message("2026-10-06 в 15:00 встреча, напомни за два часа и за 15 минут")
     assert "06.10.2026 13:00" in card.text and "06.10.2026 14:45" in card.text
-    assert "встреча" in app.message("/today", 3).text
+    assert "встреча" in visible(app.message("/today", 3))
     app.restart()
     assert not app.tick("2026-10-06T09:59:59Z")
     assert len(app.tick("2026-10-06T10:00Z", workers=2)) == 1

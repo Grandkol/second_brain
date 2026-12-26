@@ -141,7 +141,9 @@ def test_pause_excludes_dates_and_advance_signals(
     app.tick("2026-10-06T06:00Z")
     for day in (7, 8, 9):
         assert not app.tick(f"2026-10-{day:02d}T06:00Z")
-        assert "Читать" not in app.message("/today").text
+        today = app.message("/today").text
+        assert today.count("Читать") == debts
+        assert " · 0" in today.splitlines()[0]
     assert app.message("/overdue").text.count("Читать") == debts
     app.restart()
     due = app.tick("2026-10-10T06:00Z")

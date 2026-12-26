@@ -42,16 +42,19 @@ def test_owner_menu_drafts_and_navigation(tmp_path: Path) -> None:
         app.message("/task Завтра в 12:00 Позвонить", 9)
         app.click(menu, "Сегодня")
         listing = app.messages[-1]
-        assert "Сегодня" in listing.text and "\n\n1 · 12:00\n" in listing.text
+        assert "Сегодня" in listing.text and "Выберите дело" in listing.text
         assert "/open_" not in listing.text and "Europe/Moscow" not in listing.text
         assert listing.entities and listing.entities[0].type == "bold"
-        app.click(listing, "Открыть 1", sender=OWNER + 1)
+        app.click(listing, "12:00 · Позвонить", sender=OWNER + 1)
         assert app.messages[-1] == listing
-        app.click(listing, "Открыть 1")
+        app.click(listing, "12:00 · Позвонить")
         card = app.messages[-1]
-        assert "Задача активна\n\n" in card.text and "Europe/Moscow" not in card.text
+        assert (
+            card.text.startswith("📅 Позвонить\n\n")
+            and "Europe/Moscow" not in card.text
+        )
         app.click(card, "Выполнено")
-        app.click(listing, "Открыть 1")
+        app.click(listing, "12:00 · Позвонить")
         assert "не найдена" in app.messages[-1].text
 
 
@@ -103,8 +106,11 @@ def test_digest_buttons_follow_task_identity_after_reordering(tmp_path: Path) ->
     app.message("/task Завтра в 12:00 Звонок", 10)
     app.message("/task Завтра в 15:00 Встреча", 11)
     (summary,) = app.tick("2026-10-06T07:00Z")
-    assert "Сегодня\n\n1 · 12:00\n" in summary.text
-    assert "\n\n2 · 15:00\n" in summary.text
+    app.click(summary, "Весь день")
+    summary = app.messages[-1]
+    assert isinstance(summary.reply_markup, InlineKeyboardMarkup)
+    names = [b.text for row in summary.reply_markup.inline_keyboard for b in row]
+    assert names[:2] == ["12:00 · Звонок", "15:00 · Встреча"]
     assert "Europe/Moscow" not in summary.text and "/open_" not in summary.text
     app.click(app.open_task(summary, 1), "Выполнено")
     assert "Встреча" in app.open_task(summary, 2).text

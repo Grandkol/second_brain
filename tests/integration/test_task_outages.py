@@ -393,24 +393,33 @@ def test_summary_continuation_keeps_full_membership_and_matching_actions(
     assert app.messages[-1] == first
     app.click(first, "Далее")
     second = app.messages[-1]
-    result = first.text + second.text
+    pages = [first, second]
+    while isinstance(pages[-1].reply_markup, InlineKeyboardMarkup) and any(
+        b.text == "Далее" for row in pages[-1].reply_markup.inline_keyboard for b in row
+    ):
+        assert len(pages) < 25
+        app.click(pages[-1], "Далее")
+        pages.append(app.messages[-1])
+    result = "".join(page.text for page in pages)
     for num in range(25):
         assert result.count(f"Сигнал{num:02d}") == 1
     assert "/open_" not in result and len(second.text) <= 4096
     commands = set()
-    for page in [first, second]:
+    for page in pages:
         assert isinstance(page.reply_markup, InlineKeyboardMarkup)
         for row in page.reply_markup.inline_keyboard:
             for button in row:
-                if button.text.startswith("Открыть "):
-                    assert button.callback_data and button.callback_data.startswith(
-                        "/open_"
-                    )
+                assert not button.text.startswith("Открыть ")
+                if "Сигнал" in button.text:
+                    assert button.callback_data and "/open_" in button.callback_data
                     commands.add(button.callback_data)
+    for page in reversed(pages[:-1]):
+        app.click(app.messages[-1], "Назад")
+        assert app.messages[-1].text == page.text
     assert len(commands) == 25
     assert not app.tick(tick)
     if kind == "unknown":
-        for page in [first, second]:
+        for page in pages:
             assert isinstance(page.reply_markup, InlineKeyboardMarkup)
             for row in page.reply_markup.inline_keyboard:
                 for button in row:

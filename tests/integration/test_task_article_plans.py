@@ -9,7 +9,7 @@ from aiogram.types import LinkPreviewOptions
 from ruamel.yaml import YAML
 
 from tests.integration.article_site import download, process, response
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.test_capture import OWNER
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -139,7 +139,7 @@ def test_task_only_carries_literal_url_without_source_or_download(
         and "source_id" not in item
         and "source_link" not in item
     )
-    assert "Прочитать" in app.message("/today", 3).text
+    assert "Прочитать" in visible(app.message("/today", 3))
     assert not app.tick("2026-10-06T17:00Z")
 
 
@@ -291,7 +291,7 @@ def test_offline_edits_reschedule_without_losing_comment(
     (digest,) = app.tick("2026-10-06T07:00Z")
     assert "21:00" in digest.text and "20:00" not in digest.text
     today = app.message("/today", 3)
-    assert "21:00" in today.text and "21:00" in app.open_task(today).text
+    assert "21:00" in visible(today) and "21:00" in app.open_task(today).text
     assert not app.tick("2026-10-06T17:00Z")
     (signal,) = app.tick("2026-10-06T18:00Z", workers=2)
     app.close_from_alarm(signal, button)

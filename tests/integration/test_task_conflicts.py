@@ -5,7 +5,7 @@ from shutil import copyfile
 import pytest
 
 from tests.disk import fail_directory_sync
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_obsidian import copies, proof
 from tests.test_capture import OWNER, incoming
 
@@ -285,7 +285,7 @@ def test_matching_edit_after_dispute_restores_schedule(tmp_path: Path) -> None:
     app.tick("2026-10-06T01:01Z")
     assert not app.tick("2026-10-06T01:02Z")
     app.click(prompt, "Оставить Obsidian")
-    assert "16:00" in app.message("/today").text
+    assert "16:00" in visible(app.message("/today"))
     assert not app.tick("2026-10-06T11:00Z")
     assert len(app.tick("2026-10-06T13:00Z")) == 1
 

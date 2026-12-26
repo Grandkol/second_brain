@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -10,16 +10,12 @@ from aiogram import Bot
 from second_brain.digest_file import initialize_file, update_file
 from second_brain.notifications import notify
 from second_brain.preferences import preferences, read_preferences
-from second_brain.series import paused
-from second_brain.summary_pages import Entry, initialize_pages, paginate
+from second_brain.summary_pages import initialize_pages
 from second_brain.task_lists import (
     active_tasks,
-    due_day,
-    overdue,
-    telegram_entry,
     views,
 )
-from second_brain.tasks import Task
+from second_brain.task_views import list_page
 
 
 def initialize_digests(db: psycopg.Connection[tuple[object, ...]]) -> None:
@@ -38,81 +34,6 @@ def initialize_digests(db: psycopg.Connection[tuple[object, ...]]) -> None:
     db.execute(
         "ALTER TABLE daily_digests ADD COLUMN IF NOT EXISTS retry_at timestamptz"
     )
-
-
-def daily_lines(
-    lists: dict[str, list[Task]],
-    local: datetime,
-    morning: datetime,
-    *,
-    recovered: bool = False,
-) -> list[Entry]:
-    def timely(task: Task) -> bool:
-        if task.occurrence:
-            zone = ZoneInfo(task.schedule.zone)
-            if paused(task.properties, morning.astimezone(zone)) or paused(
-                task.properties, local.astimezone(zone)
-            ):
-                return False
-        created = task.properties.get("created")
-        if not created:
-            return True
-        try:
-            return datetime.fromisoformat(str(created)) <= morning
-        except (ValueError, TypeError):
-            return False
-
-    lines: list[Entry] = []
-    tomorrow = local.date() + timedelta(days=1)
-    groups = {
-        "Просроченные": [] if recovered else lists["/overdue"],
-        "Сегодня": [
-            item for item in lists["/today"] if recovered or not overdue(item, local)
-        ],
-        "⚠ Срок завтра": [
-            item
-            for item in lists["/week"]
-            if due_day(item, local) == tomorrow
-            and "prior_digest" in item.schedule.reminders
-            and timely(item)
-        ],
-    }
-    for item in lists["/tasks"]:
-        day = due_day(item, local)
-        if day and day > tomorrow and timely(item):
-            distance = (day - local.date()).days
-            if f"days_before {distance}" in item.schedule.reminders:
-                groups.setdefault(f"⚠ Срок через {distance} дн.", []).append(item)
-    for title, items in groups.items():
-        for task in items:
-            flag = (
-                "⚠ Срок сегодня · "
-                if "digest" in task.schedule.reminders
-                and due_day(task, local) == local.date()
-                and timely(task)
-                else ""
-            )
-            lines.append(
-                telegram_entry(
-                    task, local, section=title, today=title == "Сегодня", flag=flag
-                )
-            )
-    return lines
-
-
-def daily_page(
-    database: str,
-    owner: tuple[int, int],
-    lists: dict[str, list[Task]],
-    local: datetime,
-    warning: str,
-) -> Entry:
-    title = f"Сводка на {local:%d.%m.%Y}"
-    if warning:
-        title = f"{warning}\n{title}"
-    lines = daily_lines(lists, local, local) or [Entry("Нет задач")]
-    with psycopg.connect(database) as db:
-        return paginate(db, owner, [Entry(title), *lines])
 
 
 def claim_digest(
@@ -184,9 +105,7 @@ async def send_digest(
     )
     tasks = await asyncio.to_thread(active_tasks, vault, database, bot.id, owner_id)
     lists = views([task for task in tasks if task.id in allowed], local)
-    page = await asyncio.to_thread(
-        daily_page, database, (bot.id, owner_id), lists, local, warning
-    )
+    page = list_page(lists, local, "morning", 0, warning)
     state, retry_at = await notify(bot, owner_id, now, page.text, page.markup)
     if state != "unknown":
         await asyncio.to_thread(

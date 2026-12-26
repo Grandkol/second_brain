@@ -4,7 +4,7 @@ from shutil import copyfile
 
 import pytest
 
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_batches import task_files
 from tests.test_capture import incoming
 
@@ -53,7 +53,7 @@ def test_countdown_in_both_digests(tmp_path: Path) -> None:
             assert daily.text.count("Крайний срок") == 1
             assert "встреча" in daily.text
     app.click(card, "Выполнено")
-    assert "отчёт" not in app.message("/tasks", 5).text
+    assert "отчёт" not in visible(app.message("/tasks", 5))
     assert "отчёт" not in digest.read_text()
 
 
@@ -81,7 +81,10 @@ def test_deadline_rules_can_be_changed_and_muted(tmp_path: Path) -> None:
     (empty,) = app.tick("2026-10-08T07:00Z")
     assert "Нет задач" in empty.text
     (due,) = app.tick("2026-10-09T07:00Z")
-    assert "диплом" in due.text and due.text.count("Срок сегодня") == 1
+    assert "диплом" not in due.text and due.text.count("Срок сегодня") == 1
+    app.click(due, "Весь день")
+    day = app.messages[-1].text
+    assert "диплом" in day and day.count("Срок сегодня") == 1
     assert len(app.tick("2026-10-09T11:00Z")) == 1
     assert not app.tick("2026-10-09T12:00Z")
 

@@ -13,7 +13,7 @@ from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions, MessageEntit
 def heading(text: str) -> list[MessageEntity]:
     # Telegram counts offsets in UTF-16 code units, including emoji.
     first = text.partition("\n")[0]
-    return (
+    result = (
         [
             MessageEntity(
                 type="bold", offset=0, length=len(first.encode("utf-16-le")) // 2
@@ -22,6 +22,17 @@ def heading(text: str) -> list[MessageEntity]:
         if first
         else []
     )
+
+    hour = text.partition("\n\n")[2].partition("\n")[0]
+    if hour and first.startswith(("Ближайшее дело · ", "Дела на сегодня · ")):
+        result.append(
+            MessageEntity(
+                type="bold",
+                offset=result[0].length + 2,
+                length=len(hour.encode("utf-16-le")) // 2,
+            )
+        )
+    return result
 
 
 async def notify(
