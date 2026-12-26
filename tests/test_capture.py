@@ -78,7 +78,7 @@ def assert_plain_text_then_note(
         assert isinstance(method, SendMessage)
         assert method.chat_id == OWNER
         (note,) = set((tmp_path / "Inbox").iterdir()) - confirmed.keys()
-        assert method.text == f"Заметка сохранена на сервере\n{note.name}"
+        assert method.text == "✅ Заметка сохранена"
         confirmed[note] = assert_saved_note(note, text)
         return Message.model_validate(
             {
@@ -201,7 +201,7 @@ def assert_rejection(
         reply = api.await_args_list[0].args[1]
     assert isinstance(reply, SendMessage)
     assert reply.chat_id == OWNER
-    assert "сохранена на сервере" not in reply.text
+    assert "сохранена" not in reply.text
     for marker in (TOKEN, "secret-marker", *extra_markers):
         assert marker not in caplog.text
         assert marker not in reply.text
@@ -444,7 +444,7 @@ def assert_task_and_note(tmp_path: Path, database: str | None) -> None:
             assert "напоминан" in method.text and path.name in method.text
         else:
             assert_saved_note(path, body)
-            assert method.text == f"Заметка сохранена на сервере\n{path.name}"
+            assert method.text == "✅ Заметка сохранена"
         confirmed.add(path)
         return Message(
             message_id=100 + len(confirmed),

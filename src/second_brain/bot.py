@@ -58,6 +58,7 @@ from second_brain.delivery import (
 from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
 from second_brain.event_choices import EventNotice, MovedEvent, event_notices
+from second_brain.note_chat import SAVED, note_buttons, show_note
 from second_brain.notifications import heading
 from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
@@ -166,6 +167,14 @@ def create_dispatcher(
             or message.sender_chat is not None
         ):
             return
+        if database and message.reply_to_message:
+            try:
+                if await show_note(
+                    bot, TaskSession(database, vault, bot.id, owner_id), message
+                ):
+                    return
+            except psycopg.Error:
+                await registration_failed(bot)
         if (
             database
             and speech
@@ -622,6 +631,13 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch(
+            "n:(open[0-9]{0,9}|info[0-9]{0,9}|back|edit|save|cancel):[0-9a-f]{32}", data
+        ):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await show_note(bot, TaskSession(database, vault, bot.id, owner_id), data)
+            return
         if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+", data):
             decision = await asyncio.to_thread(
                 choose_plan, database, vault, bot.id, owner_id, data, clock()
@@ -897,7 +913,7 @@ def create_dispatcher(
     ) -> str:
         if kind == "task":
             return f"Задача сохранена на сервере\n\n{schedule(properties).describe(clock())}{series_hint(properties)}\n\n{name}"
-        return f"Заметка сохранена на сервере\n{name}"
+        return SAVED
 
     async def deliver(
         bot: Bot,
@@ -1046,11 +1062,19 @@ def create_dispatcher(
             return
         lock = "🔒 " if properties.get("private") else ""
         if result is None:
-            label = "Задача" if kind == "task" else "Заметка"
-            answer = f"{label} уже была сохранена на сервере. UUID {document_id}"
+            answer = (
+                SAVED
+                if kind == "note"
+                else f"Задача уже была сохранена на сервере. UUID {document_id}"
+            )
             if source_id:
-                answer += f"\nЗаметка уже была сохранена на сервере. UUID {source_id}"
-            await bot.send_message(owner_id, lock + notice + answer)
+                answer += "\n" + SAVED
+            selected = document_id if kind == "note" else source_id
+            await bot.send_message(
+                owner_id,
+                lock + notice + answer,
+                reply_markup=note_buttons(selected) if selected else None,
+            )
         else:
             markup = None
             if kind == "task":
@@ -1063,6 +1087,10 @@ def create_dispatcher(
             answer = confirmation(kind, result, properties)
             if source_name:
                 answer += "\n\n" + confirmation("note", source_name, {})
+            if kind == "note":
+                markup = note_buttons(document_id)
+            elif source_id:
+                markup = note_buttons(source_id, markup)
             answer = lock + notice + answer
             await bot.send_message(
                 owner_id, answer, entities=heading(answer), reply_markup=markup

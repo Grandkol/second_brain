@@ -123,7 +123,7 @@ def test_pair_survives_rename_and_task_closure(tmp_path: Path, button: str) -> N
     app.click(question, "Создать оба")
     reply = app.messages[-1]
     source, task = pair(tmp_path)
-    assert source.name in reply.text and task.name in reply.text
+    assert source.name not in reply.text and task.name in reply.text
     original = source.read_bytes()
     source_id = UUID(str(properties(source)["id"]))
     info = properties(task)
@@ -170,7 +170,9 @@ def test_restart_completes_only_missing_publications(
     source, task = pair(tmp_path)
     assert all(p.stat().st_ino == inode for p, inode in before.items())
     assert properties(task)["source_id"] == properties(source)["id"]
-    assert source.name in app.messages[-1].text and task.name in app.messages[-1].text
+    assert (
+        source.name not in app.messages[-1].text and task.name in app.messages[-1].text
+    )
     app.message(MATERIAL)
     app.click(question, "Создать оба", query="again")
     assert pair(tmp_path) == (source, task)
