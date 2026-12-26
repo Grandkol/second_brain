@@ -125,3 +125,37 @@ def test_private_event_across_timezones_and_long_title(tmp_path: Path) -> None:
     assert "🔒 Приватная задача" in alarm.text
     assert len(alarm.text.encode("utf-16-le")) // 2 <= 4096
     assert alarm.entities and alarm.entities[1].extract_from(alarm.text).endswith("…")
+
+
+def test_snooze_card_uses_current_zone_and_one_title(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.message("/task Завтра в 14:00 Студия")
+    app.message("/settings 10:00 Asia/Tokyo", 3)
+    (alarm,) = app.tick("2026-10-06T11:00Z")
+    app.click(alarm, "Напомнить через час")
+    card = app.messages[-1].text
+    assert "Напомню в 21:00. Срок остался прежним — 20:00" in card
+    assert "Срок · 06.10.2026 20:00" in card and "Повтор · 06.10.2026 21:00" in card
+    assert (
+        card.count("Студия") == 1
+        and "Задача активна" not in card
+        and "14:00" not in card
+    )
+    assert app.read()["due"] == "2026-10-06T14:00"
+    assert app.read()["snoozed_until"] == "2026-10-06T12:00:00+00:00"
+
+
+def test_feedback_and_completed_cards_fit_telegram_limit(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    title = "🎥" * 2015
+    app.message(f"/task Завтра в 14:00 {title}")
+    (alarm,) = app.tick("2026-10-06T11:00Z")
+    app.click(alarm, "Напомнить через час")
+    result = app.messages[-1]
+    assert (
+        "Напомню в 15:00" in result.text and "Повтор · 06.10.2026 15:00" in result.text
+    )
+    assert len(result.text.encode("utf-16-le")) <= 8192
+    app.click(result, "Выполнено")
+    assert len(app.messages[-1].text.encode("utf-16-le")) <= 8192
+    assert "выполнена" in app.messages[-1].text and title in str(app.read()["body"])

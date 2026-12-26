@@ -1,19 +1,30 @@
 """Plan a separate one-off task against a verified note version."""
 
+import re
 from datetime import datetime, time, timedelta
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram.types import InlineKeyboardMarkup, Message
+from ruamel.yaml.error import YAMLError
 
 from second_brain.article_documents import check_identity, source_link
 from second_brain.article_paths import TASKS
-from second_brain.dates import Clarify, local_time, parse_schedule
-from second_brain.notes import Note, View, button, note_buttons, read_note
+from second_brain.dates import Clarify, local_time
+from second_brain.notes import (
+    Note,
+    View,
+    button,
+    note_buttons,
+    private_reply,
+    read_note,
+    valid_reply,
+)
 from second_brain.preferences import read_preferences
 from second_brain.privacy import open_folder, privacy_mode
 from second_brain.reminders import reconcile
+from second_brain.series import parse_task_schedule
 from second_brain.task_actions import action_buttons
 from second_brain.task_versions import Connection, TaskSession, remember
 from second_brain.tasks import read_task, schedule
@@ -27,6 +38,7 @@ def initialize_reminders(db: Connection) -> None:
         zone text NOT NULL, private boolean NOT NULL, prompt_id bigint,
         state text NOT NULL DEFAULT 'choose', due timestamp, publication bytea
     )""")
+    db.execute("ALTER TABLE note_reminders ADD COLUMN IF NOT EXISTS original_text text")
 
 
 def title(note: Note) -> str:
@@ -60,19 +72,17 @@ def answer_time(
     if not row:
         return STALE if question.text == PROMPT else None
     token, note_id, state, private = row
-    if (
-        state != "custom"
-        or not question.from_user
-        or question.from_user.id != session.bot_id
-        or question.chat.id != session.owner_id
-        or question.chat.type != "private"
-        or question.forward_origin
-        or message.forward_origin
-    ):
+    if state != "custom" or not valid_reply(message, session):
         return STALE
     prefs = read_preferences(db, *owner, zone, message.date, message.message_id)
     try:
-        plan = parse_schedule(
+        if re.search(
+            r"\b(?:за|накануне|заранее|повтор\w*|без напоминаний)\b",
+            message.text or "",
+            re.IGNORECASE,
+        ):
+            raise Clarify()
+        plan = parse_task_schedule(
             message.text or "",
             message.date,
             prefs.zone,
@@ -80,26 +90,36 @@ def answer_time(
             next_week=prefs.next_week,
             clock=prefs.clock,
         )
-        due = schedule(plan).due
-        if not isinstance(due, datetime) or due <= now or plan.get("event_end"):
+        timing = schedule(plan)
+        due = timing.due
+        if (
+            not isinstance(due, datetime)
+            or due <= now
+            or timing.event_end
+            or timing.deadline
+            or "repeat" in plan
+            or timing.reminders != ("due",)
+        ):
             raise Clarify()
     except (ValueError, OverflowError):
-        return View("Уточните один будущий срок. Ответьте ещё раз на исходный вопрос.")
-    note = read_note(db, session, note_id)
-    enabled, once = privacy_mode(db, *owner)
-    if once:
-        db.execute(
-            "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s AND last_command<%s",
-            (*owner, message.message_id),
+        return View(
+            "Уточните одно будущее время без крайнего срока, повторов и дополнительных напоминаний. Ответьте ещё раз на исходный вопрос."
         )
-    private = private or enabled or once or note.private
+    note = read_note(db, session, note_id)
+    private = private_reply(db, session, message) or private or note.private
     db.execute(
-        """UPDATE note_reminders SET state='review',zone=%s,due=%s,private=%s,version=%s WHERE token=%s""",
-        (prefs.zone, due.replace(tzinfo=None), private, note.version, token),
+        """UPDATE note_reminders SET state='review',zone=%s,due=%s,private=%s,version=%s,original_text=%s WHERE token=%s""",
+        (
+            prefs.zone,
+            due.replace(tzinfo=None),
+            private,
+            note.version,
+            message.text,
+            token,
+        ),
     )
     return View(
-        ("🔒 " if private else "")
-        + f"{title(note)}\n\nСрок · {due:%d.%m.%Y %H:%M}\nНапоминание в срок",
+        ("🔒 " if private else "") + f"{title(note)}\n\n{timing.describe()}",
         InlineKeyboardMarkup(
             inline_keyboard=[
                 [button("Создать задачу", "confirm", token)],
@@ -156,16 +176,17 @@ def reminder(
             ),
         )
     row = db.execute(
-        """SELECT note_id,version,created,zone,state,due,private FROM note_reminders
+        """SELECT note_id,version,created,zone,state,due,private,original_text FROM note_reminders
         WHERE bot_id=%s AND owner_id=%s AND token=%s FOR UPDATE""",
         (*owner, identifier),
     ).fetchone()
     if not row or row[4] in ("closed", "saved", "publishing"):
         return STALE
-    note_id, version, created, zone, state, due, private = row
+    note_id, version, created, zone, state, due, private, original_text = row
     if action == "abort":
         db.execute(
-            "UPDATE note_reminders SET state='closed' WHERE token=%s", (identifier,)
+            "UPDATE note_reminders SET state='closed',original_text=NULL WHERE token=%s",
+            (identifier,),
         )
         return View("Напоминание отменено.", note_buttons(note_id))
     if state != ("review" if action == "confirm" else "choose"):
@@ -184,7 +205,8 @@ def reminder(
     note = read_note(db, session, note_id)
     if note.version != version or (not private and private_task(db, session, note)):
         db.execute(
-            "UPDATE note_reminders SET state='closed' WHERE token=%s", (identifier,)
+            "UPDATE note_reminders SET state='closed',original_text=NULL WHERE token=%s",
+            (identifier,),
         )
         return View(
             "Заметка изменилась. Сверьте текст и выберите срок заново.",
@@ -209,15 +231,17 @@ def reminder(
         "private": private,
         "source_id": str(note_id),
         "source_link": source_link(session.vault, note.path),
-        "due": due.isoformat(timespec="minutes"),
+        "due": due.isoformat(timespec="seconds" if due.second else "minutes"),
         "timezone": zone,
         "reminders": ["due"],
     }
+    if original_text:
+        fields["original_text"] = original_text
     raw = task_markdown(fields, title(note)).encode()
     # Freeze the exact bytes before publishing. A restart can verify the same
     # file even if the click fell on the previous calendar day.
     db.execute(
-        "UPDATE note_reminders SET state='publishing',publication=%s WHERE token=%s",
+        "UPDATE note_reminders SET state='publishing',publication=%s,original_text=NULL WHERE token=%s",
         (raw, identifier),
     )
     db.commit()
@@ -237,7 +261,12 @@ def pending_reminders(session: TaskSession) -> list[UUID]:
 
 
 def publish(
-    db: Connection, session: TaskSession, identifier: UUID, now: datetime
+    db: Connection,
+    session: TaskSession,
+    identifier: UUID,
+    now: datetime,
+    *,
+    recovery: bool = False,
 ) -> View:
     owner = session.bot_id, session.owner_id
     row = db.execute(
@@ -248,21 +277,31 @@ def publish(
     if not row:
         return STALE
     note_id, version, private, raw = row
-    note = read_note(db, session, note_id)
-    if note.version != version or (not private and private_task(db, session, note)):
-        return View(
-            "Заметка или доступ изменились. Запись задачи не подтверждена. Сверьте файлы в Obsidian."
-        )
     target = TASKS / f"Задача {identifier}.md"
-    check_identity(session.vault, target, identifier)
-    publish_file(session.vault, target, raw)
-    task = read_task(session.vault, target)
-    if (
-        task.raw != raw
-        or read_note(db, session, note_id).version != version
-        or (not private and private_task(db, session, note))
-    ):
-        raise OSError("Unverified publication")
+    try:
+        note = read_note(db, session, note_id)
+        if not private and private_task(db, session, note):
+            raise ValueError("Access changed")
+        check_identity(session.vault, target, identifier)
+        # A newer source allows verifying an existing file, never creating it.
+        publish_file(session.vault, target, raw, create=note.version == version)
+        task = read_task(session.vault, target)
+        current = read_note(db, session, note_id)
+        if task.raw != raw or (not private and private_task(db, session, current)):
+            raise ValueError("Unverified publication")
+    except (OSError, ValueError, TypeError, YAMLError, OverflowError, RecursionError):
+        if not recovery:
+            raise
+        # Release changed files for ordinary Vault synchronization. Old buttons
+        # cannot retry or replace the owner's edits.
+        db.execute(
+            "UPDATE note_reminders SET state='closed',publication=NULL WHERE token=%s",
+            (identifier,),
+        )
+        return View(
+            "Не удалось подтвердить запись задачи. Проверьте /tasks и файлы в Obsidian. Если задачи нет, выберите срок заново.",
+            note_buttons(note_id),
+        )
     remember(db, (*owner, identifier), task)
     reconcile(db, *owner, task, now)
     db.execute(
@@ -274,6 +313,6 @@ def publish(
         + "✅ Задача сохранена\n\n"
         + task.text
         + "\n"
-        + f"Срок · {task.schedule.due:%d.%m.%Y %H:%M}\nНапоминание в срок",
+        + task.schedule.describe(),
         action_buttons(db, *owner, task, [("open", "Открыть задачу")]),
     )

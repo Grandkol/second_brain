@@ -60,6 +60,21 @@ class Plan:
     def material(self) -> str:
         return "закладку" if self.scope == "bookmark" else "статью"
 
+    @property
+    def task_only(self) -> bool:
+        return self.screen == "standalone"
+
+    @property
+    def article_only(self) -> bool:
+        return self.screen == "article"
+
+    @property
+    def material_comment(self) -> str:
+        # Keep an uncertain instruction as part of the material when omitting the task.
+        if self.uncertain:
+            return (self.comment + "\n" + self.task).strip()
+        return self.comment
+
     def buttons(self) -> dict[str, str]:
         buttons: dict[str, str] = {}
         scopes = {
@@ -71,9 +86,9 @@ class Plan:
             buttons["note"] = "Сохранить заметку"
         elif self.editing:
             if self.editing == "edit":
-                if self.screen != "standalone":
+                if not self.task_only:
                     buttons["comment"] = "Комментарий"
-                if self.screen != "article":
+                if not self.article_only:
                     buttons["wording"] = "Поручение"
                     if self.task:
                         buttons["due"] = "Срок"
@@ -87,11 +102,11 @@ class Plan:
                 standalone="Только задача со ссылкой",
             )
         else:
-            if self.screen == "article":
+            if self.article_only:
                 buttons["material"] = f"Сохранить {self.material} с комментарием"
             elif self.warning:
                 buttons.update(due="Уточнить срок", undated="Без срока")
-            elif self.screen == "standalone":
+            elif self.task_only:
                 buttons["task"] = "Сохранить задачу со ссылкой"
             else:
                 records = [self.material]
@@ -104,7 +119,7 @@ class Plan:
                     + (", ".join(records[:-1]) + " и " if len(records) > 1 else "")
                     + records[-1]
                 )
-            if self.task and not self.warning and self.screen != "article":
+            if self.task and not self.warning and not self.article_only:
                 buttons["due"] = "Изменить срок"
             if self.screen == "linked":
                 buttons["drop"] = "Только статья с комментарием"
@@ -152,7 +167,7 @@ class Plan:
             else SCOPES.get(self.scope, SCOPES["images"])
         )
         lines = [f"Проверьте план · {mode}", self.url]
-        if self.screen == "standalone":
+        if self.task_only:
             lines.append(
                 "Только задача со ссылкой. Без загрузки, статьи и комментария."
             )
@@ -160,18 +175,15 @@ class Plan:
             lines.append(scope)
             if self.private and self.scope != "bookmark":
                 lines.append("Разрешение обратиться к сайту действует один раз.")
-        if self.screen == "article":
-            comment = self.comment
-            if self.uncertain:
-                comment = (comment + "\n" + self.task).strip()
+        if self.article_only:
             return "\n".join(
                 [
                     *lines,
-                    f"Комментарий останется в статье · {comment}",
+                    f"Комментарий останется в статье · {self.material_comment}",
                     "Отдельной заметки и задачи не будет.",
                 ]
             )
-        if self.comment and self.screen != "standalone":
+        if self.comment and not self.task_only:
             kind = "Отдельная заметка" if self.separate else "Комментарий в статье"
             lines.append(f"\n{kind} · {self.comment}")
         if self.uncertain:
@@ -463,7 +475,7 @@ def choose_plan(
             if plan.editing:
                 plan.editing = ""
             else:
-                plan.screen = "linked" if plan.screen == "article" else "choose"
+                plan.screen = "linked" if plan.article_only else "choose"
             return store_plan(db, vault, identifier, plan)
         if action == "drop":
             plan.screen = "article"
@@ -496,8 +508,7 @@ def choose_plan(
         if not plan.private and not allowed(db, vault, identifier):
             return store_plan(db, vault, identifier, plan)
         if action == "material":
-            if plan.uncertain:
-                plan.comment = (plan.comment + "\n" + plan.task).strip()
+            plan.comment = plan.material_comment
             plan.task = plan.separate = ""
             plan.timing = {}
         elif action not in ("all", "task"):
@@ -596,7 +607,8 @@ async def send_plan(
     expects_reply = result.editing in ("comment", "due", "wording") or (
         result.warning
         and not result.editing
-        and result.screen not in ("choose", "article")
+        and result.screen != "choose"
+        and not result.article_only
     )
     await asyncio.to_thread(
         mark_preview, database, result.token, sent.message_id if expects_reply else None

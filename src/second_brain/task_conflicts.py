@@ -210,7 +210,8 @@ def notice(
             for name in sorted(names - {"due", "timezone", "status"})
             if pair.server.properties.get(name) != pair.incoming.properties.get(name)
         )
-        return f"{task.card()[:1150]}\n{extra[:600]}".rstrip()
+        state = "Задача активна\n" if task.status == "active" else ""
+        return f"{state}{task.card()[:1150]}\n{extra[:600]}".rstrip()
 
     text = (
         "⚠️ Конфликт правок\nВыберите версию.\n\n"

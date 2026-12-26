@@ -10,7 +10,7 @@ import pytest
 
 from tests.disk import fail_directory_sync
 from tests.integration.article_site import download, process
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_article_images import PNG, illustrated
 from tests.integration.test_task_article_plans import linked_plan, read
 
@@ -422,7 +422,7 @@ def test_recovery_allows_other_reminders_and_reports_missed_deadline(
             try:
                 assert await asyncio.to_thread(paused.wait, 5)
                 listing = await asyncio.to_thread(app.message, "/tasks", 3)
-                assert "звонок" in listing.text
+                assert "звонок" in visible(listing)
                 (signal,) = await asyncio.to_thread(app.tick, "2026-10-05T22:30Z")
                 assert "звонок" in signal.text and not job.done()
             finally:

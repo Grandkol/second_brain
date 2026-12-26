@@ -6,10 +6,15 @@ from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID
 
-from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from ruamel.yaml.error import YAMLError
 
-from second_brain.privacy import open_folder, open_sources
+from second_brain.privacy import open_folder, open_sources, privacy_mode
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter
 from second_brain.vault import read_document, walk_active
@@ -161,5 +166,29 @@ def note_buttons(
 class View(NamedTuple):
     text: str
     markup: InlineKeyboardMarkup | ForceReply | None = None
-    editing: UUID | None = None
+    editing: tuple[UUID, bool] | None = None
     reminder: UUID | None = None
+
+
+def valid_reply(message: Message, session: TaskSession) -> bool:
+    question = message.reply_to_message
+    return bool(
+        question
+        and question.from_user
+        and question.from_user.id == session.bot_id
+        and question.chat.id == session.owner_id
+        and question.chat.type == "private"
+        and not question.forward_origin
+        and not message.forward_origin
+    )
+
+
+def private_reply(db: Connection, session: TaskSession, message: Message) -> bool:
+    owner = session.bot_id, session.owner_id
+    enabled, once = privacy_mode(db, *owner)
+    # A delayed message may have been sent before private mode was disabled.
+    current = db.execute(
+        "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s AND last_command<%s",
+        (*owner, message.message_id),
+    )
+    return enabled or once or not current.rowcount

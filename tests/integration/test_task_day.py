@@ -251,3 +251,18 @@ def test_uneditable_old_page_can_still_refresh(tmp_path: Path) -> None:
     (page,) = app.tick("2026-10-06T07:00Z")
     app.click(page, "Весь день")
     assert labels(app.messages[-1]) == ["15:30 · Забрать камеру", "Меню"]
+
+
+def test_morning_without_timed_tasks_links_to_both_groups(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.now = app.sent
+    for i in range(10):
+        app.message(f"/task Сегодня Долг №{i}", i + 1)
+    app.message("/task Завтра Прочитать", 11)
+    (page,) = app.tick("2026-10-06T07:00Z")
+    assert "Без времени · 1" in labels(page)
+    assert "⏰ Просроченные · 10" in labels(page)
+    app.click(page, "Без времени · 1")
+    assert "Прочитать" in app.messages[-1].text
+    app.click(page, "⏰ Просроченные · 10")
+    assert "Долг" in app.messages[-1].text

@@ -23,8 +23,18 @@ from second_brain.note_reminders import (
     remember_time,
     reminder,
 )
-from second_brain.notes import Note, View, button, note_buttons, read_note
+from second_brain.notes import (
+    Note,
+    View,
+    button,
+    note_buttons,
+    private_reply,
+    read_note,
+    valid_reply,
+)
+from second_brain.privacy import privacy_mode
 from second_brain.task_versions import Connection, TaskSession
+from second_brain.task_views import with_return
 from second_brain.task_write import replace_document
 from second_brain.tasks import read_task
 
@@ -33,6 +43,7 @@ OBSIDIAN = (
     "Правку нельзя целиком и безопасно сверить в чате. Исправьте текст в Obsidian."
 )
 STALE = "Эта правка устарела. Откройте заметку заново."
+BLOCKED = "🔒 Приватную правку нельзя записать в открытую заметку. Отметьте её приватной в Obsidian и начните правку заново."
 SAVED = "✅ Заметка сохранена"
 
 
@@ -41,7 +52,7 @@ def navigate(session: TaskSession, data: str, now: datetime, zone: str) -> View:
     identifier = UUID(hex=token)
     with psycopg.connect(session.database) as db:
         if action == "recover":
-            return publish(db, session, identifier, now)
+            return publish(db, session, identifier, now, recovery=True)
         if action in ("remind", "morning", "evening", "custom", "confirm", "abort"):
             return reminder(db, session, identifier, action, now, zone)
         if action.startswith("read"):
@@ -52,7 +63,9 @@ def navigate(session: TaskSession, data: str, now: datetime, zone: str) -> View:
     if action == "edit":
         if not note.editable:
             return View(note.lock + OBSIDIAN)
-        return View(note.lock + PROMPT, ForceReply(force_reply=True), identifier)
+        return View(
+            note.lock + PROMPT, ForceReply(force_reply=True), (identifier, note.private)
+        )
     if action == "back":
         return View(note.lock + SAVED, note_buttons(identifier))
     index = int(action[4:] or 0)
@@ -150,9 +163,14 @@ def initialize_edits(db: Connection) -> None:
         note_id uuid NOT NULL, token uuid UNIQUE, version text, replacement text,
         closed boolean NOT NULL DEFAULT false, PRIMARY KEY(bot_id,owner_id,prompt_id)
     )""")
+    db.execute(
+        "ALTER TABLE note_edits ADD COLUMN IF NOT EXISTS private boolean NOT NULL DEFAULT true"
+    )
 
 
-def remember(session: TaskSession, identifier: UUID, prompt: int) -> None:
+def remember(
+    session: TaskSession, identifier: UUID, private: bool, prompt: int
+) -> None:
     with psycopg.connect(session.database) as db:
         db.execute(
             """UPDATE note_edits SET closed=true, replacement=NULL
@@ -160,9 +178,9 @@ def remember(session: TaskSession, identifier: UUID, prompt: int) -> None:
             (session.bot_id, session.owner_id, identifier),
         )
         db.execute(
-            """INSERT INTO note_edits(bot_id,owner_id,prompt_id,note_id)
-            VALUES (%s,%s,%s,%s)""",
-            (session.bot_id, session.owner_id, prompt, identifier),
+            """INSERT INTO note_edits(bot_id,owner_id,prompt_id,note_id,private)
+            VALUES (%s,%s,%s,%s,%s)""",
+            (session.bot_id, session.owner_id, prompt, identifier, private),
         )
 
 
@@ -174,7 +192,7 @@ def propose(
     key = session.bot_id, session.owner_id, question.message_id
     with psycopg.connect(session.database) as db:
         row = db.execute(
-            """SELECT note_id,closed,token FROM note_edits
+            """SELECT note_id,closed,token,private FROM note_edits
             WHERE bot_id=%s AND owner_id=%s AND prompt_id=%s FOR UPDATE""",
             key,
         ).fetchone()
@@ -182,21 +200,18 @@ def propose(
             if question.text in (PROMPT, "🔒 " + PROMPT):
                 return View(STALE)
             return answer_time(db, session, message, now, zone)
-        if (
-            row[1]
-            or row[2]
-            or question.from_user is None
-            or question.from_user.id != session.bot_id
-            or question.chat.id != session.owner_id
-            or question.chat.type != "private"
-            or question.forward_origin
-            or message.forward_origin
-        ):
+        if row[1] or row[2] or not valid_reply(message, session):
             return View(STALE)
         note = read_note(db, session, row[0])
         replacement = message.text
         if not replacement or not replacement.strip():
             return View("Ответьте на вопрос бота непустым текстом.")
+        if (private_reply(db, session, message) or row[3]) and not note.private:
+            db.execute(
+                "UPDATE note_edits SET closed=true WHERE bot_id=%s AND owner_id=%s AND prompt_id=%s",
+                key,
+            )
+            return View(BLOCKED)
         return preview(db, key, note, replacement)
 
 
@@ -212,9 +227,9 @@ def preview(
         return View(note.lock + OBSIDIAN)
     token = uuid4()
     db.execute(
-        """UPDATE note_edits SET token=%s,version=%s,replacement=%s
+        """UPDATE note_edits SET token=%s,version=%s,replacement=%s,private=%s
         WHERE bot_id=%s AND owner_id=%s AND prompt_id=%s""",
-        (token, note.version, replacement, *key),
+        (token, note.version, replacement, note.private, *key),
     )
     return View(
         text,
@@ -229,7 +244,7 @@ def preview(
 
 def decide(db: Connection, session: TaskSession, token: UUID, *, cancel: bool) -> View:
     row = db.execute(
-        """SELECT note_id,version,replacement,prompt_id FROM note_edits
+        """SELECT note_id,version,replacement,prompt_id,private FROM note_edits
         WHERE bot_id=%s AND owner_id=%s AND token=%s AND NOT closed FOR UPDATE""",
         (session.bot_id, session.owner_id, token),
     ).fetchone()
@@ -242,6 +257,14 @@ def decide(db: Connection, session: TaskSession, token: UUID, *, cancel: bool) -
         )
         return View("Правка отменена.", note_buttons(row[0]))
     note = read_note(db, session, row[0])
+    if not note.private and (
+        row[4] or privacy_mode(db, session.bot_id, session.owner_id)[0]
+    ):
+        db.execute(
+            "UPDATE note_edits SET closed=true,replacement=NULL WHERE token=%s",
+            (token,),
+        )
+        return View(BLOCKED)
     if note.version != row[1]:
         return preview(
             db,
@@ -258,7 +281,13 @@ def decide(db: Connection, session: TaskSession, token: UUID, *, cancel: bool) -
 
 
 async def show_note(
-    bot: Bot, session: TaskSession, event: str | Message, now: datetime, zone: str
+    bot: Bot,
+    session: TaskSession,
+    event: str | Message,
+    now: datetime,
+    zone: str,
+    *,
+    back: str = "",
 ) -> bool:
     view: View | None
     try:
@@ -282,12 +311,14 @@ async def show_note(
     sent = await bot.send_message(
         session.owner_id,
         view.text,
-        reply_markup=view.markup,
+        reply_markup=with_return(view.markup, back)
+        if isinstance(view.markup, InlineKeyboardMarkup)
+        else view.markup,
         parse_mode=None,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
     if view.reminder:
         await asyncio.to_thread(remember_time, session, view.reminder, sent.message_id)
     if view.editing:
-        await asyncio.to_thread(remember, session, view.editing, sent.message_id)
+        await asyncio.to_thread(remember, session, *view.editing, sent.message_id)
     return True

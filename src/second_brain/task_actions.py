@@ -82,6 +82,7 @@ def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
     db.execute(
         "ALTER TABLE task_actions ADD COLUMN IF NOT EXISTS occurrence text NOT NULL DEFAULT '',"
         " ADD COLUMN IF NOT EXISTS panel uuid,"
+        " ADD COLUMN IF NOT EXISTS back_route text,"
         " ADD COLUMN IF NOT EXISTS personal_clock jsonb,"
         " ADD COLUMN IF NOT EXISTS next_week boolean,"
         " ADD COLUMN IF NOT EXISTS move_plan jsonb,"
@@ -91,6 +92,10 @@ def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
         " ADD COLUMN IF NOT EXISTS peer_occurrence text NOT NULL DEFAULT '',"
         " ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}'"
     )
+
+    # Older cards cancelled immediately. Preserve actions already being replayed.
+    db.execute("""UPDATE task_actions SET action='confirm_cancel'
+        WHERE action='cancelled' AND panel IS NULL AND clicked IS NULL AND NOT finished""")
 
 
 class OpenedTask(NamedTuple):
@@ -220,10 +225,26 @@ class DatePrompt(NamedTuple):
     markup: InlineKeyboardMarkup
 
 
-def remember_prompt(database: str, token: UUID, message_id: int) -> None:
+def prompt_route(session: TaskSession, token: UUID | int) -> str:
+    with psycopg.connect(session.database) as db:
+        row = db.execute(
+            """SELECT back_route FROM task_actions WHERE bot_id=%s AND owner_id=%s
+            AND (prompt_id=%s OR token=%s)""",
+            (
+                session.bot_id,
+                session.owner_id,
+                token if isinstance(token, int) else None,
+                token if isinstance(token, UUID) else None,
+            ),
+        ).fetchone()
+        return str(row[0]) if row and row[0] else ""
+
+
+def remember_prompt(database: str, token: UUID, message_id: int, back: str) -> None:
     with psycopg.connect(database) as db:
         db.execute(
-            "UPDATE task_actions SET prompt_id=%s WHERE token=%s", (message_id, token)
+            "UPDATE task_actions SET prompt_id=%s,back_route=%s WHERE token=%s",
+            (message_id, back, token),
         )
 
 
@@ -394,7 +415,7 @@ def date_prompt(
             ),
         )
         db.execute(
-            """UPDATE task_actions AS new SET decision=old.decision,peer_id=old.peer_id,peer_version=old.peer_version,peer_occurrence=old.peer_occurrence,move_plan=%s
+            """UPDATE task_actions AS new SET signal_id=old.signal_id,decision=old.decision,peer_id=old.peer_id,peer_version=old.peer_version,peer_occurrence=old.peer_occurrence,move_plan=%s
         FROM task_actions AS old WHERE new.token=%s AND old.token=%s""",
             (Jsonb(props if selected else context), token, previous),
         )
@@ -766,6 +787,13 @@ def apply_action(
             or cancel
         ):
             db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
+            if (
+                cancel
+                and signal_id
+                and task.version == version
+                and task.status == "active"
+            ):
+                return OpenedTask(task, signal_id)
             return task
         if action == "open":
             return OpenedTask(task, signal_id)
@@ -853,7 +881,7 @@ def apply_action(
                     (token, decision),
                 )
                 markup = action_buttons(
-                    db, bot_id, owner_id, task, choices, panel=token
+                    db, bot_id, owner_id, task, choices, signal_id, panel=token
                 )
                 if decision:
                     db.execute(
@@ -1040,6 +1068,7 @@ def apply_action(
                         owner_id,
                         task,
                         [("choose", "Выбрать дату")],
+                        signal_id,
                         panel=token,
                     ),
                 )

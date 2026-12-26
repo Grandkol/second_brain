@@ -264,3 +264,152 @@ def test_private_task_only_and_separate_note_receipts(tmp_path: Path) -> None:
     assert COMMENT in app.messages[-1].text
     app.click(receipt, "🔔 Напомнить")
     assert COMMENT in app.messages[-1].text and "🔒" in app.messages[-1].text
+
+
+def test_custom_time_refuses_extra_rules_and_preserves_input(tmp_path: Path) -> None:
+    from tests.test_capture import incoming
+
+    app = Scenario(tmp_path)
+    app.now = app.now.replace(hour=12, second=45)
+    app.click(app.message("/note Материал"), "🔔 Напомнить")
+    app.click(app.messages[-1], "Своё время")
+    question = incoming(
+        message_id=100 + len(app.messages),
+        text=app.messages[-1].text,
+        **{"from": {"id": app.bot.id, "is_bot": True, "first_name": "Demo"}},
+    ).message
+    app.message("/save_private", 3)
+    for i, text in enumerate(
+        (
+            "завтра в 15:00, напомни в 14:00",
+            "до пятницы в 15:00",
+            "каждый день в 15:00",
+            "завтра в 15:00 и за час",
+        )
+    ):
+        app.feed(
+            incoming(
+                text=text, message_id=4 + i, date=app.now, reply_to_message=question
+            )
+        )
+        assert "Уточните" in app.messages[-1].text
+    assert "🔒" in app.message("/note Следующий", 9).text
+
+
+def test_relative_custom_time_preserves_seconds_and_input(tmp_path: Path) -> None:
+    from tests.test_capture import incoming
+
+    app = Scenario(tmp_path)
+    app.now = app.now.replace(hour=12, second=45)
+    app.click(app.message("/note Материал"), "🔔 Напомнить")
+    app.click(app.messages[-1], "Своё время")
+    question = incoming(
+        message_id=100 + len(app.messages),
+        text=app.messages[-1].text,
+        **{"from": {"id": app.bot.id, "is_bot": True, "first_name": "Demo"}},
+    ).message
+    app.message("/save_private", 3)
+    app.feed(
+        incoming(
+            text="Через минуту", message_id=4, date=app.now, reply_to_message=question
+        )
+    )
+    preview = app.messages[-1]
+    assert "12:31:45" in preview.text and "🔒" in preview.text
+    app.now = app.now.replace(minute=31, second=5)
+    app.restart()
+    app.click(preview, "Создать задачу")
+    assert "12:31:45" in app.messages[-1].text
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    assert "Через минуту" in task.read_text() and read(task)["private"] is True
+    assert "🔒" not in app.message("/note Следующий", 9).text
+    assert not any("🔔" in m.text for m in app.tick("2026-10-06T09:31:44Z"))
+    assert len(app.tick("2026-10-06T09:31:45Z")) == 1
+
+
+def test_resume_published_task_when_note_moved_or_edited(tmp_path: Path) -> None:
+    from tests.integration.test_task_article_recovery import stop_after
+
+    app = Scenario(tmp_path)
+    receipt = app.message("/note Материал")
+    (note,) = tmp_path.rglob("*.md")
+    app.click(receipt, "🔔 Напомнить")
+    menu = app.messages[-1]
+    with stop_after("Задача "):
+        app.click(menu, "Завтра в 18:00")
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    original = task.read_bytes()
+    note = note.rename(tmp_path / "Другое имя.md")
+    note.write_text(note.read_text().replace("Материал", "Новый текст"))
+    app.restart()
+    assert "Задача сохранена" in app.messages[-1].text
+    app.click(app.messages[-1], "Открыть задачу")
+    app.click(app.messages[-1], "Читать заметку")
+    assert "Новый текст" in app.messages[-1].text
+    app.click(menu, "Завтра в 18:00")
+    app.restart()
+    assert (
+        list((tmp_path / "04 Задачи").glob("*.md")) == [task]
+        and task.read_bytes() == original
+    )
+    (alarm,) = app.tick("2026-10-07T15:00Z")
+    assert "Материал" in alarm.text
+
+
+def test_interrupted_publication_allows_fresh_choice_without_overwrite(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import patch
+
+    from tests.integration.test_task_article_recovery import stop_after
+
+    app = Scenario(tmp_path)
+    receipt = app.message("/note Материал")
+    (note,) = tmp_path.rglob("*.md")
+    app.click(receipt, "🔔 Напомнить")
+    with patch("os.link", side_effect=OSError):
+        app.click(app.messages[-1], "Завтра в 10:00")
+    note.write_text(note.read_text().replace("Материал", "Новый текст"))
+    app.restart()
+    assert list(tmp_path.rglob("*.md")) == [note]
+    app.click(app.messages[-1], "🔔 Напомнить")
+    with stop_after("Задача "):
+        app.click(app.messages[-1], "Завтра в 18:00")
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    task.write_text(task.read_text().replace("Новый текст", "Моя правка"))
+    before = task.read_bytes()
+    app.restart()
+    app.restart()
+    app.tick("2026-10-05T21:30:03Z")
+    app.open_task(app.message("/tasks", 3))
+    assert "Моя правка" in app.messages[-1].text
+    assert task.read_bytes() == before
+
+
+def test_week_survives_note_and_manual_reschedule(tmp_path: Path) -> None:
+    from tests.integration.scenario import visible
+    from tests.test_capture import incoming
+
+    app = Scenario(tmp_path)
+    app.click(app.message("/note Материал"), "🔔 Напомнить")
+    app.click(app.messages[-1], "Завтра в 10:00")
+    week = app.message("/week", 3)
+    app.open_task(week)
+    app.click(app.messages[-1], "Читать заметку")
+    app.restart()
+    app.click(app.messages[-1], "К задаче")
+    assert "К списку" in visible(app.messages[-1])
+    app.reschedule(app.messages[-1], "Выбрать дату")
+    prompt = incoming(message_id=100 + len(app.messages)).message
+    app.restart()
+    app.feed(
+        incoming(
+            text="2026-10-08 в 14:00",
+            message_id=9,
+            date=app.now,
+            reply_to_message=prompt,
+        )
+    )
+    app.click(app.messages[-1], "Применить")
+    app.click(app.messages[-1], "К списку")
+    assert visible(app.messages[-1]) == visible(app.message("/week", 10))
