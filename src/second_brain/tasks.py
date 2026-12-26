@@ -241,7 +241,26 @@ class Task:
             "paused": "на паузе",
         }[self.status]
         details = self.schedule.describe(at, active=self.status == "active")
-        return f"Задача {state}\n\n{self.text[:3500]}\n\n{details}{series_hint(self.properties, self.schedule.due)}"
+        details += series_hint(self.properties, self.schedule.due)
+        private = "\n🔒 Приватная задача" if self.properties.get("private") else ""
+        if self.status == "active":
+            title = task_title(self, first_line=True)
+            original, _, body = self.text.strip().partition("\n")
+            if original != title:
+                body = f"Исходный текст\n{self.text.strip()}"
+            suffix = f"\n\n{details}\nЗадача активна{private}"
+            budget = max(0, 8180 - len(suffix.encode("utf-16-le")))
+            name = title.encode("utf-16-le")
+            if len(name) > budget:
+                title = name[: budget - 2].decode("utf-16-le", errors="ignore") + "…"
+            elif body:
+                suffix += (
+                    ("\n\n" + body)
+                    .encode("utf-16-le")[: budget - len(name)]
+                    .decode("utf-16-le", errors="ignore")
+                )
+            return f"📅 {title}{suffix}"
+        return f"Задача {state}\n\n{self.text[:3500]}\n\n{details}{private}"
 
 
 def task_title(task: Task, *, first_line: bool = False) -> str:

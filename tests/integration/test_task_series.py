@@ -73,13 +73,17 @@ def test_missed_mondays(tmp_path: Path, policy: str, count: int) -> None:
     if count:
         assert "05.10.2026" in overdue
     app.now = datetime.fromisoformat("2026-10-26T09:00+03:00")
-    assert ("Архив" in app.message("/today").text) == (count != 1)
+    today = app.message("/today").text
+    assert today.count("Архив") == count + int(count != 1)
+    assert ("\n09:00\n" in today) == (count != 1)
     if count:
         app.click(app.open_task(listing), "Выполнено")
         app.restart()
         assert app.message("/overdue").text.count("Архив") == count - 1
     app.now = datetime.fromisoformat("2026-11-02T08:00+03:00")
-    assert app.message("/today").text.count("Архив") == 1
+    today = app.message("/today").text
+    assert today.count("Архив") == (4 if count == 3 else 1)
+    assert today.count("\n09:00\n") == 1
 
 
 def test_moved_deadline_signals_and_digest_keep_series_key(tmp_path: Path) -> None:
@@ -159,7 +163,9 @@ def test_pending_policy_after_first_completion_and_independent_series(
     overdue = listing.text
     assert overdue.count("Письмо") == 3
     assert all(overdue.count(f"0{day}.10.2026") == 1 for day in (5, 6, 7))
-    assert app.message("/today").text.count("Письмо") == 1
+    today = app.message("/today").text
+    assert today.count("Письмо") == 4
+    assert today.split("Без времени")[-1].count("Письмо") == 1
     assert len(list((tmp_path / "Inbox").glob("*.md"))) == 2
 
 

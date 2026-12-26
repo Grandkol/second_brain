@@ -12,8 +12,8 @@ from second_brain import task_files
 from second_brain.calendar_series import CALENDAR
 from second_brain.occurrences import occurrences
 from second_brain.series import paused
-from second_brain.summary_pages import Entry, render, split_pages
-from second_brain.tasks import Task
+from second_brain.summary_pages import Entry
+from second_brain.tasks import Task, task_title
 
 DIGEST_PATH = task_files.DIGEST_PATH
 
@@ -177,25 +177,26 @@ def telegram_entry(
         label = due.strftime("%H:%M" if today else "%d.%m.%Y %H:%M")
     elif due:
         label = "Без времени" if today else due.strftime("%d.%m.%Y")
+    name = task_title(task, first_line=True)
+    marker = ("⏰ " if overdue(task, now) else "") + (
+        "🔒 " if task.properties.get("private") else ""
+    )
+    button = marker + (f"{label} · {name}" if due and label != "Без времени" else name)
     label = task_label(task, now, label)
     body = " ".join(task.text.split())
     if len(body) > 180:
         body = body[:179] + "…"
-    return Entry(f"{flag}{label}\n{body}", command=open_command(task), section=section)
-
-
-def telegram_list(
-    title: str, items: list[Task], now: datetime, *, today: bool = False
-) -> list[Entry]:
-    if not items:
-        return [render([Entry("Нет задач")], title=title, menu=True)]
-    entries = [telegram_entry(task, now, today=today) for task in items]
-    pages = split_pages(entries, min(3850, 4000 - len(title)))
-    return [
-        render(
-            page,
-            title=title if len(pages) == 1 else f"{title} · {i}/{len(pages)}",
-            menu=True,
-        )
-        for i, page in enumerate(pages, 1)
-    ]
+    return Entry(
+        f"{flag}{marker}{label}\n{body}",
+        command=open_command(task),
+        section=section,
+        label=button,
+        compact=not (
+            marker
+            or flag
+            or task.occurrence
+            or task.schedule.deadline
+            or task.schedule.event_end
+            or "\n" in task.text.strip()
+        ),
+    )
