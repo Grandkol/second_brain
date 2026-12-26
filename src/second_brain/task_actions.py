@@ -46,7 +46,8 @@ from second_brain.series import (
     strings,
     within_series,
 )
-from second_brain.task_conflicts import publish, versions
+from second_brain.task_conflicts import conflict_notice, publish, versions
+from second_brain.task_display import snooze_feedback
 from second_brain.task_files import documents
 from second_brain.task_versions import (
     Connection,
@@ -58,7 +59,14 @@ from second_brain.task_versions import (
     snapshot,
 )
 from second_brain.task_write import changed, replace_document
-from second_brain.tasks import DEFAULT_ZONE, Task, parse_task, read_task, schedule
+from second_brain.tasks import (
+    DEFAULT_ZONE,
+    Task,
+    parse_task,
+    read_task,
+    schedule,
+    task_title,
+)
 from second_brain.vault import document_directory
 
 
@@ -85,10 +93,35 @@ def initialize_actions(db: psycopg.Connection[tuple[object, ...]]) -> None:
     )
 
 
+class OpenedTask(NamedTuple):
+    task: Task
+    signal_id: int | None
+    feedback: str = ""
+
+
 def card_buttons(
-    database: str, bot_id: int, owner_id: int, task: Task, signal: Signal | None = None
+    database: str,
+    bot_id: int,
+    owner_id: int,
+    task: Task,
+    signal: Signal | None = None,
+    *,
+    signal_id: int | None = None,
 ) -> InlineKeyboardMarkup | None:
     with psycopg.connect(database) as db:
+        if signal:
+            return action_buttons(
+                db,
+                bot_id,
+                owner_id,
+                task,
+                [
+                    ("completed", "Готово"),
+                    ("open", "Открыть задачу"),
+                    ("snooze", "Напомнить через час"),
+                ],
+                signal.id,
+            )
         resume = ("resume", "Возобновить")
         if task.status == "paused":
             return action_buttons(db, bot_id, owner_id, task, [resume])
@@ -100,9 +133,7 @@ def card_buttons(
             return None
         actions = [
             ("completed", "Выполнено"),
-            ("tomorrow", "На завтра"),
-            ("choose", "Выбрать дату"),
-            ("cancelled", "Отменить задачу"),
+            ("reschedule", "Перенести срок"),
         ]
         if "series_id" in task.properties and not task.properties.get("missed_policy"):
             actions.extend(POLICIES.items())
@@ -127,9 +158,13 @@ def card_buttons(
                 actions.append(resume)
         if task.schedule.due and "series_id" not in task.properties:
             actions.append(("reminders", "Напоминания"))
-        if signal:
-            actions.insert(1, ("snooze", "Отложить на час"))
-        return action_buttons(db, bot_id, owner_id, task, actions, signal)
+        if signal_id is not None:
+            actions[1:1] = [
+                ("snooze15", "Напомнить через 15 минут"),
+                ("snooze", "Напомнить через час"),
+            ]
+        actions.append(("confirm_cancel", "Отменить задачу"))
+        return action_buttons(db, bot_id, owner_id, task, actions, signal_id)
 
 
 def action_buttons(
@@ -138,8 +173,9 @@ def action_buttons(
     owner_id: int,
     task: Task,
     actions: list[tuple[str, str]],
-    signal: Signal | None = None,
+    signal_id: int | None = None,
     panel: UUID | None = None,
+    exit_label: str = "Выйти",
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for action, label in actions:
@@ -155,19 +191,19 @@ def action_buttons(
                 str(task.path),
                 task.version,
                 action,
-                signal.id if signal else None,
+                signal_id,
                 occurrence_key(task),
                 panel,
             ),
         )
         button = InlineKeyboardButton(text=label, callback_data=f"act:{token.hex}")
-        if rows and action in ("snooze", "choose"):
+        if rows and action in ("open", "choose"):
             rows[-1].append(button)
         else:
             rows.append([button])
     if panel:
         rows.append(
-            [InlineKeyboardButton(text="Выйти", callback_data=f"exit:{panel.hex}")]
+            [InlineKeyboardButton(text=exit_label, callback_data=f"exit:{panel.hex}")]
         )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -473,7 +509,7 @@ def apply_action(
     day_index: int | None = None,
     cancel: bool = False,
     default_zone: str,
-) -> Task | DatePrompt | EventNotice | MovedEvent | None:
+) -> Task | DatePrompt | EventNotice | MovedEvent | OpenedTask | None:
     database, vault, bot_id, owner_id = session
     with psycopg.connect(database, autocommit=True) as db:
         if isinstance(token, int):
@@ -487,7 +523,7 @@ def apply_action(
             token = prompt[0]
         key = (token, bot_id, owner_id)
         row = db.execute(
-            """SELECT task_id,path,version,action,proposal,occurrence,day_options,personal_clock,next_week,decision,peer_id,peer_version,peer_occurrence,move_plan FROM task_actions
+            """SELECT task_id,path,version,action,proposal,occurrence,day_options,personal_clock,next_week,decision,peer_id,peer_version,peer_occurrence,move_plan,signal_id FROM task_actions
             WHERE token=%s AND bot_id=%s AND owner_id=%s""",
             key,
         ).fetchone()
@@ -508,6 +544,7 @@ def apply_action(
             peer_version,
             peer_occurrence,
             move_plan,
+            signal_id,
         ) = row
         if day_index is not None:
             if not 0 <= day_index < len(options):
@@ -658,7 +695,15 @@ def apply_action(
         task = read_task(vault, Path(path))
         if task.id != task_id:
             raise OSError("Wrong task")
+        if current and current.conflict and ":choice:" not in action:
+            prompt = conflict_notice(
+                db, vault, (bot_id, owner_id, task.id), current.conflict
+            )
+            if prompt:
+                return EventNotice(prompt.text, prompt.markup)
         if ":choice:" in action:
+            if not current or not current.conflict:
+                return selected(task, occurrence, now)
             if finished or text or cancel:
                 return None
             return resolve_choice(
@@ -679,7 +724,10 @@ def apply_action(
                     "UPDATE task_actions SET finished=true WHERE panel=%s AND clicked IS NULL",
                     (token,),
                 )
-            return selected(task, occurrence, now)
+            task = selected(task, occurrence, now)
+            if cancel and signal_id and task.version == version:
+                return OpenedTask(task, signal_id)
+            return task
         now = clicked or now
         task = selected(task, occurrence, now)
         if clicked is not None and task.version == target:
@@ -713,6 +761,34 @@ def apply_action(
         ):
             db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
             return task
+        if action == "open":
+            return OpenedTask(task, signal_id)
+        if action in ("reschedule", "confirm_cancel"):
+            subject = "этот экземпляр" if occurrence else "задачу"
+            if action == "reschedule":
+                question = f"На когда перенести {subject}?"
+                choices = [("tomorrow", "На завтра"), ("choose", "Выбрать дату")]
+            else:
+                question = f"Отменить {subject}? Напоминания прекратятся."
+                choices = [("cancelled", "Подтвердить отмену")]
+            with db.transaction():
+                db.execute(
+                    "UPDATE task_actions SET finished=true WHERE token=%s", (token,)
+                )
+                markup = action_buttons(
+                    db,
+                    bot_id,
+                    owner_id,
+                    task,
+                    choices,
+                    signal_id,
+                    panel=token,
+                    exit_label="Назад",
+                )
+            return EventNotice(
+                f"{question}\n\n{task_title(task)[:280]}\n{task.schedule.describe(now)}",
+                markup,
+            )
         if not zone:
             zone = read_preferences(db, bot_id, owner_id, default_zone, at=now).zone
             if occurrence or action != "tomorrow" and "timezone" in task.properties:
@@ -921,7 +997,7 @@ def apply_action(
                 return date_prompt(
                     db, bot_id, owner_id, task, token, now, None, None, zone
                 )
-        elif action == "snooze":
+        elif action in ("snooze", "snooze15"):
             source = db.execute(
                 "SELECT kind,at FROM task_signals JOIN task_actions ON signal_id=id WHERE token=%s",
                 (token,),
@@ -931,7 +1007,8 @@ def apply_action(
             elif source and source[0] == "due" and task.schedule.snoozed_from:
                 changes["snoozed_from"] = None
             changes["snoozed_until"] = (
-                now.astimezone(UTC) + timedelta(hours=1)
+                now.astimezone(UTC)
+                + timedelta(minutes=15 if action == "snooze15" else 60)
             ).isoformat()
         else:
             changes["status"] = action
@@ -960,7 +1037,11 @@ def apply_action(
                         panel=token,
                     ),
                 )
-        if not series_edit and action != "snooze" and task.schedule.snoozed_until:
+        if (
+            not series_edit
+            and "snoozed_until" not in changes
+            and task.schedule.snoozed_until
+        ):
             changes["snoozed_until"] = None
             if task.schedule.snoozed_from:
                 changes["snoozed_from"] = None
@@ -987,6 +1068,13 @@ def apply_action(
         result = selected(
             finish_action(db, bot_id, owner_id, token, saved, now), occurrence, now
         )
+        if action in ("snooze", "snooze15"):
+            prefs = read_preferences(db, bot_id, owner_id, default_zone, at=now)
+            return OpenedTask(
+                result,
+                signal_id,
+                snooze_feedback(result, now.astimezone(ZoneInfo(prefs.zone))),
+            )
         if result.schedule.event_end and event_change:
             return MovedEvent(result, pair.get(peer_id) if decision else None)
         return result

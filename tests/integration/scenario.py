@@ -106,6 +106,18 @@ class Scenario:
         self.click(listing, f"Открыть {number}")
         return self.messages[-1]
 
+    def reschedule(self, card: SendMessage, choice: str) -> None:
+        self.click(card, "Перенести срок")
+        self.click(self.messages[-1], choice)
+
+    def close_from_alarm(self, alarm: SendMessage, button: str) -> None:
+        if button == "Выполнено":
+            self.click(alarm, "Готово")
+        else:
+            self.click(alarm, "Открыть задачу")
+            self.click(self.messages[-1], button)
+            self.click(self.messages[-1], "Подтвердить отмену")
+
     def read(self) -> dict[str, object]:
         (task,) = self.vault.rglob("*.md")
         header, body = task.read_text()[4:].split("\n---\n", 1)

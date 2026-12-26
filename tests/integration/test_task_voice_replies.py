@@ -197,7 +197,7 @@ def test_voice_time_corrects_new_and_existing_date_prompts(tmp_path: Path) -> No
     with patch.object(Bot, "download", side_effect=lambda *a, **k: BytesIO(AUDIO)):
         respond(app, 101)
         assert app.read()["body"] == initial and app.read()["due"] == "2026-10-06T15:00"
-        app.click(app.messages[-1], "Выбрать дату")
+        app.reschedule(app.messages[-1], "Выбрать дату")
         prompt = 100 + len(app.messages)
         app.restart()
         respond(app, prompt, 5)

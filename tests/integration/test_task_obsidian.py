@@ -46,7 +46,7 @@ def test_two_copies_must_match_before_confirming_common_snapshot(
     )
     assert len(app.messages) == 1
     assert "Общая версия подтверждена" in app.message(command, 3).text
-    app.click(app.messages[0], "На завтра")
+    app.reschedule(app.messages[0], "На завтра")
     app.restart()
     assert "не совпадают" in app.message(command, 4).text
     copyfile(server, peer)
@@ -62,7 +62,7 @@ def test_divergent_versions_survive_restart_and_reordered_delivery(
     common = sha256(peer.read_bytes()).hexdigest()
     if base != "unknown":
         app.message(proof(peer), 3)
-    app.click(app.messages[0], "На завтра")
+    app.reschedule(app.messages[0], "На завтра")
     card = app.messages[-1]
     local = server.read_bytes()
     if base == "lost":
@@ -226,7 +226,7 @@ def test_outage_pauses_delivery_without_forgetting_tasks(
     )
     assert not app.tick("2026-10-06T11:59:41Z")
     cards = app.tick("2026-10-06T12:00Z")
-    assert len(cards) == 2 and all("активна" in card.text for card in cards)
+    assert len(cards) == 2 and all("Сейчас · 15:00" in card.text for card in cards)
     assert sum("позвонить" in card.text for card in cards) == 1
     assert sum("проверить сервер" in card.text for card in cards) == 1
     assert not app.tick("2026-10-06T12:00:20Z")
@@ -237,14 +237,14 @@ def test_deletion_wins_over_stale_button_and_late_copy(tmp_path: Path) -> None:
     path.unlink()
     app.restart()
     assert not app.tick("2026-10-06T11:59Z")
-    app.click(app.messages[0], "На завтра")
+    app.click(app.messages[0], "Перенести срок")
     assert not path.exists()
     copyfile(peer, path)
     app.restart()
     app.tick("2026-10-06T11:59:30Z")
     assert "удален" in app.messages[-1].text
     assert not app.tick("2026-10-06T12:00Z")
-    app.click(app.messages[0], "На завтра")
+    app.click(app.messages[0], "Перенести срок")
     assert path.read_bytes() == peer.read_bytes()
 
 
@@ -281,7 +281,7 @@ def test_offline_deletion_conflicts_with_unshared_move(tmp_path: Path) -> None:
     common = sha256(peer.read_bytes()).hexdigest()
     app.message(proof(peer), 3)
     peer.unlink()
-    app.click(app.messages[0], "На завтра")
+    app.reschedule(app.messages[0], "На завтра")
     card = app.messages[-1]
     assert app.read()["due"] == "2026-10-07T15:00"
     moved = sha256(server.read_bytes()).hexdigest()

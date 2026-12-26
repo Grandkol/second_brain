@@ -146,15 +146,16 @@ def test_move_refines_only_time_after_settings_change(tmp_path: Path) -> None:
     card = app.message("28-го в 7 позвонить")
     saved = app.read()
     app.message("/settings вечером 21:00", 3)
-    app.click(card, "Выбрать дату")
-    answer(app, "в 5", 103, 4)
+    app.reschedule(card, "Выбрать дату")
+    answer(app, "в 5", 100 + len(app.messages), 4)
     first = app.messages[-1]
     assert "28.12.2026 17:00" in first.text
-    answer(app, "29 декабря в 25:00", 104, 5)
+    answer(app, "29 декабря в 25:00", 100 + len(app.messages), 5)
     assert "Уточните" in app.messages[-1].text
+    prompt_id = 100 + len(app.messages)
     app.message("/settings вечером 22:00", 6)
     app.restart()
-    answer(app, "вечером", 105, 7)
+    answer(app, "вечером", prompt_id, 7)
     preview = app.messages[-1]
     assert "29.12.2026 21:00" in preview.text
     app.click(first, "Применить")
@@ -251,9 +252,9 @@ def test_tomorrow_button_handles_clock_change(tmp_path: Path) -> None:
     app.sent = app.now = datetime.fromisoformat("2027-03-27T00:00Z")
     card = app.message("/task в 02:30 позвонить")
     saved = app.read()
-    app.click(card, "На завтра")
+    app.reschedule(card, "На завтра")
     assert app.read() == saved and "Уточните" in app.messages[-1].text
-    answer(app, "03:30", 102)
+    answer(app, "03:30", 100 + len(app.messages))
     app.click(app.messages[-1], "Применить")
     assert app.read() == {**saved, "due": "2027-03-28T03:30"}
 

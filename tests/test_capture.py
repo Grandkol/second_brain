@@ -441,7 +441,8 @@ def assert_task_and_note(tmp_path: Path, database: str | None) -> None:
         if not confirmed:
             assert_saved_task(path, body)
             assert "Задача" in method.text and "без срока" in method.text
-            assert "напоминан" in method.text and path.name in method.text
+            assert "напоминан" in method.text and path.name not in method.text
+            assert body in method.text
         else:
             assert_saved_note(path, body)
             assert method.text == f"Заметка сохранена на сервере\n{path.name}"
