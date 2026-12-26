@@ -123,7 +123,7 @@ reminders: [due, "2026-12-20T08:00:00+00:00"]
     assert "Встреча" in due.text
     assert not app.tick("2026-12-20T18:00Z")
     (resumed,) = app.tick("2026-12-20T22:00Z")
-    assert "Читать" in resumed.text and "21.12.2026 01:00" in resumed.text
+    assert "Читать" in resumed.text and "Сейчас · 01:00" in resumed.text
     assert imported.read_bytes() == legacy.read_bytes()
     assert server.read_bytes() == copy.read_bytes()
 

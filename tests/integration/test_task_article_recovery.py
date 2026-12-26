@@ -379,7 +379,7 @@ def test_offline_changes_after_recovery_preserve_images(
     assert "21:00" in app.open_task(app.message("/today", 3)).text
     assert not app.tick("2026-10-06T17:00Z")
     (signal,) = app.tick("2026-10-06T18:00Z", workers=2)
-    app.click(signal, button)
+    app.close_from_alarm(signal, button)
     assert read(vault / task.relative_to(desktop))["status"] == status
     assert (vault / article.relative_to(desktop)).read_bytes() == article.read_bytes()
     assert (

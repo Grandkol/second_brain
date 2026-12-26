@@ -124,6 +124,7 @@ def test_touching_events_and_overlap_choice(tmp_path: Path) -> None:
     adjacent = app.message("Завтра с 16:00 до 17:00 хор", 4)
     assert "пересеч" not in adjacent.text.lower()
     app.click(adjacent, "Отменить задачу")
+    app.click(app.messages[-1], "Подтвердить отмену")
     warning = app.message("Завтра 15:30–16:30 концерт", 5)
     assert "Пересечение · 30 мин" in warning.text
     for value in (
@@ -209,13 +210,13 @@ def test_moved_event_can_overlap(tmp_path: Path, editor: str) -> None:
         app.tick("2026-10-05T21:40Z")
         app.tick("2026-10-05T21:40:02Z")
     else:
-        app.click(card, "Выбрать дату")
+        app.reschedule(card, "Выбрать дату")
         app.feed(
             incoming(
                 text="в 15:30",
                 message_id=4,
                 date=app.now,
-                reply_to_message=incoming(message_id=103).message,
+                reply_to_message=incoming(message_id=100 + len(app.messages)).message,
             )
         )
         app.click(app.messages[-1], "Применить")
@@ -316,13 +317,13 @@ def test_move_to_deadline_with_explicit_warning(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     card = app.message("/task Подготовить доклад")
     identifier = app.read()["id"]
-    app.click(card, "Выбрать дату")
+    app.reschedule(card, "Выбрать дату")
     app.feed(
         incoming(
             text="к пятнице в 15, напомни за час",
             message_id=4,
             date=app.now,
-            reply_to_message=incoming(message_id=102).message,
+            reply_to_message=incoming(message_id=100 + len(app.messages)).message,
         )
     )
     preview = app.messages[-1]

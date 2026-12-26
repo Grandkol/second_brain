@@ -38,7 +38,7 @@ def test_exact_reminder_survives_restart_and_two_workers(tmp_path: Path) -> None
     app.restart()
     assert not app.tick("2026-10-06T11:59:59Z")
     (card,) = app.tick("2026-10-06T12:00Z", workers=2)
-    assert all(value in card.text for value in ("позвонить", "15:00", "активна"))
+    assert all(value in card.text for value in ("позвонить", "15:00", "Сейчас"))
     app.restart()
     assert not app.tick("2026-10-06T12:00:30Z")
 
@@ -161,7 +161,7 @@ def test_obsidian_saves_unquoted_dates_and_edited_body(tmp_path: Path) -> None:
     (early,) = app.tick("2026-10-05T22:30Z")
     assert "обновить отчёт" in early.text
     (due,) = app.tick("2026-10-06T12:00Z")
-    assert "Напоминание" in due.text and "06.10.2026 15:00" in due.text
+    assert "Сейчас · 15:00" in due.text and "обновить отчёт" in due.text
     assert "Europe/Moscow" not in due.text
 
 

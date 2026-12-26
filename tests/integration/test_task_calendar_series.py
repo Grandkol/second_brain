@@ -180,8 +180,8 @@ def test_recover_policy_and_resync_occurrences(tmp_path: Path) -> None:
     app.tick("2027-03-31T03:01Z")
     app.tick("2027-03-31T03:02Z")
     (signal,) = app.tick("2027-03-31T04:00Z", workers=2)
-    assert "читать архив" in signal.text and "30.04.2027" in signal.text
-    app.click(signal, "Выполнено")
+    assert "читать архив" in signal.text and "Сейчас · 09:00" in signal.text
+    app.click(signal, "Готово")
     app.restart()
     assert "2027-03-31T09:00 completed" in server.read_text()
     assert str(original["series_id"]) in server.read_text()

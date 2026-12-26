@@ -70,6 +70,7 @@ from second_brain.series import series_hint
 from second_brain.summary_pages import read_page
 from second_brain.task_actions import (
     DatePrompt,
+    OpenedTask,
     apply_action,
     card_buttons,
     pending_actions,
@@ -94,6 +95,7 @@ from second_brain.tasks import (
     InvalidTask,
     read_task,
     schedule,
+    task_title,
     utc_now,
 )
 from second_brain.telegram_menu import PROMPTS, menu, prompted_kind, register_commands
@@ -795,17 +797,25 @@ def create_dispatcher(
                     reply.message_id,
                 )
             else:
+                opened = result if isinstance(result, OpenedTask) else None
                 cards = (
                     [result.task, result.peer]
                     if isinstance(result, MovedEvent)
-                    else [result]
+                    else [result.task if isinstance(result, OpenedTask) else result]
                 )
                 for task_card in cards:
                     if task_card:
                         markup = await asyncio.to_thread(
-                            card_buttons, database, bot.id, owner_id, task_card
+                            card_buttons,
+                            database,
+                            bot.id,
+                            owner_id,
+                            task_card,
+                            signal_id=opened.signal_id if opened else None,
                         )
-                        card = task_card.card(now)
+                        card = task_card.card(None if opened else now)
+                        if opened and opened.feedback:
+                            card = opened.feedback + "\n\n" + card
                         await bot.send_message(
                             owner_id, card, entities=heading(card), reply_markup=markup
                         )
@@ -912,7 +922,7 @@ def create_dispatcher(
         kind: DocumentKind, name: str, properties: dict[str, object]
     ) -> str:
         if kind == "task":
-            return f"Задача сохранена на сервере\n\n{schedule(properties).describe(clock())}{series_hint(properties)}\n\n{name}"
+            return f"✅ Задача сохранена\n\n{name[:280]}\n\n{schedule(properties).describe(clock())}{series_hint(properties)}"
         return SAVED
 
     async def deliver(
@@ -931,7 +941,14 @@ def create_dispatcher(
                 name = save_document(
                     vault, payload.created, payload.text, kind=payload.kind
                 )
-                await bot.send_message(owner_id, confirmation(payload.kind, name, {}))
+                await bot.send_message(
+                    owner_id,
+                    confirmation(
+                        payload.kind,
+                        payload.text if payload.kind == "task" else name,
+                        {},
+                    ),
+                )
                 return
 
             key = MessageKey(bot.id, owner_id, message_id)
@@ -1061,12 +1078,10 @@ def create_dispatcher(
                 await warn(bot, database, key, clock())
             return
         lock = "🔒 " if properties.get("private") else ""
+        if lock and kind == "task":
+            lock = "🔒 Приватная задача\n"
         if result is None:
-            answer = (
-                SAVED
-                if kind == "note"
-                else f"Задача уже была сохранена на сервере. UUID {document_id}"
-            )
+            answer = SAVED if kind == "note" else "Задача уже была сохранена."
             if source_id:
                 answer += "\n" + SAVED
             selected = document_id if kind == "note" else source_id
@@ -1084,9 +1099,10 @@ def create_dispatcher(
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, task
                 )
+                result = task_title(task, first_line=True)
             answer = confirmation(kind, result, properties)
             if source_name:
-                answer += "\n\n" + confirmation("note", source_name, {})
+                answer += "\n\n" + SAVED
             if kind == "note":
                 markup = note_buttons(document_id)
             elif source_id:

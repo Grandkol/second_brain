@@ -13,8 +13,10 @@ from second_brain.dates import Clarify, local_time
 from second_brain.digests import initialize_digests, send_digest
 from second_brain.notifications import notify
 from second_brain.occurrences import occurrences, selected
+from second_brain.preferences import preferences, read_preferences
 from second_brain.series import paused, within_series
 from second_brain.task_conflicts import Notice, conflict_notice
+from second_brain.task_display import reminder_text
 from second_brain.task_sync import synchronize
 from second_brain.task_versions import Connection, TaskSession, initialize_versions
 from second_brain.tasks import InvalidTask, Task, read_task, utc_moment
@@ -285,8 +287,14 @@ def claim_warning(
             "SELECT pg_advisory_lock(hashtextextended(%s,0))",
             (str(signal.task_id),),
         )
+        prefs = read_preferences(db, bot_id, owner_id, at=now)
         prompt = conflict_notice(
-            db, vault, (bot_id, owner_id, signal.task_id), signal.version
+            db,
+            vault,
+            (bot_id, owner_id, signal.task_id),
+            signal.version,
+            warning_at=now.astimezone(ZoneInfo(prefs.zone)),
+            occurrence=signal.occurrence,
         )
         if prompt:
             with db.transaction():
@@ -349,6 +357,15 @@ async def send_due(
             if await asyncio.to_thread(current_task, vault, signal, now) != task:
                 await asyncio.to_thread(finish, database, signal, "pending")
                 continue
-            text = "🔔 Напоминание\n" + task.card(signal.at)
-        state, retry_at = await notify(bot, owner_id, now, text, buttons)
+            prefs = await asyncio.to_thread(
+                preferences, database, bot.id, owner_id, task.schedule.zone
+            )
+            text = reminder_text(
+                task,
+                now.astimezone(ZoneInfo(prefs.zone)),
+                repeat=signal.kind == "snooze",
+            )
+        state, retry_at = await notify(
+            bot, owner_id, now, text, buttons, bold_title=signal.kind != "conflict"
+        )
         await asyncio.to_thread(finish, database, signal, state, retry_at)
