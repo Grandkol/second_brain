@@ -1,10 +1,8 @@
 """Owner-only Telegram views of captured Markdown notes."""
 
 import asyncio
-import re
-from hashlib import sha256
+from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple
 from uuid import UUID, uuid4
 
 import psycopg
@@ -18,11 +16,17 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
-from second_brain.privacy import open_folder
+from second_brain.note_reminders import (
+    answer_time,
+    initialize_reminders,
+    publish,
+    remember_time,
+    reminder,
+)
+from second_brain.notes import Note, View, button, note_buttons, read_note
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.task_write import replace_document
-from second_brain.tasks import frontmatter
-from second_brain.vault import read_document, walk_active
+from second_brain.tasks import read_task
 
 PROMPT = "Ответьте на это сообщение новым текстом заметки. Перед сохранением вы сможете сравнить оба варианта."
 OBSIDIAN = (
@@ -32,120 +36,16 @@ STALE = "Эта правка устарела. Откройте заметку �
 SAVED = "✅ Заметка сохранена"
 
 
-class Note(NamedTuple):
-    identifier: UUID
-    path: Path
-    raw: bytes
-    body: str
-    private: bool
-
-    @property
-    def version(self) -> str:
-        return sha256(f"{self.path}\0{self.private}\0".encode() + self.raw).hexdigest()
-
-    @property
-    def text(self) -> str:
-        return re.split(r"\n\n(?=!\[\[|## Связи(?:\n|$))", self.body, maxsplit=1)[0]
-
-    @property
-    def editable(self) -> bool:
-        # Only the plain text before separate attachments and the relations section
-        # can be replaced. Do not remove inline links or Markdown structures.
-        return (
-            bool(self.text.strip())
-            and len(self.text.encode("utf-16-le")) <= 8000
-            and not re.search(
-                r"\[|<[/a-zA-Z]|^\s*(?:#|---|~~~|`{3}|\|)", self.text, re.MULTILINE
-            )
-        )
-
-    def updated(self, replacement: str) -> bytes:
-        newline = "\r\n" if self.raw.split(b"\n", 1)[0].endswith(b"\r") else "\n"
-        prefix, separator, body = self.raw.partition(
-            (newline + "---" + newline).encode()
-        )
-        old = self.text.replace("\n", newline).encode()
-        if not separator or not body.startswith(old):
-            raise ValueError("Unsupported note format")
-        return (
-            prefix
-            + separator
-            + replacement.replace("\n", newline).encode()
-            + body[len(old) :]
-        )
-
-    @property
-    def lock(self) -> str:
-        return "🔒 " if self.private else ""
-
-
-def read_note(db: Connection, session: TaskSession, identifier: UUID) -> Note:
-    capture = db.execute(
-        """SELECT private FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
-        AND pending_text IS NULL AND article_plan IS NULL
-        AND ((kind='note' AND note_id=%s) OR source_id=%s)
-        AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id)""",
-        (session.bot_id, session.owner_id, identifier, identifier),
-    ).fetchone()
-    if not capture:
-        raise ValueError("Unknown note")
-    found = None
-    for folder, dirs, names in walk_active(session.vault):
-        if folder == session.vault and ".trash" in dirs:
-            dirs.remove(".trash")
-        for name in names:
-            path = (folder / name).relative_to(session.vault)
-            if path.suffix.lower() != ".md":
-                continue
-            raw = read_document(session.vault, path)
-            if identifier.hex.encode() not in raw.lower().replace(b"-", b""):
-                continue
-            fields, body = frontmatter(raw)
-            if "id" not in fields or UUID(str(fields["id"])) != identifier:
-                continue
-            if (
-                found
-                or ".sync-conflict-" in name.lower()
-                or fields.get("type", "note") != "note"
-                or fields.get("source") != "telegram"
-                or not isinstance(fields.get("private", False), bool)
-            ):
-                raise ValueError("Uncertain note")
-            private = (
-                capture[0]
-                or fields.get("private")
-                or not open_folder(session.vault, path.parent)
-            )
-            found = Note(identifier, path, raw, body, bool(private))
-    if not found:
-        raise ValueError("Missing note")
-    return found
-
-
-def button(label: str, action: str, identifier: UUID) -> InlineKeyboardButton:
-    return InlineKeyboardButton(
-        text=label, callback_data=f"n:{action}:{identifier.hex}"
-    )
-
-
-def note_buttons(
-    identifier: UUID, markup: InlineKeyboardMarkup | None = None
-) -> InlineKeyboardMarkup:
-    rows = list(markup.inline_keyboard) if markup else []
-    rows.append([button("Открыть заметку", "open", identifier)])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-class View(NamedTuple):
-    text: str
-    markup: InlineKeyboardMarkup | ForceReply | None = None
-    editing: UUID | None = None
-
-
-def navigate(session: TaskSession, data: str) -> View:
+def navigate(session: TaskSession, data: str, now: datetime, zone: str) -> View:
     _, action, token = data.split(":")
     identifier = UUID(hex=token)
     with psycopg.connect(session.database) as db:
+        if action == "recover":
+            return publish(db, session, identifier, now)
+        if action in ("remind", "morning", "evening", "custom", "confirm", "abort"):
+            return reminder(db, session, identifier, action, now, zone)
+        if action.startswith("read"):
+            return source_view(db, session, identifier, int(action[4:] or 0))
         if action in ("save", "cancel"):
             return decide(db, session, identifier, cancel=action == "cancel")
         note = read_note(db, session, identifier)
@@ -163,6 +63,53 @@ def navigate(session: TaskSession, data: str) -> View:
                 inline_keyboard=[[button("Назад", f"open{index}", identifier)]]
             ),
         )
+    return page(note, index)
+
+
+def source_view(db: Connection, session: TaskSession, token: UUID, index: int) -> View:
+    row = db.execute(
+        """SELECT task_id,path,version FROM task_actions
+        WHERE bot_id=%s AND owner_id=%s AND token=%s AND action='open'""",
+        (session.bot_id, session.owner_id, token),
+    ).fetchone()
+    if not row:
+        return View("Откройте задачу заново через /tasks.")
+    try:
+        task = read_task(session.vault, Path(row[1]))
+        if task.id != row[0] or task.version != row[2]:
+            raise ValueError("Stale task")
+        source = UUID(str(task.properties["source_id"]))
+        article = bool(
+            db.execute(
+                "SELECT 1 FROM article_jobs WHERE note_id=%s", (source,)
+            ).fetchone()
+        )
+        note = read_note(db, session, source, article=article)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        YAMLError,
+        OverflowError,
+        RecursionError,
+    ):
+        return View(
+            "Источник недоступен или задача изменилась. Проверьте файл в Obsidian.",
+            InlineKeyboardMarkup(inline_keyboard=[[back_to_task(token)]]),
+        )
+    return page(note, index, token, article)
+
+
+def back_to_task(token: UUID) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text="К задаче", callback_data=f"act:{token.hex}")
+
+
+def page(
+    note: Note, index: int, task_token: UUID | None = None, article: bool = False
+) -> View:
+    identifier = note.identifier
+    action = "read" if task_token else "open"
     # Even a page consisting only of astral symbols fits in 4096 UTF-16 units.
     chunks = [note.body[i : i + 2000] for i in range(0, len(note.body), 2000)] or [""]
     if index >= len(chunks):
@@ -173,20 +120,31 @@ def navigate(session: TaskSession, data: str) -> View:
         position = f" · {index + 1} из {len(chunks)}"
         pages = []
         if index:
-            pages.append(button("Предыдущая", f"open{index - 1}", identifier))
+            pages.append(
+                button("Предыдущая", f"{action}{index - 1}", task_token or identifier)
+            )
         if index + 1 < len(chunks):
-            pages.append(button("Далее", f"open{index + 1}", identifier))
+            pages.append(
+                button("Далее", f"{action}{index + 1}", task_token or identifier)
+            )
         rows.append(pages)
-    rows.append([button("Исправить текст", "edit", identifier)])
-    rows.append([button("Сведения о файле", f"info{index}", identifier)])
-    rows.append([button("Назад", "back", identifier)])
+    if not article:
+        rows.append([button("🔔 Напомнить", "remind", identifier)])
+    if task_token:
+        rows.append([back_to_task(task_token)])
+    else:
+        rows.append([button("Исправить текст", "edit", identifier)])
+        rows.append([button("Сведения о файле", f"info{index}", identifier)])
+        rows.append([button("Назад", "back", identifier)])
+    title = "📄 Статья" if article else "📝 Заметка"
     return View(
-        f"{note.lock}📝 Заметка{position}\n\n{chunks[index]}",
+        f"{note.lock}{title}{position}\n\n{chunks[index]}",
         InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
 
 def initialize_edits(db: Connection) -> None:
+    initialize_reminders(db)
     db.execute("""CREATE TABLE IF NOT EXISTS note_edits (
         bot_id bigint NOT NULL, owner_id bigint NOT NULL, prompt_id bigint NOT NULL,
         note_id uuid NOT NULL, token uuid UNIQUE, version text, replacement text,
@@ -208,7 +166,9 @@ def remember(session: TaskSession, identifier: UUID, prompt: int) -> None:
         )
 
 
-def propose(session: TaskSession, message: Message) -> View | None:
+def propose(
+    session: TaskSession, message: Message, now: datetime, zone: str
+) -> View | None:
     question = message.reply_to_message
     assert question is not None
     key = session.bot_id, session.owner_id, question.message_id
@@ -219,7 +179,9 @@ def propose(session: TaskSession, message: Message) -> View | None:
             key,
         ).fetchone()
         if not row:
-            return View(STALE) if question.text in (PROMPT, "🔒 " + PROMPT) else None
+            if question.text in (PROMPT, "🔒 " + PROMPT):
+                return View(STALE)
+            return answer_time(db, session, message, now, zone)
         if (
             row[1]
             or row[2]
@@ -295,13 +257,15 @@ def decide(db: Connection, session: TaskSession, token: UUID, *, cancel: bool) -
     return View(note.lock + "✅ Правка сохранена", note_buttons(note.identifier))
 
 
-async def show_note(bot: Bot, session: TaskSession, event: str | Message) -> bool:
+async def show_note(
+    bot: Bot, session: TaskSession, event: str | Message, now: datetime, zone: str
+) -> bool:
     view: View | None
     try:
         if isinstance(event, str):
-            view = await asyncio.to_thread(navigate, session, event)
+            view = await asyncio.to_thread(navigate, session, event, now, zone)
         else:
-            view = await asyncio.to_thread(propose, session, event)
+            view = await asyncio.to_thread(propose, session, event, now, zone)
         if not view:
             return False
     except (
@@ -322,6 +286,8 @@ async def show_note(bot: Bot, session: TaskSession, event: str | Message) -> boo
         parse_mode=None,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
+    if view.reminder:
+        await asyncio.to_thread(remember_time, session, view.reminder, sent.message_id)
     if view.editing:
         await asyncio.to_thread(remember, session, view.editing, sent.message_id)
     return True

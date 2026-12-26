@@ -22,6 +22,7 @@ from second_brain.article_documents import Receipt, standalone
 from second_brain.articles import ACCEPTED, accept
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
+from second_brain.notifications import heading
 from second_brain.preferences import read_preferences, reminder_preferences
 from second_brain.privacy import privacy_mode
 from second_brain.series import series_hint
@@ -53,37 +54,73 @@ class Plan:
     editing: str = ""
     warning: str = ""
     known: str | None = None
+    screen: str = "review"
+
+    @property
+    def material(self) -> str:
+        return "закладку" if self.scope == "bookmark" else "статью"
 
     def buttons(self) -> dict[str, str]:
         buttons: dict[str, str] = {}
+        scopes = {
+            mode: label
+            for mode, label in SCOPES.items()
+            if mode != self.scope and not (self.scope == "auto" and mode == "images")
+        }
         if not self.url:
             buttons["note"] = "Сохранить заметку"
-        elif self.editing == "edit":
-            buttons["comment"] = "Комментарий"
-            buttons["wording"] = "Поручение"
-            if self.task:
-                buttons["due"] = "Срок"
-        elif not self.editing:
-            if self.warning:
-                buttons.update(due="Уточнить срок", undated="Без срока")
-            else:
-                buttons["all"] = "Создать всё"
-            buttons["material"] = "Только материал"
-            if self.task and not self.warning:
-                buttons["task"] = "Только задача"
-            if self.comment:
-                buttons["separate"] = (
-                    "В комментарий" if self.separate else "Отдельная заметка"
-                )
+        elif self.editing:
+            if self.editing == "edit":
+                if self.screen != "standalone":
+                    buttons["comment"] = "Комментарий"
+                if self.screen != "article":
+                    buttons["wording"] = "Поручение"
+                    if self.task:
+                        buttons["due"] = "Срок"
+                if self.screen in ("linked", "article"):
+                    buttons.update(scopes)
+            buttons["back"] = "Назад"
+        elif self.screen == "choose":
             buttons.update(
-                {
-                    mode: label
-                    for mode, label in SCOPES.items()
-                    if mode != self.scope
-                    and not (self.scope == "auto" and mode == "images")
-                }
+                inline="Статья с комментарием",
+                split="Статья и отдельная заметка",
+                standalone="Только задача со ссылкой",
             )
-            buttons["edit"] = "Изменить"
+        else:
+            if self.screen == "article":
+                buttons["material"] = f"Сохранить {self.material} с комментарием"
+            elif self.warning:
+                buttons.update(due="Уточнить срок", undated="Без срока")
+            elif self.screen == "standalone":
+                buttons["task"] = "Сохранить задачу со ссылкой"
+            else:
+                records = [self.material]
+                if self.separate:
+                    records.append("заметку")
+                if self.task:
+                    records.append("задачу")
+                buttons["all"] = (
+                    "Сохранить "
+                    + (", ".join(records[:-1]) + " и " if len(records) > 1 else "")
+                    + records[-1]
+                )
+            if self.task and not self.warning and self.screen != "article":
+                buttons["due"] = "Изменить срок"
+            if self.screen == "linked":
+                buttons["drop"] = "Только статья с комментарием"
+            if self.screen == "review":
+                if self.task:
+                    buttons["material"] = f"Сохранить только {self.material}"
+                    if not self.warning:
+                        buttons["task"] = "Сохранить задачу со ссылкой"
+                if self.comment:
+                    buttons["separate"] = (
+                        "В комментарий" if self.separate else "Отдельная заметка"
+                    )
+                buttons.update(scopes)
+            buttons["edit"] = "Изменить план"
+            if self.screen != "review":
+                buttons["back"] = "Назад"
         buttons["cancel"] = "Отмена"
         return buttons
 
@@ -103,23 +140,49 @@ class Plan:
             }[self.editing]
             return f"Пришлите {field} в ответ на это сообщение."
         mode = "🔒 Приватный" if self.private else "Обычный"
+        if self.screen == "choose":
+            return (
+                f"Что сохранить? · {mode}\n{self.url}\n\n"
+                "Комментарий можно оставить в статье или сохранить в отдельной заметке со ссылкой на статью. В обоих случаях добавлю задачу.\n\n"
+                "Если нужна только задача со ссылкой, комментарий не сохранится и я не обращусь к сайту."
+            )
         scope = (
             "Только ссылка без загрузки"
             if self.scope == "bookmark"
             else SCOPES.get(self.scope, SCOPES["images"])
         )
-        lines = [f"Проверьте план · {mode}", self.url, scope]
-        if self.comment:
-            kind = "Отдельная заметка" if self.separate else "Комментарий"
-            lines.append(f"{kind} · {self.comment}")
+        lines = [f"Проверьте план · {mode}", self.url]
+        if self.screen == "standalone":
+            lines.append(
+                "Только задача со ссылкой. Без загрузки, статьи и комментария."
+            )
+        else:
+            lines.append(scope)
+            if self.private and self.scope != "bookmark":
+                lines.append("Разрешение обратиться к сайту действует один раз.")
+        if self.screen == "article":
+            comment = self.comment
+            if self.uncertain:
+                comment = (comment + "\n" + self.task).strip()
+            return "\n".join(
+                [
+                    *lines,
+                    f"Комментарий останется в статье · {comment}",
+                    "Отдельной заметки и задачи не будет.",
+                ]
+            )
+        if self.comment and self.screen != "standalone":
+            kind = "Отдельная заметка" if self.separate else "Комментарий в статье"
+            lines.append(f"\n{kind} · {self.comment}")
         if self.uncertain:
             lines.append(
-                "Это поручение? Для сохранения фразы как комментария выберите «Только материал»."
+                "Это поручение? При сохранении одного материала фраза останется в комментарии."
             )
         if self.task:
             lines.extend(
                 [
-                    f"Задача · {self.task}",
+                    f"\nЗадача · {self.task}",
+                    "",
                     self.warning
                     or schedule(self.timing).describe() + series_hint(self.timing),
                 ]
@@ -295,6 +358,7 @@ def start_plan(
             uncertain=uncertain,
             warning=entry.warning,
             known=entry.known,
+            screen="choose" if task and comments else "review",
         )
         return store_plan(db, vault, identifier, plan)
 
@@ -391,7 +455,21 @@ def choose_plan(
         plan = Plan(**stored)
         if action not in plan.buttons():
             return None
+        if action in ("inline", "split", "standalone"):
+            plan.screen = "standalone" if action == "standalone" else "linked"
+            plan.separate = str(uuid4()) if action == "split" else ""
+            return store_plan(db, vault, identifier, plan)
+        if action == "back":
+            if plan.editing:
+                plan.editing = ""
+            else:
+                plan.screen = "linked" if plan.screen == "article" else "choose"
+            return store_plan(db, vault, identifier, plan)
+        if action == "drop":
+            plan.screen = "article"
+            return store_plan(db, vault, identifier, plan)
         if action in SCOPES:
+            plan.editing = ""
             plan.scope = action
             return store_plan(db, vault, identifier, plan)
         if action == "undated":
@@ -483,25 +561,42 @@ async def send_plan(
     if isinstance(result, str):
         await bot.send_message(owner_id, result, link_preview_options=disabled)
         return
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=label, callback_data=f"plan:{result.token}:{action}"
-                )
-            ]
-            for action, label in result.buttons().items()
-        ]
-    )
+    controls = {
+        action: InlineKeyboardButton(
+            text=label, callback_data=f"plan:{result.token}:{action}"
+        )
+        for action, label in result.buttons().items()
+    }
+    rows = []
+    for action, control in controls.items():
+        if action == "edit" and "due" in controls:
+            continue
+        if action == "due" and "edit" in controls:
+            rows.append([control, controls["edit"]])
+        elif action == "cancel" and "back" in controls:
+            rows[-1].append(control)
+        else:
+            rows.append([control])
+    markup = InlineKeyboardMarkup(inline_keyboard=rows)
     text = result.preview()
+    entities = heading(text)
     while len(text) > 2000:
-        await bot.send_message(owner_id, text[:2000], link_preview_options=disabled)
+        await bot.send_message(
+            owner_id, text[:2000], entities=entities, link_preview_options=disabled
+        )
         text = text[2000:]
+        entities = []
     sent = await bot.send_message(
-        owner_id, text, reply_markup=markup, link_preview_options=disabled
+        owner_id,
+        text,
+        entities=entities,
+        reply_markup=markup,
+        link_preview_options=disabled,
     )
     expects_reply = result.editing in ("comment", "due", "wording") or (
-        result.warning and not result.editing
+        result.warning
+        and not result.editing
+        and result.screen not in ("choose", "article")
     )
     await asyncio.to_thread(
         mark_preview, database, result.token, sent.message_id if expects_reply else None

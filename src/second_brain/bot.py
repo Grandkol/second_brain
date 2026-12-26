@@ -19,6 +19,7 @@ from aiogram.types import (
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     Message,
 )
 
@@ -58,7 +59,9 @@ from second_brain.delivery import (
 from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
 from second_brain.event_choices import EventNotice, MovedEvent, event_notices
-from second_brain.note_chat import SAVED, note_buttons, show_note
+from second_brain.note_chat import SAVED, show_note
+from second_brain.note_reminders import pending_reminders
+from second_brain.notes import note_buttons
 from second_brain.notifications import heading
 from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
@@ -172,7 +175,11 @@ def create_dispatcher(
         if database and message.reply_to_message:
             try:
                 if await show_note(
-                    bot, TaskSession(database, vault, bot.id, owner_id), message
+                    bot,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    message,
+                    clock(),
+                    zone,
                 ):
                     return
             except psycopg.Error:
@@ -488,7 +495,11 @@ def create_dispatcher(
                 )
                 card = task.card(local)
                 await bot.send_message(
-                    owner_id, card, entities=heading(card), reply_markup=markup
+                    owner_id,
+                    card,
+                    entities=heading(card),
+                    reply_markup=markup,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
             else:
                 await bot.send_message(owner_id, "Активная задача не найдена.")
@@ -634,11 +645,14 @@ def create_dispatcher(
             return
         data = query.data
         if re.fullmatch(
-            "n:(open[0-9]{0,9}|info[0-9]{0,9}|back|edit|save|cancel):[0-9a-f]{32}", data
+            "n:(remind|morning|evening|custom|confirm|abort|read[0-9]{0,9}|open[0-9]{0,9}|info[0-9]{0,9}|back|edit|save|cancel):[0-9a-f]{32}",
+            data,
         ):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
-            await show_note(bot, TaskSession(database, vault, bot.id, owner_id), data)
+            await show_note(
+                bot, TaskSession(database, vault, bot.id, owner_id), data, clock(), zone
+            )
             return
         if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+", data):
             decision = await asyncio.to_thread(
@@ -817,7 +831,11 @@ def create_dispatcher(
                         if opened and opened.feedback:
                             card = opened.feedback + "\n\n" + card
                         await bot.send_message(
-                            owner_id, card, entities=heading(card), reply_markup=markup
+                            owner_id,
+                            card,
+                            entities=heading(card),
+                            reply_markup=markup,
+                            link_preview_options=LinkPreviewOptions(is_disabled=True),
                         )
                 if isinstance(result, MovedEvent):
                     await warn_overlaps(bot, result.task.id)
@@ -860,6 +878,12 @@ def create_dispatcher(
                 )
                 with suppress(TelegramAPIError, OSError):
                     await send_plan(bot, owner_id, database, result)
+            session = TaskSession(database, vault, bot.id, owner_id)
+            for identifier in await asyncio.to_thread(pending_reminders, session):
+                with suppress(TelegramAPIError, OSError):
+                    await show_note(
+                        bot, session, f"n:recover:{identifier.hex}", clock(), zone
+                    )
             for token in tokens:
                 await handle_action(bot, token)
             for message_id in ids:
