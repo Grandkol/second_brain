@@ -163,6 +163,11 @@ def card_buttons(
                 ("snooze15", "Напомнить через 15 минут"),
                 ("snooze", "Напомнить через час"),
             ]
+        if source := task.properties.get("source_id"):
+            article = db.execute(
+                "SELECT 1 FROM article_jobs WHERE note_id::text=%s", (str(source),)
+            ).fetchone()
+            actions.append(("source", "Читать статью" if article else "Читать заметку"))
         actions.append(("confirm_cancel", "Отменить задачу"))
         return action_buttons(db, bot_id, owner_id, task, actions, signal_id)
 
@@ -190,13 +195,14 @@ def action_buttons(
                 task.id,
                 str(task.path),
                 task.version,
-                action,
+                "open" if action == "source" else action,
                 signal_id,
                 occurrence_key(task),
                 panel,
             ),
         )
-        button = InlineKeyboardButton(text=label, callback_data=f"act:{token.hex}")
+        prefix = "n:read" if action == "source" else "act"
+        button = InlineKeyboardButton(text=label, callback_data=f"{prefix}:{token.hex}")
         if rows and action in ("open", "choose"):
             rows[-1].append(button)
         else:

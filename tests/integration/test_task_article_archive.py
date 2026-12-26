@@ -5,7 +5,12 @@ import pytest
 from tests.integration.article_site import download, response
 from tests.integration.scenario import Scenario
 from tests.integration.test_task_article_images import HTTP, illustrated
-from tests.integration.test_task_article_plans import COMMENT, MESSAGE, PAGE, read
+from tests.integration.test_task_article_plans import (
+    COMMENT,
+    PAGE,
+    linked_plan,
+    read,
+)
 from tests.test_capture import incoming
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -44,7 +49,7 @@ def test_private_text_with_unrelated_syncthing_version(tmp_path: Path) -> None:
 
 def test_retry_linked_bookmark_with_its_own_archived_version(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Создать всё")
+    app.click(linked_plan(app), "Сохранить статью и задачу")
     download(app, lambda _: response(status=503))
     (bookmark,) = (tmp_path / "02 Материалы/Статьи").glob("*.md")
     (task,) = (tmp_path / "04 Задачи").glob("*.md")
@@ -67,7 +72,7 @@ def test_archive_does_not_disambiguate_live_link(tmp_path: Path) -> None:
     history.mkdir(parents=True)
     (history / "тема.md").write_text("Архив")
     app = Scenario(tmp_path)
-    app.click(app.message(f"{HTTP}\nПрочитать завтра"), "Создать всё")
+    app.click(app.message(f"{HTTP}\nПрочитать завтра"), "Сохранить статью и задачу")
     download(app, illustrated)
     (task,) = (tmp_path / "04 Задачи").glob("*.md")
     assert read(task)["source_link"] == "[[02 Материалы/Статьи/Тема]]"

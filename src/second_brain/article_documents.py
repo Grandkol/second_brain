@@ -17,6 +17,7 @@ from ruamel.yaml.error import YAMLError
 from second_brain.article_access import allowed
 from second_brain.article_paths import NOTES, TASKS
 from second_brain.event_choices import event_notices
+from second_brain.notes import note_buttons
 from second_brain.reminders import reconcile
 from second_brain.series import POLICIES, series_hint
 from second_brain.task_actions import action_buttons
@@ -226,23 +227,28 @@ def confirmation(
     markup: InlineKeyboardMarkup | None = None,
 ) -> Receipt:
     row = db.execute(
-        """SELECT bot_id,chat_id,COALESCE((article_plan->>'task_id')::uuid,note_id)
+        """SELECT bot_id,chat_id,COALESCE((article_plan->>'task_id')::uuid,note_id),article_plan->>'separate'
            FROM telegram_captures WHERE note_id=%s AND
-           ((answered AND article_plan->>'task'<>'') OR article_plan ? 'receipt')""",
+           ((answered AND (article_plan->>'task'<>'' OR article_plan->>'separate'<>'')) OR article_plan ? 'receipt')""",
         (identifier,),
     ).fetchone()
+    if row and row[3]:
+        markup = note_buttons(UUID(row[3]), markup)
     if row and (current := head(db, (row[0], row[1], row[2]))) and not current.conflict:
         try:
             task = read_task(vault, Path(current.path))
         except (OSError, InvalidTask):
             return Receipt(text, markup)
         if task.version == current.version and task.status == "active":
-            if "series_id" in task.properties and not task.properties.get(
+            if "series_id" not in task.properties or not task.properties.get(
                 "missed_policy"
             ):
-                buttons = action_buttons(
-                    db, row[0], row[1], task, list(POLICIES.items())
+                actions = (
+                    list(POLICIES.items())
+                    if "series_id" in task.properties
+                    else [("open", "Открыть задачу")]
                 )
+                buttons = action_buttons(db, row[0], row[1], task, actions)
                 if markup:
                     buttons.inline_keyboard.extend(markup.inline_keyboard)
                 markup = buttons
