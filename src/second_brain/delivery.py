@@ -91,9 +91,47 @@ def initialize(database: str) -> None:
                 CHECK (NOT answered OR pending_text IS NULL)
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS article_jobs (
+                note_id uuid PRIMARY KEY REFERENCES telegram_captures(note_id),
+                url text NOT NULL,
+                accepted boolean NOT NULL DEFAULT false,
+                started boolean NOT NULL DEFAULT false,
+                path text,
+                content text,
+                receipt text,
+                notified boolean NOT NULL DEFAULT false
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS article_images (
+                note_id uuid REFERENCES article_jobs(note_id),
+                path text NOT NULL,
+                data bytea NOT NULL,
+                PRIMARY KEY (note_id,path)
+            )
+        """)
+        db.execute("""
+            ALTER TABLE article_jobs
+            ADD COLUMN IF NOT EXISTS notify_after timestamptz,
+            ADD COLUMN IF NOT EXISTS notify_failures integer NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS notify_error text,
+            ADD COLUMN IF NOT EXISTS previous text,
+            ADD COLUMN IF NOT EXISTS verified text[] NOT NULL DEFAULT '{}',
+            ADD COLUMN IF NOT EXISTS partial boolean NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS scope text NOT NULL DEFAULT 'auto',
+            ADD COLUMN IF NOT EXISTS grant_token uuid,
+            ADD COLUMN IF NOT EXISTS choice uuid UNIQUE
+        """)
+        # A previous dispatcher's private choice never authorizes fresh requests.
+        db.execute(
+            "UPDATE article_jobs SET grant_token=NULL WHERE grant_token IS NOT NULL AND NOT started"
+        )
         # Captures registered before /task always represent notes.
         db.execute("""
             ALTER TABLE telegram_captures
+            ADD COLUMN IF NOT EXISTS article_plan jsonb,
+            ADD COLUMN IF NOT EXISTS article_preview_pending boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS voice_file text,
             ADD COLUMN IF NOT EXISTS voice_mode boolean,
             ADD COLUMN IF NOT EXISTS voice_failed_at timestamptz,
@@ -130,7 +168,10 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
         rows = db.execute(
             """
             SELECT message_id FROM telegram_captures
-            WHERE bot_id = %s AND chat_id = %s AND NOT answered AND (voice_retry IS NULL OR (batch IS NOT NULL AND plan IS NOT NULL))
+            WHERE bot_id = %s AND chat_id = %s AND NOT answered
+              AND article_plan IS NULL
+              AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id)
+              AND (voice_retry IS NULL OR (batch IS NOT NULL AND plan IS NOT NULL))
               AND (voice_file IS NULL OR pending_text IS DISTINCT FROM '')
               AND (plan IS NOT NULL OR cardinality(prompt_ids)=0)
             ORDER BY message_id

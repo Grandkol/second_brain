@@ -7,7 +7,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import InlineKeyboardMarkup, MessageEntity
+from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions, MessageEntity
 
 
 def heading(text: str) -> list[MessageEntity]:
@@ -33,7 +33,11 @@ async def notify(
 ) -> tuple[str, datetime | None]:
     try:
         await bot.send_message(
-            owner_id, text, entities=heading(text), reply_markup=markup
+            owner_id,
+            text,
+            entities=heading(text),
+            reply_markup=markup,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
     except (OSError, TelegramNetworkError, TelegramServerError):
         return "unknown", None

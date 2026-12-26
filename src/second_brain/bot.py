@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram import Bot, Dispatcher, loggers
+from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ContentType
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.types import (
@@ -21,6 +22,24 @@ from aiogram.types import (
     Message,
 )
 
+from second_brain.article_documents import pending_standalone, standalone
+from second_brain.article_plans import (
+    PlanStatus,
+    ReviewInput,
+    answer_plan,
+    article_input,
+    choose_plan,
+    pending_previews,
+    send_plan,
+    start_plan,
+)
+from second_brain.article_retry import choose as choose_article
+from second_brain.articles import (
+    accept,
+    pending_acceptance,
+    process_article,
+    register_article,
+)
 from second_brain.calendar_series import choice_label
 from second_brain.delivery import (
     Cancelled,
@@ -265,6 +284,23 @@ def create_dispatcher(
                     sent=message.date,
                 ):
                     return
+                change = await asyncio.to_thread(
+                    answer_plan,
+                    database,
+                    vault,
+                    MessageKey(bot.id, owner_id, message.message_id),
+                    Capture(
+                        message.date,
+                        text,
+                        "note",
+                        zone,
+                        reply_to=message.reply_to_message.message_id,
+                    ),
+                    clock(),
+                )
+                if change:
+                    await send_plan(bot, owner_id, database, change)
+                    return
                 reply = await asyncio.to_thread(
                     reply_key,
                     database,
@@ -297,6 +333,50 @@ def create_dispatcher(
                 else "Пришлите текст заметки отдельно или после /note."
             )
             return
+        if (
+            database
+            and not command
+            and not prompted
+            and (parts := article_input(message))
+        ):
+            payload = Capture(
+                message.date,
+                text,
+                "note",
+                zone,
+                False,
+                message.reply_to_message.message_id
+                if message.reply_to_message
+                else -1
+                if message.external_reply
+                else None,
+            )
+            try:
+                if isinstance(parts, ReviewInput):
+                    result = await asyncio.to_thread(
+                        start_plan,
+                        database,
+                        vault,
+                        MessageKey(bot.id, owner_id, message.message_id),
+                        payload,
+                        parts,
+                        clock(),
+                    )
+                    await send_plan(bot, owner_id, database, result)
+                    return
+                article = await asyncio.to_thread(
+                    register_article,
+                    database,
+                    vault,
+                    MessageKey(bot.id, owner_id, message.message_id),
+                    payload,
+                    parts.url,
+                )
+                if article:
+                    await accept(bot, owner_id, database, *article)
+                    return
+            except psycopg.Error:
+                await registration_failed(bot)
         if (
             database
             and not command
@@ -542,6 +622,30 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+", data):
+            decision = await asyncio.to_thread(
+                choose_plan, database, vault, bot.id, owner_id, data, clock()
+            )
+            with suppress(TelegramAPIError, OSError):
+                await query.answer(
+                    text=decision.text if isinstance(decision, PlanStatus) else None
+                )
+            if isinstance(decision, PlanStatus):
+                return
+            if isinstance(decision, MessageKey):
+                await deliver(bot, decision.message_id, None)
+            elif decision:
+                await send_plan(bot, owner_id, database, decision)
+            return
+        if re.fullmatch("book:(?:auto|text|images|keep):[0-9a-f]{32}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await message.answer(
+                await asyncio.to_thread(
+                    choose_article, database, vault, bot.id, owner_id, data
+                )
+            )
+            return
         if speech and re.fullmatch("voice:[0-9a-f]{32}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -714,6 +818,22 @@ def create_dispatcher(
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
+            for preview in await asyncio.to_thread(
+                pending_previews, database, bot.id, owner_id
+            ):
+                await send_plan(bot, owner_id, database, preview)
+            for identifier in await asyncio.to_thread(
+                pending_acceptance, database, bot.id, owner_id
+            ):
+                await accept(bot, owner_id, database, identifier, None)
+            for identifier in await asyncio.to_thread(
+                pending_standalone, database, bot.id, owner_id
+            ):
+                result = await asyncio.to_thread(
+                    standalone, database, vault, identifier, clock()
+                )
+                with suppress(TelegramAPIError, OSError):
+                    await send_plan(bot, owner_id, database, result)
             for token in tokens:
                 await handle_action(bot, token)
             for message_id in ids:
@@ -1016,6 +1136,14 @@ async def run_bot(
                 failed = True
             await asyncio.sleep(1)
 
+    async def articles() -> None:
+        await schedules_ready.wait()
+        while True:
+            with suppress(psycopg.OperationalError, TelegramAPIError, OSError):
+                if await process_article(bot, owner_id, vault, database, clock):
+                    continue
+            await asyncio.sleep(1)
+
     async def refresh() -> None:
         await schedules_ready.wait()
         while True:
@@ -1056,6 +1184,7 @@ async def run_bot(
         jobs = [
             asyncio.create_task(poll()),
             asyncio.create_task(worker()),
+            asyncio.create_task(articles()),
             asyncio.create_task(refresh()),
         ]
         if speech:
@@ -1089,7 +1218,8 @@ def main() -> None:
     for logger in (loggers.dispatcher, loggers.event, logging.getLogger("psycopg")):
         logger.addFilter(_safe_diagnostic)
     try:
-        asyncio.run(run_bot(Bot(token), int(owner), vault, database))
+        bot = Bot(token, default=DefaultBotProperties(link_preview_is_disabled=True))
+        asyncio.run(run_bot(bot, int(owner), vault, database))
     except (psycopg.Error, RegistrationError):
         raise SystemExit(
             "Проверьте сервер, TEST_DATABASE_URL и доступ к базе данных."

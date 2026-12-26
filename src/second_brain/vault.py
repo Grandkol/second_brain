@@ -1,6 +1,6 @@
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from io import StringIO
@@ -21,6 +21,18 @@ class WriteFailure(Exception):
 class AmbiguousNote(Exception):
     def __init__(self, note_id: UUID) -> None:
         self.note_id = note_id
+
+
+def walk_active(vault: Path) -> Iterator[tuple[Path, list[str], list[str]]]:
+    """Skip Syncthing history only at the Vault root. Path.walk lists symlinks as files."""
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for root, dirs, files in vault.walk(on_error=fail):
+        if root == vault and ".stversions" in dirs:
+            dirs.remove(".stversions")
+        yield root, dirs, files
 
 
 def task_markdown(properties: dict[str, object], text: str) -> str:
@@ -116,22 +128,28 @@ def _verify_inbox(vault: Path, root: int, inbox: int) -> None:
 
 
 def _publish(vault: Path, root: int, inbox: int, fd: int, name: str) -> None:
-    _verify_inbox(vault, root, inbox)
-    os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=inbox)
+    _link_verified(inbox, fd, name, lambda: _verify_inbox(vault, root, inbox))
+
+
+def _link_verified(
+    directory: int, fd: int, name: str, verify: Callable[[], None]
+) -> None:
+    verify()
+    os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=directory)
     try:
-        os.fsync(inbox)
+        os.fsync(directory)
     finally:
         try:
-            _verify_inbox(vault, root, inbox)
+            verify()
         except OSError:
             # Remove only our link if the open directory left the Vault.
-            entry = os.stat(name, dir_fd=inbox, follow_symlinks=False)
+            entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if os.path.samestat(entry, os.fstat(fd)):
-                os.unlink(name, dir_fd=inbox)
-                os.fsync(inbox)
+                os.unlink(name, dir_fd=directory)
+                os.fsync(directory)
             raise
     if not os.path.samestat(
-        os.stat(name, dir_fd=inbox, follow_symlinks=False), os.fstat(fd)
+        os.stat(name, dir_fd=directory, follow_symlinks=False), os.fstat(fd)
     ):
         raise OSError("Published file changed")
 
@@ -311,3 +329,44 @@ def attach_audio(vault: Path, spool: Path | None, identifier: UUID) -> str:
         return f"[[Голос/{name}]]"
     except OSError as error:
         raise WriteFailure(error) from error
+
+
+@contextmanager
+def publication_directory(
+    vault: Path, folder: Path, *, create: bool = False
+) -> Iterator[int]:
+    if folder.is_absolute() or ".." in folder.parts or not folder.parts:
+        raise OSError("Unsafe publication path")
+    with ExitStack() as stack:
+        parent = stack.enter_context(document_directory(vault, Path("root.md")))
+        for component in folder.parts:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(component, 0o700, dir_fd=parent)
+                os.fsync(parent)
+            parent = stack.enter_context(_directory(component, parent))
+        yield parent
+
+
+def publish_file(vault: Path, path: Path, data: bytes) -> None:
+    """Publish complete immutable bytes or verify the same interrupted write."""
+    with publication_directory(vault, path.parent, create=True) as directory:
+
+        def verify() -> None:
+            with publication_directory(vault, path.parent) as current:
+                if not os.path.sameopenfile(directory, current):
+                    raise OSError("Publication directory changed")
+
+        verify()
+        if path.name not in os.listdir(directory):
+            fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(fd)
+                _link_verified(directory, fd, path.name, verify)
+        else:
+            os.fsync(directory)
+        if read_audio(directory, path.name) != data:
+            raise OSError("Published content differs")
+        verify()
