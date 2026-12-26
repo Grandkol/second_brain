@@ -30,12 +30,24 @@ async def notify(
     now: datetime,
     text: str,
     markup: InlineKeyboardMarkup | None = None,
+    *,
+    bold_title: bool = False,
 ) -> tuple[str, datetime | None]:
+    entities = heading(text)
+    if bold_title:
+        title = text.split("\n\n")[1]
+        entities.append(
+            MessageEntity(
+                type="bold",
+                offset=entities[0].length + 2,
+                length=len(title.encode("utf-16-le")) // 2,
+            )
+        )
     try:
         await bot.send_message(
             owner_id,
             text,
-            entities=heading(text),
+            entities=entities,
             reply_markup=markup,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )

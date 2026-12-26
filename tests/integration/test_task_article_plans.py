@@ -284,7 +284,7 @@ def test_offline_edits_reschedule_without_losing_comment(
     assert "21:00" in today.text and "21:00" in app.open_task(today).text
     assert not app.tick("2026-10-06T17:00Z")
     (signal,) = app.tick("2026-10-06T18:00Z", workers=2)
-    app.click(signal, button)
+    app.close_from_alarm(signal, button)
     result = read(vault / task.relative_to(desktop))
     assert result["status"] == state and result["project"] == "Пример"
     assert result["source_id"] == read(source)["id"]

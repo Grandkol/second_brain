@@ -26,7 +26,8 @@ def test_pending_policy_keeps_first_deadline(tmp_path: Path) -> None:
     assert data["timezone"] == "Europe/Moscow" and not data.get("missed_policy")
     app.restart()
     (first,) = app.tick("2026-10-05T06:00Z")
-    assert "не завершена" in first.text and "копию" in first.text
+    app.click(first, "Открыть задачу")
+    assert "не завершена" in app.messages[-1].text and "копию" in first.text
 
 
 def test_clarify_repeat_then_open_daily_window(tmp_path: Path) -> None:
@@ -87,7 +88,7 @@ def test_moved_deadline_signals_and_digest_keep_series_key(tmp_path: Path) -> No
     app.click(card, "Продолжить расписание")
     original = app.read()
     first = app.messages[-1]
-    app.click(first, "На завтра")
+    app.reschedule(first, "На завтра")
     app.click(first, "Выполнено", query="stale")
     app.restart()
     data = app.read()
@@ -97,20 +98,18 @@ def test_moved_deadline_signals_and_digest_keep_series_key(tmp_path: Path) -> No
     assert data["exceptions"] == ["2026-10-05T09:00 moved 2026-10-06T09:00"]
     assert not app.tick("2026-10-05T06:00Z")
     (signal,) = app.tick("2026-10-06T06:00Z", workers=2)
-    assert "06.10.2026" in signal.text
-    app.click(signal, "Отложить на час")
+    assert "Сейчас · 09:00" in signal.text
+    app.click(signal, "Напомнить через час")
     app.restart()
     digest, repeat = app.tick("2026-10-06T07:00Z")
-    assert digest.text.count("Архив") == 1 and "06.10.2026" in repeat.text
-    app.click(repeat, "Выполнено")
+    assert digest.text.count("Архив") == 1 and "Повтор · срок · 09:00" in repeat.text
+    app.click(repeat, "Готово")
     app.message("/settings 10:00 UTC", 10)
     (next_card,) = app.tick("2026-10-07T06:00Z")
-    assert (
-        "07.10.2026 09:00" in next_card.text and "Europe/Moscow" not in next_card.text
-    )
-    app.click(signal, "Выполнено", query="old")
+    assert "Сейчас · 06:00" in next_card.text and "Europe/Moscow" not in next_card.text
+    app.click(signal, "Готово", query="old")
     assert "Архив" in app.message("/today").text
-    app.click(next_card, "Отменить задачу")
+    app.close_from_alarm(next_card, "Отменить задачу")
     app.restart()
     assert "Архив" not in app.message("/today").text
     assert len(app.tick("2026-10-26T06:00Z")) == 1
@@ -123,7 +122,7 @@ def test_future_series_edits_keep_history_debts_and_exceptions(tmp_path: Path) -
     app.click(card, "Накопить все")
     app.click(app.messages[-1], "Выполнено")
     app.now = datetime.fromisoformat("2026-10-20T08:00+03:00")
-    app.click(app.open_task(app.message("/week")), "На завтра")
+    app.reschedule(app.open_task(app.message("/week")), "На завтра")
     app.click(app.messages[-1], "Вся серия")
     prompt = app.messages[-1]
     assert "будущ" in prompt.text and "долг" in prompt.text
@@ -259,7 +258,7 @@ def test_series_exception_identity_and_effective_window(
     if event == "future":
         assert "06.10.2026" in app.message("/week").text
         (signal,) = app.tick("2026-10-06T06:00Z")
-        app.click(signal, "Выполнено")
+        app.click(signal, "Готово")
         assert "2026-11-02T09:00 completed" in path.read_text()
 
 
@@ -270,7 +269,7 @@ def test_snoozing_independent_series_signal_preserves_first_deadline(
     card = app.message("/task Ежедневно в 09:00 отчёт, напомни в 08:30 и в срок")
     app.click(card, "Накопить все")
     (early,) = app.tick("2026-10-05T05:30Z")
-    app.click(early, "Отложить на час")
+    app.click(early, "Напомнить через час")
     app.restart()
     assert len(app.tick("2026-10-05T06:00Z")) == 1
     assert len(app.tick("2026-10-05T06:30Z")) == 1
@@ -290,5 +289,5 @@ def test_corrected_fold_can_be_completed(tmp_path: Path) -> None:
     app.tick("2026-10-24T00:01Z")
     app.tick("2026-10-24T00:02Z")
     (moved,) = app.tick("2026-10-25T02:30Z")
-    app.click(moved, "Выполнено")
+    app.click(moved, "Готово")
     assert "2026-10-25T02:30 completed" in path.read_text()

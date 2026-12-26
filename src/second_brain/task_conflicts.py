@@ -8,13 +8,21 @@ from zoneinfo import ZoneInfo
 import psycopg
 from aiogram.types import InlineKeyboardMarkup
 
-from second_brain.occurrences import OccurrenceKey
+from second_brain.occurrences import OccurrenceKey, selected
 from second_brain.preferences import read_preferences
 from second_brain.series import exception_map
 from second_brain.task_files import documents
+from second_brain.task_lists import local_due, task_label
 from second_brain.task_versions import Connection, Head, TaskKey, head, snapshot
 from second_brain.task_write import changed, combine, replace_document
-from second_brain.tasks import InvalidTask, Task, parse_task, read_task, schedule
+from second_brain.tasks import (
+    InvalidTask,
+    Task,
+    parse_task,
+    read_task,
+    schedule,
+    task_title,
+)
 
 
 class Notice(NamedTuple):
@@ -161,7 +169,14 @@ def publish(
         raise InvalidTask("Task changed")
 
 
-def notice(db: Connection, key: TaskKey, pair: Versions) -> Notice:
+def notice(
+    db: Connection,
+    key: TaskKey,
+    pair: Versions,
+    *,
+    warning_at: datetime | None = None,
+    occurrence: str = "",
+) -> Notice:
     from second_brain.task_actions import action_buttons
 
     buttons = action_buttons(
@@ -175,6 +190,20 @@ def notice(db: Connection, key: TaskKey, pair: Versions) -> Notice:
     )
 
     def summary(task: Task) -> str:
+        if warning_at:
+            task = selected(task, occurrence, warning_at)
+            due = local_due(task, warning_at)
+            label = "Без срока"
+            if due:
+                label = due.strftime(
+                    "%d.%m.%Y %H:%M" if isinstance(due, datetime) else "%d.%m.%Y"
+                )
+            state = (
+                ""
+                if task.status == "active"
+                else task.card().partition("\n")[0] + " · "
+            )
+            return f"{state}{task_label(task, warning_at, label)}\n{task_title(task)[:280]}"
         names = pair.server.properties.keys() | pair.incoming.properties.keys()
         extra = ", ".join(
             f"{name} — {task.properties.get(name, 'удалено')}"
@@ -184,16 +213,23 @@ def notice(db: Connection, key: TaskKey, pair: Versions) -> Notice:
         return f"{task.card()[:1150]}\n{extra[:600]}".rstrip()
 
     text = (
-        "Конфликт правок\nВыберите версию.\n\n"
+        "⚠️ Конфликт правок\nВыберите версию.\n\n"
         f"Telegram\n{summary(pair.server)}\n\n"
-        f"Obsidian\n{summary(pair.incoming)}\n\n"
-        f"Снимки /sync {key[2]}"
+        f"Obsidian\n{summary(pair.incoming)}"
     )
+    if warning_at is None:
+        text += f"\n\nСнимки /sync {key[2]}"
     return Notice(text, buttons, key, pair.fingerprint)
 
 
 def conflict_notice(
-    db: Connection, vault: Path, key: TaskKey, version: str
+    db: Connection,
+    vault: Path,
+    key: TaskKey,
+    version: str,
+    *,
+    warning_at: datetime | None = None,
+    occurrence: str = "",
 ) -> Notice | None:
     current = head(db, key)
     if current and current.conflict == version:
@@ -201,7 +237,9 @@ def conflict_notice(
             if doc.task and doc.task.id == key[2]:
                 pair = versions(db, key, current, doc.task)
                 if pair and pair.fingerprint == version:
-                    return notice(db, key, pair)
+                    return notice(
+                        db, key, pair, warning_at=warning_at, occurrence=occurrence
+                    )
     return None
 
 

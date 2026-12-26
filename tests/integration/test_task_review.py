@@ -177,7 +177,7 @@ def test_event_moves_by_elapsed_time(tmp_path: Path) -> None:
     app = Scenario(tmp_path, "Europe/Berlin")
     app.now = app.sent = datetime.fromisoformat("2027-03-27T09:00+01:00")
     card = app.message("/task Завтра с 01:30 до 03:30 концерт")
-    app.click(card, "Выбрать дату")
+    app.reschedule(card, "Выбрать дату")
     reply(app, "29 марта в 14")
     app.click(app.messages[-1], "Применить")
     assert app.read()["event_end"] == "2027-03-29T15:00"
@@ -229,7 +229,7 @@ def test_day_button_preserves_event_end(tmp_path: Path) -> None:
 
 def test_move_day_button_preserves_requested_signals(tmp_path: Path) -> None:
     app = monday(tmp_path)
-    app.click(app.message("/task Позвонить в 17"), "Выбрать дату")
+    app.reschedule(app.message("/task Позвонить в 17"), "Выбрать дату")
     reply(app, "на следующей неделе в 15, напомни за час")
     app.restart()
     app.click(app.messages[-1], "Вт 13.10 · 15:00")
@@ -261,7 +261,7 @@ def test_correct_one_reminder_keeps_task_and_other_signals(
 
 def test_signal_correction_when_moving_keeps_proposed_date(tmp_path: Path) -> None:
     app = monday(tmp_path)
-    app.click(app.message("/task Позвонить в 17"), "Выбрать дату")
+    app.reschedule(app.message("/task Позвонить в 17"), "Выбрать дату")
     reply(app, "завтра в 15, напомни в 11:00 или 12:00")
     app.restart()
     app.click(app.messages[-1], "Вт 06.10 · 11:00")
@@ -286,7 +286,7 @@ def test_quantity_does_not_remove_explicit_clock_or_full_date(tmp_path: Path) ->
 
 def test_moved_signal_preview_asks_for_new_deadline(tmp_path: Path) -> None:
     app = monday(tmp_path)
-    app.click(app.message("/task Позвонить в 17"), "Выбрать дату")
+    app.reschedule(app.message("/task Позвонить в 17"), "Выбрать дату")
     reply(app, "завтра в 15, напомни в 25:00")
     reply(app, "в 11:00")
     assert "Ответьте новым сроком" in app.messages[-1].text
@@ -294,7 +294,7 @@ def test_moved_signal_preview_asks_for_new_deadline(tmp_path: Path) -> None:
 
 def test_incompatible_deadline_then_time_preserves_event(tmp_path: Path) -> None:
     app = monday(tmp_path)
-    app.click(app.message("/task Завтра с 14 до 16 концерт"), "Выбрать дату")
+    app.reschedule(app.message("/task Завтра с 14 до 16 концерт"), "Выбрать дату")
     reply(app, "к пятнице в 17")
     assert "Уточните" in app.messages[-1].text
     app.restart()
@@ -308,7 +308,7 @@ def test_incompatible_deadline_then_time_preserves_event(tmp_path: Path) -> None
 
 def test_preview_hour_correction_preserves_requested_advance(tmp_path: Path) -> None:
     app = monday(tmp_path)
-    app.click(app.message("/task Позвонить в 17"), "Выбрать дату")
+    app.reschedule(app.message("/task Позвонить в 17"), "Выбрать дату")
     reply(app, "завтра в 15, напомни за час")
     app.restart()
     reply(app, "в 18")

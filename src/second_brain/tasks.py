@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
@@ -241,6 +242,29 @@ class Task:
         }[self.status]
         details = self.schedule.describe(at, active=self.status == "active")
         return f"Задача {state}\n\n{self.text[:3500]}\n\n{details}{series_hint(self.properties, self.schedule.due)}"
+
+
+def task_title(task: Task, *, first_line: bool = False) -> str:
+    text = task.text.strip().partition("\n")[0] if first_line else task.text
+    text = " ".join(text.split())
+    if not task.schedule.due:
+        return text
+    # Keep the original wording in the document and in the full card.
+    name = re.split(r"[,;]\s*напомни(?:ть)?\s+", text, maxsplit=1, flags=re.IGNORECASE)[
+        0
+    ]
+    day = r"(?:сегодня|завтра|послезавтра|\d{4}-\d{2}-\d{2})"
+    hour = r"(?:(?:в\s+)?\d{1,2}:\d{2}|в\s+\d{1,2}(?=\s|$))"
+    if task.schedule.event_end:
+        hour = r"с\s+\d{1,2}(?::\d{2})?\s+до\s+\d{1,2}(?::\d{2})?"
+    if not isinstance(task.schedule.due, datetime):
+        return (
+            re.sub(rf"^{day}\s+|\s+{day}$", "", name, flags=re.IGNORECASE).strip()
+            or text
+        )
+    when = rf"(?:{day}(?:\s+{hour})?|{hour})"
+    name = re.sub(rf"^{when}\s+|\s+{when}$", "", name, flags=re.IGNORECASE)
+    return name.strip() or text
 
 
 class InvalidTask(ValueError):

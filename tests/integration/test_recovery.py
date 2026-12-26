@@ -274,7 +274,7 @@ def test_database_loss_after_publication_retains_original_capture(
     telegram.run()
     if command:
         (reply,) = telegram.replies
-        assert "Задача" in reply and note.name in reply
+        assert "Задача сохранена" in reply and note.name not in reply
     else:
         assert telegram.replies == [f"Заметка сохранена на сервере\n{note.name}"]
     assert list(note.parent.iterdir()) == [note]
@@ -377,7 +377,7 @@ def test_task_survives_restart_and_redelivery_after_owner_edit(tmp_path: Path) -
     (task,) = vault.rglob("*.md")
     task_id = assert_saved_task(task, body)
     (reply,) = telegram.replies
-    assert task.name in reply and "Задача" in reply
+    assert task.name not in reply and "Задача сохранена" in reply
 
     edited = task.read_bytes().replace(b"status: active", b"status: cancelled")
     assert edited != task.read_bytes()
@@ -385,7 +385,7 @@ def test_task_survives_restart_and_redelivery_after_owner_edit(tmp_path: Path) -
     moved.write_bytes(edited)
     telegram.run(update)
     (reply,) = telegram.replies
-    assert str(task_id) in reply and "Задача" in reply and task.name not in reply
+    assert str(task_id) not in reply and "Задача" in reply and task.name not in reply
     assert list(vault.rglob("*.md")) == [moved]
     assert moved.read_bytes() == edited
 
