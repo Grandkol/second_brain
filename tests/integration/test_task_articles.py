@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 
 from tests.integration.article_site import download, process, response, site
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.test_capture import OWNER, incoming
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -227,7 +227,7 @@ def test_slow_page_does_not_delay_tasks_or_reminder(tmp_path: Path) -> None:
             await app.dispatcher.feed_update(
                 app.bot, incoming(text="/tasks", message_id=3, date=app.sent)
             )
-            assert "звонок" in app.messages[-1].text
+            assert "звонок" in visible(app.messages[-1])
             alerts = await asyncio.to_thread(app.tick, "2026-10-05T22:30Z")
             assert len(alerts) == 1 and "звонок" in alerts[0].text
             assert not task.done()

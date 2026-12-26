@@ -348,9 +348,9 @@ def publication_directory(
         yield parent
 
 
-def publish_file(vault: Path, path: Path, data: bytes) -> None:
+def publish_file(vault: Path, path: Path, data: bytes, *, create: bool = True) -> None:
     """Publish complete immutable bytes or verify the same interrupted write."""
-    with publication_directory(vault, path.parent, create=True) as directory:
+    with publication_directory(vault, path.parent, create=create) as directory:
 
         def verify() -> None:
             with publication_directory(vault, path.parent) as current:
@@ -358,7 +358,7 @@ def publish_file(vault: Path, path: Path, data: bytes) -> None:
                     raise OSError("Publication directory changed")
 
         verify()
-        if path.name not in os.listdir(directory):
+        if create and path.name not in os.listdir(directory):
             fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=directory)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)

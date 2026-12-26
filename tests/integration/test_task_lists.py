@@ -39,7 +39,7 @@ def test_local_lists_and_open_card(tmp_path: Path) -> None:
     today = listing.text
     assert "Звонок" in today and "Письмо" in today and "Долг" in today
     card = app.open_task(listing, 2).text
-    assert "активна" in card and "Звонок" in card
+    assert "📅 Звонок" in card and "Срок · 06.10.2026 00:01" in card
     week = app.message("/week").text
     assert "Обед" in week and "Рейс" not in week and "Долг" not in week
     overdue = app.message("/overdue").text

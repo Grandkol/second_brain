@@ -285,3 +285,59 @@ def test_trash_and_article_cannot_be_edited_as_the_captured_note(
         assert app.messages[-1].reply_markup is None
         app.click(preview, "Сохранить правку")
         assert app.messages[-1].reply_markup is None
+
+
+def test_private_edit_never_enters_an_open_note(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    receipt = app.message("/note Материал")
+    (path,) = tmp_path.rglob("*.md")
+    before = path.read_bytes()
+    for i, command in enumerate(("/save_private", "/private_on", "/private_off")):
+        app.message(command, 10 * i + 3)
+        question = ask(app, receipt)
+        result = reply(app, question, "Закрытый текст", 10 * i + (2 if i == 2 else 4))
+        assert "🔒" in result.text and "открыт" in result.text
+        assert result.reply_markup is None
+        assert path.read_bytes() == before
+        if not i:
+            assert "🔒" not in app.message("/note Следующий", 5).text
+
+
+def test_private_preview_stays_closed_after_policy_changes(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    receipt = app.message("/note Материал")
+    (path,) = tmp_path.rglob("*.md")
+    original = path.read_bytes()
+    marker = path.parent / ".private"
+    marker.touch()
+    preview = reply(app, ask(app, receipt), "Закрытый текст")
+    marker.unlink()
+    app.restart()
+    app.click(preview, "Сохранить правку")
+    assert app.messages[-1].reply_markup is None
+    assert "🔒" in app.messages[-1].text
+    marker.touch()
+    app.click(preview, "Сохранить правку")
+    marker.unlink()
+    assert path.read_bytes() == original
+    preview = reply(app, ask(app, receipt), "Новый текст", 21)
+    app.message("/private_on", 22)
+    app.click(preview, "Сохранить правку")
+    assert "🔒" in app.messages[-1].text
+    assert path.read_bytes() == original
+
+
+def test_private_question_cannot_accept_reply_after_folder_opens(
+    tmp_path: Path,
+) -> None:
+    app = Scenario(tmp_path)
+    receipt = app.message("/note Материал")
+    (path,) = tmp_path.rglob("*.md")
+    marker = path.parent / ".private"
+    marker.touch()
+    prompt = ask(app, receipt)
+    marker.unlink()
+    app.restart()
+    result = reply(app, prompt, "Приватный ответ")
+    assert result.reply_markup is None and "🔒" in result.text
+    assert "Приватный ответ" not in path.read_text()

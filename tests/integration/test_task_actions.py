@@ -352,7 +352,7 @@ def test_old_button_after_move_shows_current_card(tmp_path: Path) -> None:
     app.tick("2026-10-06T01:00:02Z")
     app.click(old, "Выполнено")
     assert renamed.read_bytes() == original
-    assert "активна" in app.messages[-1].text
+    assert "📅 Архив" in app.messages[-1].text and app.read()["status"] == "active"
     app.click(app.messages[-1], "Выполнено", query="new")
     assert app.read()["status"] == "completed"
 
@@ -387,3 +387,43 @@ def test_concurrent_editor_at_last_check(tmp_path: Path, digest: bool) -> None:
     assert checks >= 2
     assert path.read_bytes() == manual
     assert ("не обновлена" if digest else "Не удалось") in app.messages[-1].text
+
+
+def test_snooze_after_exiting_manual_date(tmp_path: Path) -> None:
+    from tests.integration.scenario import visible
+
+    app = Scenario(tmp_path)
+    app.message("/task Завтра в 15:00 проверить сервер")
+    (alarm,) = app.tick("2026-10-06T12:00Z")
+    app.click(alarm, "Открыть задачу")
+    app.reschedule(app.messages[-1], "Выбрать дату")
+    app.restart()
+    app.click(app.messages[-1], "Выйти")
+    assert "Напомнить через час" in visible(app.messages[-1])
+    app.click(app.messages[-1], "Напомнить через 15 минут")
+    assert app.read()["snoozed_until"] == "2026-10-06T12:15:00+00:00"
+    assert len(app.tick("2026-10-06T12:15Z")) == 1
+
+
+def test_pre_upgrade_cancel_button_requires_confirmation(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    card = app.message("/task Архив")
+    assert isinstance(card.reply_markup, InlineKeyboardMarkup)
+    (data,) = [
+        b.callback_data
+        for row in card.reply_markup.inline_keyboard
+        for b in row
+        if b.text == "Отменить задачу"
+    ]
+    assert data
+    # Reproduce the persisted button from before cancellation panels.
+    with psycopg.connect(DB) as db:
+        db.execute(
+            "UPDATE task_actions SET action='cancelled',panel=NULL,clicked=NULL WHERE token=%s",
+            (data.split(":")[1],),
+        )
+    app.restart()
+    app.click(card, "Отменить задачу")
+    assert app.read()["status"] == "active"
+    app.click(app.messages[-1], "Подтвердить отмену")
+    assert app.read()["status"] == "cancelled"

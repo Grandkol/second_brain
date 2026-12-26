@@ -104,6 +104,16 @@ def daily_lines(
     return lines
 
 
+def morning_groups(lists: dict[str, list[Task]]) -> list[list[InlineKeyboardButton]]:
+    rows = []
+    without = sum(not isinstance(t.schedule.due, datetime) for t in lists["/today"])
+    if without:
+        rows.append([button(f"Без времени · {without}", "nav:without:0")])
+    if count := len(lists["/overdue"]):
+        rows.append([button(f"⏰ Просроченные · {count}", "nav:/overdue:0")])
+    return rows
+
+
 def morning_page(
     lists: dict[str, list[Task]],
     local: datetime,
@@ -140,11 +150,7 @@ def morning_page(
             [button("Весь день", "nav:/today:0")],
         ]
     )
-    without = sum(not isinstance(t.schedule.due, datetime) for t in lists["/today"])
-    if without:
-        rows.append([button(f"Без времени · {without}", "nav:without:0")])
-    if count := len(lists["/overdue"]):
-        rows.append([button(f"⏰ Просроченные · {count}", "nav:/overdue:0")])
+    rows.extend(morning_groups(lists))
     alerts = [
         line
         for line in lines
@@ -203,6 +209,10 @@ def list_page(
         previous=f"nav:{view}:{index - 1}" if index else "",
         following=f"nav:{view}:{index + 1}" if index + 1 < len(pages) else "",
     )
+    if view == "morning" and page.markup:
+        groups = morning_groups(lists)
+        if len(groups) > 1 or len(pages) > 1:
+            page.markup.inline_keyboard[:0] = groups
     if view in ("without", "/overdue") and page.markup:
         page.markup.inline_keyboard.insert(-1, [button("Весь день", "nav:/today:0")])
     return page
@@ -226,15 +236,21 @@ def return_to(message: Message | None) -> str:
     return ""
 
 
-async def display(
-    bot: Bot, owner_id: int, page: Entry, message: Message | None = None, back: str = ""
-) -> Message:
-    markup = page.markup
+def with_return(
+    markup: InlineKeyboardMarkup | None, back: str
+) -> InlineKeyboardMarkup | None:
     if back:
         rows = markup.inline_keyboard if markup else []
         markup = InlineKeyboardMarkup(
             inline_keyboard=[*rows, [button("К списку", back)]]
         )
+    return markup
+
+
+async def display(
+    bot: Bot, owner_id: int, page: Entry, message: Message | None = None, back: str = ""
+) -> Message:
+    markup = with_return(page.markup, back)
     if message:
         try:
             result = await message.edit_text(

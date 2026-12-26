@@ -76,6 +76,7 @@ from second_brain.task_actions import (
     apply_action,
     card_buttons,
     pending_actions,
+    prompt_route,
     remember_prompt,
 )
 from second_brain.task_batches import BatchReceipt
@@ -493,7 +494,7 @@ def create_dispatcher(
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, task
                 )
-                page = Entry(task.card(local), markup)
+                page = Entry(task.card(local, zone=current.zone), markup)
             else:
                 page = Entry("Активная задача не найдена.")
         await display(bot, owner_id, page, message, back)
@@ -645,7 +646,12 @@ def create_dispatcher(
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             await show_note(
-                bot, TaskSession(database, vault, bot.id, owner_id), data, clock(), zone
+                bot,
+                TaskSession(database, vault, bot.id, owner_id),
+                data,
+                clock(),
+                zone,
+                back=return_to(message) if data.startswith("n:read") else "",
             )
             return
         if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+", data):
@@ -803,6 +809,11 @@ def create_dispatcher(
                 return False
             back = return_to(source)
             target = source if back else None
+            if sent and not back:
+                # A reply can omit the original Telegram keyboard.
+                back = await asyncio.to_thread(
+                    prompt_route, TaskSession(database, vault, bot.id, owner_id), token
+                )
             if isinstance(result, EventNotice):
                 await display(
                     bot, owner_id, Entry(result.text, result.markup), target, back
@@ -817,6 +828,7 @@ def create_dispatcher(
                     database,
                     result.token,
                     reply.message_id,
+                    back,
                 )
             else:
                 opened = result if isinstance(result, OpenedTask) else None
@@ -824,6 +836,9 @@ def create_dispatcher(
                     [result.task, result.peer]
                     if isinstance(result, MovedEvent)
                     else [result.task if isinstance(result, OpenedTask) else result]
+                )
+                current = await asyncio.to_thread(
+                    preferences, database, bot.id, owner_id, zone
                 )
                 for task_card in cards:
                     if task_card:
@@ -835,9 +850,11 @@ def create_dispatcher(
                             task_card,
                             signal_id=opened.signal_id if opened else None,
                         )
-                        card = task_card.card(None if opened else now)
-                        if opened and opened.feedback:
-                            card = opened.feedback + "\n\n" + card
+                        card = task_card.card(
+                            None if opened else now,
+                            zone=current.zone,
+                            feedback=opened.feedback if opened else "",
+                        )
                         await display(bot, owner_id, Entry(card, markup), target, back)
                         target = None
                 if isinstance(result, MovedEvent):
