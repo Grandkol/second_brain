@@ -12,7 +12,7 @@ from tests.disk import fail_directory_sync
 from tests.integration.article_site import download, process
 from tests.integration.scenario import Scenario
 from tests.integration.test_task_article_images import PNG, illustrated
-from tests.integration.test_task_article_plans import read
+from tests.integration.test_task_article_plans import linked_plan, read
 
 pytestmark = pytest.mark.usefixtures("database")
 
@@ -30,18 +30,20 @@ def test_recover_unsent_draft_once(tmp_path: Path) -> None:
         app.message(MESSAGE)
     app.restart()
     (draft,) = app.messages
-    assert "Проверьте план" in draft.text and "06.10.2026 20:00" in draft.text
+    assert "Что сохранить?" in draft.text
     app.restart()
     assert app.messages == [draft] and not asyncio.run(process(app))
     assert not list(tmp_path.rglob("*.md"))
-    app.click(draft, "Отмена")
+    app.click(draft, "Статья с комментарием")
+    assert "06.10.2026 20:00" in app.messages[-1].text
+    app.click(app.messages[-1], "Отмена")
     assert "отменён" in app.messages[-1].text
 
 
 def test_failed_task_sync_rechecks_plan_on_restart(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Отдельная заметка")
-    app.click(app.messages[-1], "Создать всё")
+    app.click(app.message(MESSAGE), "Статья и отдельная заметка")
+    app.click(app.messages[-1], "Сохранить статью, заметку и задачу")
     folder = tmp_path / "04 Задачи"
     folder.mkdir()
     with fail_directory_sync(folder, OSError("test disk failure")):
@@ -90,8 +92,8 @@ def stop_after(prefix: str) -> Iterator[None]:
 )
 def test_removed_confirmed_file_is_not_recreated(tmp_path: Path, target: str) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Отдельная заметка")
-    app.click(app.messages[-1], "Создать всё")
+    app.click(app.message(MESSAGE), "Статья и отдельная заметка")
+    app.click(app.messages[-1], "Сохранить статью, заметку и задачу")
     with stop_after("Задача "):
         download(app, illustrated)
     (missing,) = tmp_path.rglob(f"{target}*")
@@ -104,8 +106,8 @@ def test_removed_confirmed_file_is_not_recreated(tmp_path: Path, target: str) ->
 
 def test_close_plan_after_first_image(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Отдельная заметка")
-    app.click(app.messages[-1], "Создать всё")
+    app.click(app.message(MESSAGE), "Статья и отдельная заметка")
+    app.click(app.messages[-1], "Сохранить статью, заметку и задачу")
     with stop_after("1.png"):
         download(app, illustrated)
     folder = tmp_path / "01 Заметки"
@@ -125,7 +127,7 @@ def test_close_plan_after_first_image(tmp_path: Path) -> None:
 @pytest.mark.parametrize("conflict", ["case", "duplicate", "edit", "version", "hidden"])
 def test_ambiguous_source_blocks_task(tmp_path: Path, conflict: str) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Создать всё")
+    app.click(linked_plan(app, MESSAGE), "Сохранить статью и задачу")
     with stop_after("Тема.md"):
         download(app, illustrated)
     (article,) = tmp_path.rglob("*.md")
@@ -153,7 +155,7 @@ def test_retry_after_interrupted_download_keeps_edits_and_completed_task(
     from tests.integration.article_site import site
 
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Создать всё")
+    app.click(linked_plan(app, MESSAGE), "Сохранить статью и задачу")
 
     async def cancel() -> None:
         gate = asyncio.Event()
@@ -211,15 +213,15 @@ def test_restart_completes_confirmed_plan_once(tmp_path: Path, stage: str) -> No
     from datetime import datetime
 
     app = Scenario(tmp_path)
-    draft = app.message(MESSAGE)
+    draft = linked_plan(app, MESSAGE)
     if stage == "accepted":
         with (
             patch.object(app, "exchange", side_effect=[True, asyncio.CancelledError]),
             pytest.raises(asyncio.CancelledError),
         ):
-            app.click(draft, "Создать всё")
+            app.click(draft, "Сохранить статью и задачу")
     else:
-        app.click(draft, "Создать всё")
+        app.click(draft, "Сохранить статью и задачу")
         if stage == "receipt":
             with (
                 patch.object(app, "exchange", side_effect=asyncio.CancelledError),
@@ -237,7 +239,7 @@ def test_restart_completes_confirmed_plan_once(tmp_path: Path, stage: str) -> No
     app.restart()
     if stage == "accepted":
         assert app.messages[-1].text == "Ссылка принята"
-    app.click(draft, "Создать всё")
+    app.click(draft, "Сохранить статью и задачу")
     assert len(download(app, illustrated)) == (2 if stage == "accepted" else 0)
     assert app.message(MESSAGE).text == app.messages[-2].text
     assert "Задача сохранена" in app.messages[-1].text
@@ -294,7 +296,7 @@ def test_task_folder_symlink_stops_plan_and_signals(tmp_path: Path) -> None:
     vault.mkdir()
     outside.mkdir()
     app = Scenario(vault)
-    app.click(app.message(MESSAGE), "Создать всё")
+    app.click(linked_plan(app, MESSAGE), "Сохранить статью и задачу")
     (vault / "04 Задачи").symlink_to(outside)
     with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=AssertionError):
         assert asyncio.run(process(app))
@@ -308,12 +310,13 @@ def test_private_plan_uses_one_current_grant(tmp_path: Path, when: str) -> None:
     app = Scenario(tmp_path)
     app.message("/save_private", 1)
     with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=AssertionError):
-        app.click(app.message(MESSAGE), "Отдельная заметка")
+        app.click(app.message(MESSAGE), "Статья и отдельная заметка")
+        app.click(app.messages[-1], "Изменить план")
         app.click(app.messages[-1], "Текст и изображения")
         preview = app.messages[-1]
         assert "Текст и изображения" in preview.text and "🔒" in preview.text
         assert not asyncio.run(process(app)) and not list(tmp_path.rglob("*.md"))
-        app.click(preview, "Создать всё")
+        app.click(preview, "Сохранить статью, заметку и задачу")
 
     def close() -> None:
         folder = tmp_path / "04 Задачи"
@@ -344,7 +347,7 @@ def test_private_plan_uses_one_current_grant(tmp_path: Path, when: str) -> None:
         assert image.read_bytes() == PNG and (image.parent / ".private").exists()
     else:
         assert not list(tmp_path.rglob("*.png"))
-    app.click(preview, "Создать всё")
+    app.click(preview, "Сохранить статью, заметку и задачу")
     assert not asyncio.run(process(app))
 
 
@@ -361,7 +364,7 @@ def test_offline_changes_after_recovery_preserve_images(
     vault = tmp_path / "server"
     vault.mkdir()
     app = Scenario(vault)
-    app.click(app.message(MESSAGE), "Создать всё")
+    app.click(linked_plan(app, MESSAGE), "Сохранить статью и задачу")
     with stop_after("Тема.md"):
         download(app, illustrated)
     app.restart()
@@ -395,7 +398,9 @@ def test_recovery_allows_other_reminders_and_reports_missed_deadline(
 
     app = Scenario(tmp_path)
     app.message("/task 2026-10-06 в 01:30 звонок", 1)
-    app.click(app.message(f"{URL}\nПрочитать завтра в 01:30"), "Создать всё")
+    app.click(
+        app.message(f"{URL}\nПрочитать завтра в 01:30"), "Сохранить статью и задачу"
+    )
     with stop_after("Тема.md"):
         download(app, illustrated)
     app.restart()

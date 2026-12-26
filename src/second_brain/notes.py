@@ -1,0 +1,165 @@
+"""Read captured notes by identity, including moved documents."""
+
+import re
+from hashlib import sha256
+from pathlib import Path
+from typing import NamedTuple
+from uuid import UUID
+
+from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
+from ruamel.yaml.error import YAMLError
+
+from second_brain.privacy import open_folder, open_sources
+from second_brain.task_versions import Connection, TaskSession
+from second_brain.tasks import frontmatter
+from second_brain.vault import read_document, walk_active
+
+
+class Note(NamedTuple):
+    identifier: UUID
+    path: Path
+    raw: bytes
+    body: str
+    private: bool
+
+    @property
+    def version(self) -> str:
+        return sha256(f"{self.path}\0{self.private}\0".encode() + self.raw).hexdigest()
+
+    @property
+    def text(self) -> str:
+        return re.split(r"\n\n(?=!\[\[|## Связи(?:\n|$))", self.body, maxsplit=1)[0]
+
+    @property
+    def editable(self) -> bool:
+        # Only the plain text before separate attachments and the relations section
+        # can be replaced. Do not remove inline links or Markdown structures.
+        return (
+            bool(self.text.strip())
+            and len(self.text.encode("utf-16-le")) <= 8000
+            and not re.search(
+                r"\[|<[/a-zA-Z]|^\s*(?:#|---|~~~|`{3}|\|)", self.text, re.MULTILINE
+            )
+        )
+
+    def updated(self, replacement: str) -> bytes:
+        newline = "\r\n" if self.raw.split(b"\n", 1)[0].endswith(b"\r") else "\n"
+        prefix, separator, body = self.raw.partition(
+            (newline + "---" + newline).encode()
+        )
+        old = self.text.replace("\n", newline).encode()
+        if not separator or not body.startswith(old):
+            raise ValueError("Unsupported note format")
+        return (
+            prefix
+            + separator
+            + replacement.replace("\n", newline).encode()
+            + body[len(old) :]
+        )
+
+    @property
+    def lock(self) -> str:
+        return "🔒 " if self.private else ""
+
+
+def read_note(
+    db: Connection, session: TaskSession, identifier: UUID, *, article: bool = False
+) -> Note:
+    capture = db.execute(
+        """SELECT private FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
+        AND pending_text IS NULL AND (
+          (article_plan IS NULL AND ((kind='note' AND note_id=%s) OR source_id=%s)
+           AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id))
+          OR article_plan->>'separate'=%s OR (%s AND note_id=%s
+            AND EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id))
+        )""",
+        (
+            session.bot_id,
+            session.owner_id,
+            identifier,
+            identifier,
+            str(identifier),
+            article,
+            identifier,
+        ),
+    ).fetchone()
+    if not capture:
+        raise ValueError("Unknown note")
+    found = None
+    for folder, dirs, names in walk_active(session.vault):
+        if folder == session.vault and ".trash" in dirs:
+            dirs.remove(".trash")
+        for name in names:
+            path = (folder / name).relative_to(session.vault)
+            if path.suffix.lower() != ".md":
+                continue
+            raw = read_document(session.vault, path)
+            if identifier.hex.encode() not in raw.lower().replace(b"-", b""):
+                continue
+            fields, body = frontmatter(raw)
+            if "id" not in fields or UUID(str(fields["id"])) != identifier:
+                continue
+            if (
+                found
+                or ".sync-conflict-" in name.lower()
+                or fields.get("type", "note")
+                not in (("article", "bookmark") if article else ("note",))
+                or fields.get("source") != "telegram"
+                or not isinstance(fields.get("private", False), bool)
+            ):
+                raise ValueError("Uncertain note")
+            private = (
+                capture[0]
+                or fields.get("private")
+                or not open_folder(session.vault, path.parent)
+            )
+            if not private and ("source_id" in fields or "source_link" in fields):
+                try:
+                    private = not open_sources(
+                        session.vault,
+                        {identifier},
+                        db,
+                        (session.bot_id, session.owner_id),
+                    )
+                except (
+                    KeyError,
+                    ValueError,
+                    TypeError,
+                    YAMLError,
+                    OSError,
+                    RecursionError,
+                    OverflowError,
+                ):
+                    private = True
+            if article:
+                body = f"{fields.get('url', '')}\n\n{body}"
+            found = Note(identifier, path, raw, body, bool(private))
+    if not found:
+        raise ValueError("Missing note")
+    return found
+
+
+def button(label: str, action: str, identifier: UUID) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text=label, callback_data=f"n:{action}:{identifier.hex}"
+    )
+
+
+def note_buttons(
+    identifier: UUID, markup: InlineKeyboardMarkup | None = None
+) -> InlineKeyboardMarkup:
+    rows = list(markup.inline_keyboard) if markup else []
+    rows.append(
+        [
+            button("Открыть заметку", "open", identifier),
+            button("🔔 Напомнить", "remind", identifier),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+class View(NamedTuple):
+    text: str
+    markup: InlineKeyboardMarkup | ForceReply | None = None
+    editing: UUID | None = None
+    reminder: UUID | None = None

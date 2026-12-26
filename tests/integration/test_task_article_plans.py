@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from aiogram.methods import SendMessage
 from aiogram.types import LinkPreviewOptions
 from ruamel.yaml import YAML
 
@@ -24,11 +25,18 @@ def read(path: Path) -> dict[str, object]:
     return {**YAML(typ="safe").load(header), "body": body}
 
 
+def linked_plan(app: Scenario, message: str = MESSAGE) -> SendMessage:
+    choice = app.message(message)
+    assert "Что сохранить?" in choice.text
+    app.click(choice, "Статья с комментарием")
+    return app.messages[-1]
+
+
 def test_confirmed_plan_saves_linked_task_and_reminds_once(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     app.now = app.sent = datetime.fromisoformat("2026-12-24T18:00+03:00")
     app.message("/settings вечером 20:00", 1)
-    plan = app.message(MESSAGE)
+    plan = linked_plan(app)
     for part in (
         "Проверьте план",
         URL,
@@ -44,12 +52,12 @@ def test_confirmed_plan_saves_linked_task_and_reminds_once(tmp_path: Path) -> No
         and plan.link_preview_options.is_disabled
     )
     app.restart()
-    app.click(plan, "Создать всё", sender=OWNER + 1)
-    app.click(plan, "Создать всё", group=True)
+    app.click(plan, "Сохранить статью и задачу", sender=OWNER + 1)
+    app.click(plan, "Сохранить статью и задачу", group=True)
     assert app.messages[-1] == plan
     assert not asyncio.run(process(app)) and not list(tmp_path.rglob("*.md"))
     assert "Нет задач" in app.message("/tasks", 3).text
-    app.click(plan, "Создать всё")
+    app.click(plan, "Сохранить статью и задачу")
     assert app.messages[-1].text == "Ссылка принята"
     assert len(download(app, lambda _: PAGE)) == 1
     receipt = app.messages[-1].text
@@ -71,7 +79,7 @@ def test_confirmed_plan_saves_linked_task_and_reminds_once(tmp_path: Path) -> No
     assert item["source_id"] == source["id"]
     assert item["source_link"] == f"[[02 Материалы/Статьи/{article.stem}]]"
     assert item["due"] == "2026-12-25T20:00" and item["status"] == "active"
-    app.click(plan, "Создать всё")
+    app.click(plan, "Сохранить статью и задачу")
     assert not asyncio.run(process(app))
     assert not app.tick("2026-12-25T16:59Z")
     (signal,) = app.tick("2026-12-25T17:00Z")
@@ -93,23 +101,23 @@ def answer(app: Scenario, text: str, number: int) -> None:
 
 def test_review_edits_rejects_stale_confirmations_and_cancel(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    original = app.message(MESSAGE)
-    app.click(original, "Изменить")
+    original = linked_plan(app)
+    app.click(original, "Изменить план")
     app.click(app.messages[-1], "Комментарий")
     answer(app, "Новый комментарий", 3)
     reviewed = app.messages[-1]
     assert "Новый комментарий" in reviewed.text and COMMENT not in reviewed.text
-    app.click(reviewed, "Изменить")
+    app.click(reviewed, "Изменить план")
     app.click(app.messages[-1], "Срок")
     app.restart()
     app.sent = app.now
     answer(app, "завтра в 16:00", 4)
     latest = app.messages[-1]
     assert "07.10.2026 16:00" in latest.text
-    app.click(original, "Создать всё")
-    app.click(reviewed, "Создать всё")
+    app.click(original, "Сохранить статью и задачу")
+    app.click(reviewed, "Сохранить статью и задачу")
     app.click(latest, "Отмена")
-    app.click(latest, "Создать всё")
+    app.click(latest, "Сохранить статью и задачу")
     assert not asyncio.run(process(app)) and not list(tmp_path.rglob("*.md"))
     assert not app.tick("2026-10-07T13:00Z")
 
@@ -120,7 +128,7 @@ def test_task_only_carries_literal_url_without_source_or_download(
     app = Scenario(tmp_path)
     plan = app.message(f"Прочитать завтра ({URL}).")
     assert "06.10.2026" in plan.text and URL in plan.text
-    app.click(plan, "Только задача")
+    app.click(plan, "Сохранить задачу со ссылкой")
     assert "Задача сохранена" in app.messages[-1].text
     app.restart()
     assert not asyncio.run(process(app))
@@ -163,15 +171,17 @@ def test_private_plan_separate_note_linked_once_without_network(tmp_path: Path) 
 
     app = Scenario(tmp_path)
     app.message("/save_private", 1)
-    first = app.message(MESSAGE)
+    first = linked_plan(app)
     plan = app.message(MESSAGE)
+    assert plan.text == first.text
+    app.click(plan, "Назад")
     assert "🔒" in plan.text and "без загрузки" in plan.text
-    app.click(plan, "Отдельная заметка")
+    app.click(app.messages[-1], "Статья и отдельная заметка")
     latest = app.messages[-1]
     assert "Отдельная заметка" in latest.text
-    app.click(first, "Создать всё")
+    app.click(first, "Сохранить закладку и задачу")
     assert not asyncio.run(process(app))
-    app.click(latest, "Создать всё")
+    app.click(latest, "Сохранить закладку, заметку и задачу")
     with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=AssertionError):
         assert asyncio.run(process(app))
     assert "Заметка сохранена" in app.messages[-1].text
@@ -200,7 +210,7 @@ def test_uncertain_intent_allows_material_only_without_losing_words(
     maybe = "Может, прочитать завтра в 12:00?"
     plan = app.message(f"{URL}\n{maybe}")
     assert "поручение" in plan.text and maybe in plan.text
-    app.click(plan, "Только материал")
+    app.click(plan, "Сохранить только статью")
     assert len(download(app, lambda _: PAGE)) == 1
     assert maybe in str(app.read()["body"])
     assert "Нет задач" in app.message("/tasks", 3).text
@@ -216,14 +226,14 @@ def test_uncertain_date_requires_new_review_before_no_deadline(tmp_path: Path) -
         plan.reply_markup, InlineKeyboardMarkup
     )
     assert not any(
-        b.text in ("Создать всё", "Только задача")
+        b.text in ("Сохранить статью и задачу", "Сохранить задачу со ссылкой")
         for row in plan.reply_markup.inline_keyboard
         for b in row
     )
     app.click(plan, "Без срока")
     review = app.messages[-1]
     assert "без срока и напоминаний" in review.text and not list(tmp_path.rglob("*.md"))
-    app.click(review, "Только задача")
+    app.click(review, "Сохранить задачу со ссылкой")
     assert "due" not in app.read()
 
 
@@ -234,7 +244,7 @@ def test_changed_source_before_task_confirmation_blocks_reminder(
     from unittest.mock import patch
 
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Создать всё")
+    app.click(linked_plan(app), "Сохранить статью и задачу")
     link = os.link
 
     def change(src: str, dst: str, *, dst_dir_fd: int) -> None:
@@ -264,7 +274,7 @@ def test_offline_edits_reschedule_without_losing_comment(
     vault = tmp_path / "server"
     vault.mkdir()
     app = Scenario(vault)
-    app.click(app.message(MESSAGE), "Создать всё")
+    app.click(linked_plan(app), "Сохранить статью и задачу")
     download(app, lambda _: PAGE)
     desktop = copytree(vault, tmp_path / "desktop")
     (task,) = (desktop / "04 Задачи").glob("*.md")
@@ -301,7 +311,7 @@ def test_unavailable_page_still_delivers_one_reminder(
 
     app = Scenario(tmp_path)
     app.now = app.sent = datetime.fromisoformat("2026-12-24T18:00+03:00")
-    app.click(app.message(MESSAGE), "Создать всё")
+    app.click(linked_plan(app), "Сохранить статью и задачу")
     due = datetime.fromisoformat("2026-12-25T17:00Z")
 
     def delayed_failure(request: str) -> bytes:
@@ -324,14 +334,14 @@ def test_unavailable_page_still_delivers_one_reminder(
 
 def test_corrected_task_is_linked_and_duplicate_returns_result(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Изменить")
+    app.click(linked_plan(app), "Изменить план")
     app.click(app.messages[-1], "Поручение")
     answer(app, "Проверить предложение завтра в 09:00", 3)
     reviewed = app.messages[-1]
     assert (
         "Проверить предложение" in reviewed.text and "06.10.2026 09:00" in reviewed.text
     )
-    app.click(reviewed, "Создать всё")
+    app.click(reviewed, "Сохранить статью и задачу")
     download(app, lambda _: PAGE)
     receipt = app.messages[-1].text
     (task,) = (tmp_path / "04 Задачи").glob("*.md")
@@ -359,7 +369,7 @@ def test_selected_download_mode_visible_before_confirmation(
     review = app.messages[-1]
     assert selection in review.text and not asyncio.run(process(app))
     assert not list(tmp_path.rglob("*.md"))
-    app.click(review, "Создать всё")
+    app.click(review, "Сохранить статью" if requests else "Сохранить закладку")
     html = response('<article><h1>Проба</h1><p>Текст<img src="/image"></p></article>')
     assert len(download(app, lambda _: html)) == requests
     source = app.read()
@@ -371,7 +381,8 @@ def test_selected_download_mode_visible_before_confirmation(
 def test_private_standalone_reminder_disables_telegram_preview(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     app.message("/save_private", 1)
-    app.click(app.message(MESSAGE), "Только задача")
+    app.click(app.message(MESSAGE), "Только задача со ссылкой")
+    app.click(app.messages[-1], "Сохранить задачу со ссылкой")
     (signal,) = app.tick("2026-10-06T17:00Z")
     assert URL in signal.text and app.read()["private"]
     assert (
@@ -388,7 +399,7 @@ def test_long_comment_keeps_all_words_before_confirmation(tmp_path: Path) -> Non
         len(part.text) <= 4096 for part in app.messages
     )
     assert comment in "".join(part.text for part in app.messages)
-    app.click(app.messages[-1], "Только материал")
+    app.click(app.messages[-1], "Сохранить статью")
     download(app, lambda _: PAGE)
     assert comment in str(app.read()["body"])
 
@@ -412,9 +423,9 @@ def test_closed_task_folder_makes_entire_plan_private(tmp_path: Path) -> None:
     folder = tmp_path / "04 Задачи"
     folder.mkdir()
     (folder / ".private").touch()
-    plan = app.message(MESSAGE)
+    plan = linked_plan(app)
     assert "🔒" in plan.text and "без загрузки" in plan.text
-    app.click(plan, "Создать всё")
+    app.click(plan, "Сохранить закладку и задачу")
     assert not download(app, lambda _: PAGE)
     assert len(list(tmp_path.rglob("*.md"))) == 2 and all(
         read(p)["private"] for p in tmp_path.rglob("*.md")

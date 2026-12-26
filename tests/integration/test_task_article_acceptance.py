@@ -9,7 +9,7 @@ import pytest
 from tests.integration.article_site import download, process, response
 from tests.integration.scenario import Scenario
 from tests.integration.test_task_article_images import IMAGES, PNG, picture, sample
-from tests.integration.test_task_article_plans import URL, read
+from tests.integration.test_task_article_plans import URL, linked_plan, read
 from tests.integration.test_task_privacy import Recognizer
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -142,10 +142,12 @@ def test_no_dns_preview_or_ai_for_unconfirmed_and_private_inputs(
         app.message("/private_on", 4)
         private = app.message(MESSAGE, 5)
         assert "🔒" in private.text and URL in private.text
-        app.click(private, "Текст и изображения")
+        app.click(private, "Статья с комментарием")
+        app.click(app.messages[-1], "Изменить план")
+        app.click(app.messages[-1], "Текст и изображения")
         review = app.messages[-1]
         assert not asyncio.run(process(app))
-        app.click(review, "Создать всё")
+        app.click(review, "Сохранить статью и задачу")
         (tmp_path / ".private").touch()
         assert asyncio.run(process(app))
         assert all(read(p)["private"] for p in tmp_path.rglob("*.md"))
@@ -169,7 +171,7 @@ def test_failed_download_and_retry_keep_diagnostics_clean(
     app = Scenario(tmp_path, fast=fast)
     url = "http://source.test/privatemarker?key=querymarker#fragmentmarker"
     message = f"{url}\nМоя мысль — commentmarker\nПрочитать завтра вечером"
-    app.click(app.message(message), "Создать всё")
+    app.click(linked_plan(app, message), "Сохранить статью и задачу")
     assert (
         len(download(app, lambda _: b"not-an-http-response secretmarker\r\n\r\n")) == 1
     )
@@ -316,10 +318,10 @@ def test_source_result_does_not_change_task_delivery(
     from unittest.mock import patch
 
     from tests.integration.article_site import site
-    from tests.integration.test_task_article_plans import COMMENT, MESSAGE
+    from tests.integration.test_task_article_plans import COMMENT
 
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Создать всё")
+    app.click(linked_plan(app), "Сохранить статью и задачу")
     elapsed = 0.0
 
     def serve(request: str) -> bytes:
@@ -361,7 +363,9 @@ def test_colliding_titles_keep_each_task_link_unambiguous(tmp_path: Path) -> Non
     urls = set()
     for number, title in enumerate(("Опыт", "Опыт", "ОПЫТ", "Опыт:*?|#"), 1):
         url = f"http://example.test/article/{number}"
-        app.click(app.message(f"{url}\nПрочитать завтра", number), "Создать всё")
+        app.click(
+            app.message(f"{url}\nПрочитать завтра", number), "Сохранить статью и задачу"
+        )
         page = response(f"<article><h1>{title}</h1><p>Образец {number}</p></article>")
 
         def serve(request: str, data: bytes = page) -> bytes:
