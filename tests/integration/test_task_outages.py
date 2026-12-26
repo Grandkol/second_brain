@@ -98,7 +98,7 @@ def test_private_reminder_failure_keeps_diagnostics_safe(
     app.message("/task Завтра в 08:00 reminder-marker")
     assert app.read()["private"] is True
     (card,) = app.tick("2026-10-06T05:00Z")
-    app.click(card, "Отложить на час")
+    app.click(card, "Напомнить через час")
     app.failure = "lost"
     (attempt,) = app.tick("2026-10-06T06:00Z")
     assert "reminder-marker" in attempt.text
@@ -120,7 +120,7 @@ def test_rejection_waits_and_rechecks(tmp_path: Path) -> None:
     assert not app.tick("2026-10-06T05:01Z")
     (retry,) = app.tick("2026-10-06T05:01:30Z", workers=2)
     assert "Архив" in retry.text and "Офис" not in retry.text
-    assert "Задача активна" in retry.text
+    assert "🔔" in retry.text
     assert not app.tick("2026-10-06T05:05Z")
 
 
@@ -146,7 +146,7 @@ def test_unconfirmed_signal_needs_explicit_retry(tmp_path: Path, failure: str) -
     app.click(summary, "Повторить")
     app.click(summary, "Повторить", query="duplicate")
     (retry,) = app.tick("2026-10-06T05:04Z", workers=2)
-    assert "Задача активна" in retry.text and "Архив" in retry.text
+    assert "🔔" in retry.text and "Архив" in retry.text
     app.restart()
     assert not app.tick("2026-10-06T05:05Z")
 
@@ -184,9 +184,9 @@ def test_rebuild_series_and_exception_with_journal(tmp_path: Path) -> None:
     app.now = app.sent = datetime.fromisoformat("2026-10-05T08:00+03:00")
     card = app.message("/task Каждый понедельник в 09:00 Архив")
     app.click(card, "Накопить все")
-    app.click(app.messages[-1], "На завтра")
+    app.reschedule(app.messages[-1], "На завтра")
     (normal,) = app.tick("2026-10-06T06:00Z")
-    app.click(normal, "Отложить на час")
+    app.click(normal, "Напомнить через час")
     app.message("/settings 10:00 UTC", 3)
     app.click(app.message("/task Завтра в 10:00 Закрыт", 4), "Выполнено")
     with psycopg.connect(DB) as db:
@@ -199,11 +199,11 @@ def test_rebuild_series_and_exception_with_journal(tmp_path: Path) -> None:
     today = app.message("/today").text
     assert today.count("Архив") == 1 and "Закрыт" not in today
     (repeat,) = app.tick("2026-10-06T07:00Z", workers=2)
-    assert "Архив" in repeat.text and "06.10.2026" in repeat.text
-    app.click(repeat, "Выполнено")
+    assert "Архив" in repeat.text and "Повтор" in repeat.text
+    app.click(repeat, "Готово")
     app.restart()
     (next_item,) = app.tick("2026-10-12T06:00Z")
-    assert "Архив" in next_item.text and "12.10.2026" in next_item.text
+    assert "Архив" in next_item.text and "Сейчас · 06:00" in next_item.text
 
 
 @pytest.mark.parametrize("fresh", [True, False], ids=["database", "journal"])
@@ -255,7 +255,7 @@ def test_rebuild_keeps_link_and_manual_digest(tmp_path: Path) -> None:
     listing = app.message("/today").text
     assert listing.count("Прочитать") == 1 and "Моя запись" not in listing
     (normal,) = app.tick("2026-10-06T12:00Z")
-    app.click(normal, "Выполнено")
+    app.click(normal, "Готово")
     assert source.read_bytes() == original
     assert properties(task)["source_id"] == properties(source)["id"]
     assert properties(task)["source_link"] == f"[[Inbox/{source.stem}]]"
@@ -393,24 +393,33 @@ def test_summary_continuation_keeps_full_membership_and_matching_actions(
     assert app.messages[-1] == first
     app.click(first, "Далее")
     second = app.messages[-1]
-    result = first.text + second.text
+    pages = [first, second]
+    while isinstance(pages[-1].reply_markup, InlineKeyboardMarkup) and any(
+        b.text == "Далее" for row in pages[-1].reply_markup.inline_keyboard for b in row
+    ):
+        assert len(pages) < 25
+        app.click(pages[-1], "Далее")
+        pages.append(app.messages[-1])
+    result = "".join(page.text for page in pages)
     for num in range(25):
         assert result.count(f"Сигнал{num:02d}") == 1
     assert "/open_" not in result and len(second.text) <= 4096
     commands = set()
-    for page in [first, second]:
+    for page in pages:
         assert isinstance(page.reply_markup, InlineKeyboardMarkup)
         for row in page.reply_markup.inline_keyboard:
             for button in row:
-                if button.text.startswith("Открыть "):
-                    assert button.callback_data and button.callback_data.startswith(
-                        "/open_"
-                    )
+                assert not button.text.startswith("Открыть ")
+                if "Сигнал" in button.text:
+                    assert button.callback_data and "/open_" in button.callback_data
                     commands.add(button.callback_data)
+    for page in reversed(pages[:-1]):
+        app.click(app.messages[-1], "Назад")
+        assert app.messages[-1].text == page.text
     assert len(commands) == 25
     assert not app.tick(tick)
     if kind == "unknown":
-        for page in [first, second]:
+        for page in pages:
             assert isinstance(page.reply_markup, InlineKeyboardMarkup)
             for row in page.reply_markup.inline_keyboard:
                 for button in row:

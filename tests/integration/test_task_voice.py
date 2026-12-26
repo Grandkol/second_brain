@@ -57,7 +57,7 @@ def test_owner_voice_and_text_have_same_schedule(tmp_path: Path) -> None:
         assert "2026-10-06T21:00" in text and "Europe/Moscow" in text
     assert (
         sum(
-            phrase in msg.text and "Сводка" not in msg.text
+            msg.text.startswith("🔔 Сейчас · 21:00") and "позвонить" in msg.text
             for msg in app.tick("2026-10-06T18:00+00:00")
         )
         == 2

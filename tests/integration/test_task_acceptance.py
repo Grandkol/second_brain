@@ -7,7 +7,7 @@ import pytest
 from ruamel.yaml import YAML
 
 from tests.disk import fail_directory_sync
-from tests.integration.scenario import DB, Scenario
+from tests.integration.scenario import DB, Scenario, visible
 from tests.integration.test_task_conflicts import dispute
 from tests.integration.test_task_natural_dates import december
 from tests.integration.test_task_obsidian import proof
@@ -111,7 +111,7 @@ reminders: [due, "2026-12-20T08:00:00+00:00"]
     app.message("/settings напоминания встреча за 30 минут", 7)
     rebuild_index(app)
     assert not app.tick("2026-12-19T13:02Z")
-    assert "20.12.2026 20:00" in app.message("/week", 8).text
+    assert "20.12.2026 20:00" in visible(app.message("/week", 8))
     for hour in ("14:00", "17:00", "22:00"):
         assert not app.tick(f"2026-12-19T{hour}Z")
     assert not app.tick("2026-12-20T06:00Z")
@@ -123,7 +123,7 @@ reminders: [due, "2026-12-20T08:00:00+00:00"]
     assert "Встреча" in due.text
     assert not app.tick("2026-12-20T18:00Z")
     (resumed,) = app.tick("2026-12-20T22:00Z")
-    assert "Читать" in resumed.text and "21.12.2026 01:00" in resumed.text
+    assert "Читать" in resumed.text and "Сейчас · 01:00" in resumed.text
     assert imported.read_bytes() == legacy.read_bytes()
     assert server.read_bytes() == copy.read_bytes()
 

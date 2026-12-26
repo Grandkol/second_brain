@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
@@ -114,15 +115,22 @@ class Schedule:
             signals.setdefault(self.snoozed_until, "snooze")
         return sorted(signals.items())
 
-    def describe(self, at: datetime | None = None, *, active: bool = True) -> str:
-        zone = ZoneInfo(self.zone)
-        suffix = "" if self.zone == DEFAULT_ZONE else f" · {self.zone}"
+    def describe(
+        self,
+        at: datetime | None = None,
+        *,
+        active: bool = True,
+        display_zone: str | None = None,
+    ) -> str:
+        zone = ZoneInfo(display_zone or self.zone)
+        suffix = "" if display_zone or self.zone == DEFAULT_ZONE else f" · {self.zone}"
         if isinstance(self.due, datetime):
-            hour = self.due.strftime("%H:%M:%S" if self.due.second else "%H:%M")
+            due = self.due.astimezone(zone)
+            hour = due.strftime("%H:%M:%S" if due.second else "%H:%M")
             label = (
-                f"Событие · {self.event_label()}{suffix}"
+                f"Событие · {self.event_label(zone)}{suffix}"
                 if self.event_end
-                else f"Срок · {self.due:%d.%m.%Y} {hour}{suffix}"
+                else f"Срок · {due:%d.%m.%Y} {hour}{suffix}"
             )
         elif self.due:
             label = f"Срок · {self.due:%d.%m.%Y}"
@@ -231,7 +239,9 @@ class Task:
     def version(self) -> str:
         return sha256(self.raw).hexdigest()
 
-    def card(self, at: datetime | None = None) -> str:
+    def card(
+        self, at: datetime | None = None, *, zone: str | None = None, feedback: str = ""
+    ) -> str:
         state = {
             "active": "активна",
             "completed": "выполнена",
@@ -239,8 +249,63 @@ class Task:
             "skipped": "пропущена",
             "paused": "на паузе",
         }[self.status]
-        details = self.schedule.describe(at, active=self.status == "active")
-        return f"Задача {state}\n\n{self.text[:3500]}\n\n{details}{series_hint(self.properties, self.schedule.due)}"
+        details = self.schedule.describe(
+            at, active=self.status == "active", display_zone=zone
+        )
+        details += series_hint(self.properties, self.schedule.due)
+        private = "\n🔒 Приватная задача" if self.properties.get("private") else ""
+        prefix = feedback + "\n\n" if feedback else ""
+        if self.status == "active":
+            prefix += "📅 "
+            title = task_title(self, first_line=True)
+            original, _, body = self.text.strip().partition("\n")
+            if original != title and re.search(
+                r"[,;]\s*напомни(?:ть)?\s+", original, flags=re.IGNORECASE
+            ):
+                body = f"Исходный текст\n{self.text.strip()}"
+        else:
+            prefix += f"Задача {state}\n\n"
+            title, body = self.text, ""
+        # Reserve space for the result, schedule and privacy before the title.
+        budget = 8192 - len((prefix + "\n\n" + private).encode("utf-16-le"))
+        details = fit(details, budget - 2)
+        title = fit(title, budget - len(details.encode("utf-16-le")))
+        card = f"{prefix}{title}\n\n{details}{private}"
+        if body:
+            card += fit("\n\n" + body, 8192 - len(card.encode("utf-16-le")))
+        return card
+
+
+def fit(value: str, budget: int) -> str:
+    raw = value.encode("utf-16-le")
+    if len(raw) <= budget:
+        return value
+    if budget < 2:
+        return ""
+    return raw[: budget - 2].decode("utf-16-le", errors="ignore") + "…"
+
+
+def task_title(task: Task, *, first_line: bool = False) -> str:
+    text = task.text.strip().partition("\n")[0] if first_line else task.text
+    text = " ".join(text.split())
+    if not task.schedule.due:
+        return text
+    # Keep the original wording in the document and in the full card.
+    name = re.split(r"[,;]\s*напомни(?:ть)?\s+", text, maxsplit=1, flags=re.IGNORECASE)[
+        0
+    ]
+    day = r"(?:сегодня|завтра|послезавтра|\d{4}-\d{2}-\d{2})"
+    hour = r"(?:(?:в\s+)?\d{1,2}:\d{2}|в\s+\d{1,2}(?=\s|$))"
+    if task.schedule.event_end:
+        hour = r"с\s+\d{1,2}(?::\d{2})?\s+до\s+\d{1,2}(?::\d{2})?"
+    if not isinstance(task.schedule.due, datetime):
+        return (
+            re.sub(rf"^{day}\s+|\s+{day}$", "", name, flags=re.IGNORECASE).strip()
+            or text
+        )
+    when = rf"(?:{day}(?:\s+{hour})?|{hour})"
+    name = re.sub(rf"^{when}\s+|\s+{when}$", "", name, flags=re.IGNORECASE)
+    return name.strip() or text
 
 
 class InvalidTask(ValueError):

@@ -7,7 +7,7 @@ import pytest
 from tests.integration.article_site import download, response
 from tests.integration.scenario import Scenario
 from tests.integration.test_task_article_images import HTTP, illustrated
-from tests.integration.test_task_article_plans import MESSAGE, answer, read
+from tests.integration.test_task_article_plans import MESSAGE, answer, linked_plan, read
 from tests.integration.test_task_article_recovery import stop_after
 from tests.test_capture import incoming
 
@@ -48,15 +48,16 @@ def test_standalone_rechecks_origin_after_restart(
             text=MESSAGE, date=app.sent, reply_to_message=incoming(message_id=1).message
         )
     )
+    app.click(app.messages[-1], "Только задача со ссылкой")
     if published:
         with stop_after("Задача "):
-            app.click(app.messages[-1], "Только задача")
+            app.click(app.messages[-1], "Сохранить задачу со ссылкой")
     else:
         with (
             patch("os.link", side_effect=asyncio.CancelledError),
             pytest.raises(asyncio.CancelledError),
         ):
-            app.click(app.messages[-1], "Только задача")
+            app.click(app.messages[-1], "Сохранить задачу со ссылкой")
     source.write_text(source.read_text().replace("---\n", "---\nprivate: true\n", 1))
     app.restart()
     (task,) = (tmp_path / "04 Задачи").glob("*.md")
@@ -75,7 +76,7 @@ def test_task_receipt_retried_with_series_choices(tmp_path: Path) -> None:
         patch.object(app, "exchange", side_effect=[True, asyncio.CancelledError]),
         pytest.raises(asyncio.CancelledError),
     ):
-        app.click(plan, "Только задача")
+        app.click(plan, "Сохранить задачу со ссылкой")
     (task,) = (tmp_path / "04 Задачи").glob("*.md")
     saved = task.stat().st_ino, task.read_bytes()
     app.restart()
@@ -122,21 +123,21 @@ def test_repeat_button_reports_only_current_decision(tmp_path: Path) -> None:
 
     app = Chat(tmp_path)
     draft = app.message(f"{HTTP}\nПрочитать завтра")
-    app.click(draft, "Создать всё")
-    app.click(draft, "Только задача")
+    app.click(draft, "Сохранить статью и задачу")
+    app.click(draft, "Сохранить задачу со ссылкой")
     assert app.status is None
-    app.click(draft, "Создать всё")
+    app.click(draft, "Сохранить статью и задачу")
     assert app.status == "Ссылка принята"
     download(app, illustrated)
     app.restart()
-    app.click(draft, "Создать всё")
+    app.click(draft, "Сохранить статью и задачу")
     assert "Статья сохранена" in (app.status or "")
     assert len(list(tmp_path.rglob("*.md"))) == 2 and len(app.messages) == 3
 
 
 def test_due_edit_ignores_url_numbers(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(MESSAGE), "Изменить")
+    app.click(linked_plan(app), "Изменить план")
     app.click(app.messages[-1], "Срок")
     app.sent = app.now
     url = f"{HTTP}/2026-12-28#20:00"
@@ -153,7 +154,7 @@ def test_separate_task_sentences_require_choice(tmp_path: Path, editing: bool) -
     app = Scenario(tmp_path)
     tasks = "Прочитать. Обсудить завтра"
     if editing:
-        app.click(app.message(MESSAGE), "Изменить")
+        app.click(linked_plan(app), "Изменить план")
         app.click(app.messages[-1], "Поручение")
         answer(app, tasks, 3)
         assert "Пришлите одно поручение" in app.messages[-1].text
@@ -215,9 +216,10 @@ def test_alias_disambiguates_task_and_note_links(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     (tmp_path / "тема.md").write_text("Другая запись")
     app.click(
-        app.message(f"{HTTP}\nМысль про текст\nПрочитать завтра"), "Отдельная заметка"
+        app.message(f"{HTTP}\nМысль про текст\nПрочитать завтра"),
+        "Статья и отдельная заметка",
     )
-    app.click(app.messages[-1], "Создать всё")
+    app.click(app.messages[-1], "Сохранить статью, заметку и задачу")
     download(app, illustrated)
     for folder in ["01 Заметки", "04 Задачи"]:
         (target,) = (tmp_path / folder).glob("*.md")

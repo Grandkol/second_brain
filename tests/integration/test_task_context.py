@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.integration.scenario import visible
 from tests.integration.test_task_series import monday
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -48,7 +49,7 @@ def test_named_completion_asks_which_and_closes_only_one(tmp_path: Path) -> None
     app.click(choice, "Выбрать 1")
     assert len(app.tick("2026-10-05T10:00Z")) == 1
     assert not app.tick("2026-10-05T11:00Z")
-    assert "даче" not in app.message("/tasks").text
+    assert "даче" not in visible(app.message("/tasks"))
 
 
 def test_additional_signal_survives_restart(tmp_path: Path) -> None:

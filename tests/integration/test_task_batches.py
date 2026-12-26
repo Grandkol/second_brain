@@ -9,6 +9,7 @@ from uuid import UUID
 import pytest
 from ruamel.yaml import YAML
 
+from tests.integration.scenario import visible
 from tests.integration.test_task_natural_dates import december
 from tests.integration.test_task_obsidian import proof
 from tests.integration.test_task_personal_time import answer
@@ -112,13 +113,13 @@ def test_confirm_preserves_original_and_delivers_independently(tmp_path: Path) -
     assert not app.tick("2026-12-20T06:59Z")
     first = [msg for msg in app.tick("2026-12-20T07:00Z") if "Сводка" not in msg.text]
     assert len(first) == 1 and "позвонить" in first[0].text
-    app.click(first[0], "Выполнено")
+    app.click(first[0], "Готово")
     assert not app.tick("2026-12-20T11:00Z")
     (second,) = app.tick("2026-12-20T13:30Z")
     assert "забрать посылку" in second.text
     (third,) = app.tick("2026-12-20T17:00Z")
     assert "купить продукты" in third.text
-    remaining = app.message("/tasks", 30).text
+    remaining = visible(app.message("/tasks", 30))
     assert "позвонить" not in remaining and "оплатить интернет" in remaining
 
 
@@ -177,7 +178,7 @@ def test_resume_unfinished_rows_after_obsidian_edit(
         if path != first:
             copyfile(path, peer / path.name)
     assert len(list(peer.glob("*.md"))) == 4
-    assert "в студию" in app.message("/tasks", 5).text
+    assert "в студию" in visible(app.message("/tasks", 5))
     (digest,) = app.tick("2026-12-20T07:00Z")
     assert "Сводка" in digest.text and "11:30" in digest.text
     for moment, text in [

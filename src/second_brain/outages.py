@@ -9,7 +9,6 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from second_brain.digests import daily_lines
 from second_brain.notifications import notify
 from second_brain.preferences import read_preferences
 from second_brain.reminders import Signal, current_task
@@ -18,6 +17,7 @@ from second_brain.task_conflicts import conflict_notice
 from second_brain.task_files import documents
 from second_brain.task_lists import active_tasks, telegram_entry, views
 from second_brain.task_versions import TaskSession
+from second_brain.task_views import daily_lines
 
 
 def record_restart(
@@ -185,7 +185,7 @@ def claim_summary(
             signal = Signal(*row[:-1])
             unknown = row[-1] in ("unknown", "reported_rejected")
             key = signal.task_id, signal.occurrence
-            command = ""
+            command = label = ""
             markup = None
             if signal.kind == "conflict":
                 notice = conflict_notice(
@@ -203,16 +203,16 @@ def claim_summary(
                 if not task or latest.get(task.id) != task.raw:
                     continue
                 item = telegram_entry(task, local)
-                entry, command = item.text, item.command
+                entry, command, label = item.text, item.command, item.label
             if unknown:
                 token = uuid4()
                 number = len(uncertain) + 1
-                label = "Повторить" if len(rows) == 1 else f"Повторить №{number}"
+                repeat_label = "Повторить" if len(rows) == 1 else f"Повторить №{number}"
                 repeat = InlineKeyboardMarkup(
                     inline_keyboard=[
                         [
                             InlineKeyboardButton(
-                                text=label, callback_data=f"retry:{token.hex}"
+                                text=repeat_label, callback_data=f"retry:{token.hex}"
                             )
                         ]
                     ]
@@ -223,13 +223,14 @@ def claim_summary(
                         repeat,
                         command,
                         "Доставка не подтверждена. При повторе возможен дубль.",
+                        label,
                     )
                 )
                 tokens[signal.id] = token
             else:
                 if key not in seen:
                     missed.append(
-                        Entry(entry, markup, command, "Пропущенные напоминания")
+                        Entry(entry, markup, command, "Пропущенные напоминания", label)
                     )
                 ids.append(signal.id)
             seen.add(key)

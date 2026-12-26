@@ -1,3 +1,4 @@
+from collections import Counter
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
@@ -12,6 +13,8 @@ class Entry(NamedTuple):
     markup: InlineKeyboardMarkup | None = None
     command: str = ""
     section: str = ""
+    label: str = ""
+    compact: bool = False
 
 
 def initialize_pages(db: Connection) -> None:
@@ -34,15 +37,17 @@ def read_page(database: str, bot_id: int, owner_id: int, token: UUID) -> Entry |
         )
 
 
-def split_pages(entries: list[Entry], limit: int = 3900) -> list[list[Entry]]:
+def split_pages(
+    entries: list[Entry], limit: int = 3900, *, max_buttons: int = 32
+) -> list[list[Entry]]:
     pages: list[list[Entry]] = [[]]
     size = buttons = 0
     for item in entries:
-        cost = len(item.text) + len(item.section) + 14
+        cost = len(item.text.encode("utf-16-le")) // 2 + len(item.section) + 14
         count = int(bool(item.command))
         if item.markup:
             count += sum(len(row) for row in item.markup.inline_keyboard)
-        if size and (size + cost > limit or buttons + count > 32):
+        if size and (size + cost > limit or buttons + count > max_buttons):
             pages.append([])
             size = buttons = 0
         pages[-1].append(item)
@@ -55,35 +60,47 @@ def render(
     entries: list[Entry],
     *,
     title: str = "",
-    following: UUID | None = None,
+    previous: str = "",
+    following: str = "",
     menu: bool = False,
+    route: str = "",
 ) -> Entry:
     blocks = [title] if title else []
     controls: list[list[InlineKeyboardButton]] = []
     links: list[InlineKeyboardButton] = []
     section = ""
-    for item in entries:
+    labels = [e.label if len(e.label) <= 37 else e.label[:36] + "…" for e in entries]
+    counts = Counter(labels)
+    compact = bool(route) and all(
+        e.compact and not e.section and len(e.label) <= 37 for e in entries
+    )
+    if compact:
+        blocks.append("Выберите дело, чтобы открыть его.")
+    for item, label in zip(entries, labels, strict=True):
         if item.section and item.section != section:
             section = item.section
             blocks.append(section)
         text = item.text
         if item.command:
-            number = len(links) + 1
-            text = f"{number} · {text}"
-            links.append(
-                InlineKeyboardButton(
-                    text=f"Открыть {number}", callback_data=item.command
-                )
-            )
-        blocks.append(text)
+            data = f"{route}:{item.command}" if route else item.command
+            if counts[label] > 1 or label in ("Меню", "Назад", "Далее", "Весь день"):
+                context = f"№{len(links) + 1} · "
+                label = context + label
+                text = context + text
+            links.append(InlineKeyboardButton(text=label, callback_data=data))
+        if not compact:
+            blocks.append(text)
         if item.markup:
             controls.extend(item.markup.inline_keyboard)
-    rows = [links[i : i + 3] for i in range(0, len(links), 3)]
+    rows = [[link] for link in links]
     rows.extend(controls)
-    if following:
-        rows.append(
-            [InlineKeyboardButton(text="Далее", callback_data=f"page:{following.hex}")]
-        )
+    navigation = [
+        InlineKeyboardButton(text=name, callback_data=data)
+        for name, data in [("Назад", previous), ("Далее", following)]
+        if data
+    ]
+    if navigation:
+        rows.append(navigation)
     if menu:
         rows.append([InlineKeyboardButton(text="Меню", callback_data="/menu")])
     return Entry(
@@ -94,21 +111,26 @@ def render(
 
 def paginate(db: Connection, owner: tuple[int, int], entries: list[Entry]) -> Entry:
     pages = split_pages(entries)
-    # Link backward so the first message can only point at committed pages.
-    following = None
-    for index in reversed(range(len(pages))):
+    # Missed deliveries are a fixed snapshot. Keep both directions after restart.
+    tokens = [uuid4() for _ in pages]
+    results = []
+    for index, entries_page in enumerate(pages):
         title = f"Сводка · {index + 1}/{len(pages)}" if len(pages) > 1 else ""
-        page = render(pages[index], title=title, following=following)
-        if not index:
-            return page
-        following = uuid4()
-        db.execute(
-            "INSERT INTO summary_pages VALUES (%s,%s,%s,%s,%s)",
-            (
-                following,
-                *owner,
-                page.text,
-                page.markup.model_dump_json() if page.markup else None,
-            ),
+        page = render(
+            entries_page,
+            title=title,
+            previous=f"page:{tokens[index - 1].hex}" if index else "",
+            following=f"page:{tokens[index + 1].hex}" if index + 1 < len(pages) else "",
         )
-    raise ValueError("Missing summary")
+        results.append(page)
+        if len(pages) > 1:
+            db.execute(
+                "INSERT INTO summary_pages VALUES (%s,%s,%s,%s,%s)",
+                (
+                    tokens[index],
+                    *owner,
+                    page.text,
+                    page.markup.model_dump_json() if page.markup else None,
+                ),
+            )
+    return results[0]

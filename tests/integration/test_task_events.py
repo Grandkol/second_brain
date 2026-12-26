@@ -4,7 +4,7 @@ from shutil import copyfile
 
 import pytest
 
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_batches import task_files
 from tests.test_capture import incoming
 
@@ -53,7 +53,7 @@ def test_countdown_in_both_digests(tmp_path: Path) -> None:
             assert daily.text.count("Крайний срок") == 1
             assert "встреча" in daily.text
     app.click(card, "Выполнено")
-    assert "отчёт" not in app.message("/tasks", 5).text
+    assert "отчёт" not in visible(app.message("/tasks", 5))
     assert "отчёт" not in digest.read_text()
 
 
@@ -81,7 +81,10 @@ def test_deadline_rules_can_be_changed_and_muted(tmp_path: Path) -> None:
     (empty,) = app.tick("2026-10-08T07:00Z")
     assert "Нет задач" in empty.text
     (due,) = app.tick("2026-10-09T07:00Z")
-    assert "диплом" in due.text and due.text.count("Срок сегодня") == 1
+    assert "диплом" not in due.text and due.text.count("Срок сегодня") == 1
+    app.click(due, "Весь день")
+    day = app.messages[-1].text
+    assert "диплом" in day and day.count("Срок сегодня") == 1
     assert len(app.tick("2026-10-09T11:00Z")) == 1
     assert not app.tick("2026-10-09T12:00Z")
 
@@ -124,6 +127,7 @@ def test_touching_events_and_overlap_choice(tmp_path: Path) -> None:
     adjacent = app.message("Завтра с 16:00 до 17:00 хор", 4)
     assert "пересеч" not in adjacent.text.lower()
     app.click(adjacent, "Отменить задачу")
+    app.click(app.messages[-1], "Подтвердить отмену")
     warning = app.message("Завтра 15:30–16:30 концерт", 5)
     assert "Пересечение · 30 мин" in warning.text
     for value in (
@@ -209,13 +213,13 @@ def test_moved_event_can_overlap(tmp_path: Path, editor: str) -> None:
         app.tick("2026-10-05T21:40Z")
         app.tick("2026-10-05T21:40:02Z")
     else:
-        app.click(card, "Выбрать дату")
+        app.reschedule(card, "Выбрать дату")
         app.feed(
             incoming(
                 text="в 15:30",
                 message_id=4,
                 date=app.now,
-                reply_to_message=incoming(message_id=103).message,
+                reply_to_message=incoming(message_id=100 + len(app.messages)).message,
             )
         )
         app.click(app.messages[-1], "Применить")
@@ -316,13 +320,13 @@ def test_move_to_deadline_with_explicit_warning(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     card = app.message("/task Подготовить доклад")
     identifier = app.read()["id"]
-    app.click(card, "Выбрать дату")
+    app.reschedule(card, "Выбрать дату")
     app.feed(
         incoming(
             text="к пятнице в 15, напомни за час",
             message_id=4,
             date=app.now,
-            reply_to_message=incoming(message_id=102).message,
+            reply_to_message=incoming(message_id=100 + len(app.messages)).message,
         )
     )
     preview = app.messages[-1]

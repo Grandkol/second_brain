@@ -34,7 +34,7 @@ def test_short_date_in_message(tmp_path: Path, command: str) -> None:
     assert "Задача сохранена" in card.text
     assert "28.12.2026 12:00" in card.text and "Напоминание" in card.text
     assert app.read()["body"] == text and app.read()["due"] == "2026-12-28T12:00"
-    app.click(card, "Выбрать дату")
+    app.reschedule(card, "Выбрать дату")
     assert "Ответьте" in app.messages[-1].text
 
 
@@ -216,14 +216,14 @@ def test_move_with_natural_date(tmp_path: Path, text: str, due: str, tick: str) 
     saved = app.read()
     app.message("/settings 20:00", 4)
     app.now = datetime.fromisoformat("2026-12-28T10:50+03:00")
-    app.click(card, "Выбрать дату")
+    app.reschedule(card, "Выбрать дату")
     app.now = datetime.fromisoformat("2026-12-28T11:15+03:00")
     app.feed(
         incoming(
             text=text,
             message_id=3,
             date=datetime.fromisoformat("2026-12-28T11:00:18+03:00"),
-            reply_to_message=incoming(message_id=103).message,
+            reply_to_message=incoming(message_id=100 + len(app.messages)).message,
         )
     )
     app.restart()

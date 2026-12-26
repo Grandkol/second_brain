@@ -65,7 +65,7 @@ def test_after_completion_keeps_one_open_across_crash_and_sync(tmp_path: Path) -
     assert active.count("Читать") == 1 and "14.10.2026 11:30" in active
     app.restart()
     (signal,) = app.tick("2026-10-14T08:30Z", workers=2)
-    assert "14.10.2026 11:30" in signal.text
+    assert "Сейчас · 11:30" in signal.text
 
 
 @pytest.mark.parametrize(
@@ -82,7 +82,7 @@ def test_until_done_is_one_task(tmp_path: Path, button: str) -> None:
     app.restart()
     (second,) = app.tick("2026-10-06T06:00Z", workers=2)
     assert app.message("/overdue").text.count("Напоминай") == 1
-    app.click(second, button)
+    app.close_from_alarm(second, button)
     app.restart()
     assert "Напоминай" not in app.message("/tasks").text
     assert not app.tick("2026-10-07T06:00Z")
@@ -106,14 +106,15 @@ def test_skip_instance_is_confirmed_once_and_does_not_shift_dates(
     app.restart()
     app.click(confirm, "Пропустить экземпляр")
     app.click(confirm, "Пропустить экземпляр")
-    app.click(first, "На завтра")
+    app.click(first, "Перенести срок")
     assert app.read()["exceptions"] == [
         "2026-10-05T09:00 skipped 2026-10-05T05:00:00+00:00"
     ]
     assert not app.tick("2026-10-05T06:00Z")
     assert "06.10.2026 09:00" in app.message("/week").text
     (signal,) = app.tick("2026-10-06T06:00Z")
-    assert "05.10.2026" in signal.text and "пропущен" in signal.text
+    app.click(signal, "Открыть задачу")
+    assert "05.10.2026" in app.messages[-1].text and "пропущен" in app.messages[-1].text
 
 
 @pytest.mark.parametrize(
@@ -140,7 +141,9 @@ def test_pause_excludes_dates_and_advance_signals(
     app.tick("2026-10-06T06:00Z")
     for day in (7, 8, 9):
         assert not app.tick(f"2026-10-{day:02d}T06:00Z")
-        assert "Читать" not in app.message("/today").text
+        today = app.message("/today").text
+        assert today.count("Читать") == debts
+        assert " · 0" in today.splitlines()[0]
     assert app.message("/overdue").text.count("Читать") == debts
     app.restart()
     due = app.tick("2026-10-10T06:00Z")
@@ -206,7 +209,7 @@ def test_hourly_rule_change_preserves_anchor_and_limit(tmp_path: Path) -> None:
     assert "06.10.2026 09:00" not in week
     app.now = datetime.fromisoformat("2026-10-12T01:00+03:00")
     last = app.open_task(app.message("/today"))
-    app.click(last, "На завтра")
+    app.reschedule(last, "На завтра")
     assert "границ" in app.messages[-1].text
     assert "13.10.2026" not in app.message("/week").text
 
@@ -248,5 +251,5 @@ def test_ordinary_task_keeps_unrelated_pause_metadata(tmp_path: Path) -> None:
     app.tick("2026-10-05T05:10Z")
     app.tick("2026-10-05T05:11Z")
     (signal,) = app.tick("2026-10-05T06:00Z")
-    app.click(signal, "Выполнено")
+    app.click(signal, "Готово")
     assert app.read()["pauses"] == 3

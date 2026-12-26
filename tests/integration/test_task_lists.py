@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.test_capture import OWNER, incoming
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -37,14 +37,14 @@ def test_local_lists_and_open_card(tmp_path: Path) -> None:
     app.now = app.now.replace(second=1)
     listing = app.message("/today")
     today = listing.text
-    assert "Звонок" in today and "Письмо" in today and "Долг" not in today
+    assert "Звонок" in today and "Письмо" in today and "Долг" in today
     card = app.open_task(listing, 2).text
-    assert "активна" in card and "Звонок" in card
+    assert "📅 Звонок" in card and "Срок · 06.10.2026 00:01" in card
     week = app.message("/week").text
     assert "Обед" in week and "Рейс" not in week and "Долг" not in week
     overdue = app.message("/overdue").text
     assert "Долг" in overdue and "Звонок" in overdue and "Письмо" not in overdue
-    assert "Чтение" in app.message("/undated").text and "Чтение" not in overdue
+    assert "Чтение" in visible(app.message("/undated")) and "Чтение" not in overdue
     active = app.message("/tasks").text
     assert all(active.count(word) == 1 for word in ("Рейс", "Долг", "Звонок", "Чтение"))
     assert "Закрыта" not in active and "Отменена" not in active
@@ -79,7 +79,7 @@ def test_settings_follow_owner_across_restart_and_keep_original_deadlines(
         and "Письмо" in today
         and "Чтение" not in today
     )
-    assert "07.10.2026\nЗавтра Чтение" in app.message("/week").text
+    assert "07.10.2026 · Чтение" in visible(app.message("/week"))
     (card,) = app.tick("2026-10-06T12:00Z")
     assert "Звонок" in card.text
 

@@ -11,7 +11,7 @@ import pytest
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.methods import SendMessage
-from aiogram.types import User
+from aiogram.types import InlineKeyboardMarkup, User
 
 from second_brain.bot import create_dispatcher, main
 from tests.test_capture import (
@@ -50,18 +50,26 @@ async def deliver(
     assert isinstance(reply, SendMessage)
     assert reply.chat_id == owner
     assert "secret-marker" not in reply.text
-    return reply.text
+    assert reply.text == "✅ Заметка сохранена"
+    assert isinstance(reply.reply_markup, InlineKeyboardMarkup)
+    (action,) = [
+        button.callback_data
+        for row in reply.reply_markup.inline_keyboard
+        for button in row
+        if button.text == "Открыть заметку"
+    ]
+    assert action
+    return action
 
 
 def test_redelivery_keeps_one_original_file(tmp_path: Path) -> None:
     first = asyncio.run(deliver(tmp_path, 101))
     (note,) = tmp_path.rglob("*.md")
-    assert first == f"Заметка сохранена на сервере\n{note.name}"
     original = assert_saved_note(note, TEXT)
     repeat = asyncio.run(deliver(tmp_path, 101, update_id=2))
     assert list(tmp_path.rglob("*.md")) == [note]
     assert note.read_bytes() == original
-    assert note.stem[-36:] in repeat
+    assert repeat == first
 
 
 def test_two_handlers_create_one_note(tmp_path: Path) -> None:
@@ -73,8 +81,7 @@ def test_two_handlers_create_one_note(tmp_path: Path) -> None:
     replies = asyncio.run(concurrent_delivery())
     (note,) = tmp_path.rglob("*.md")
     assert_saved_note(note, TEXT)
-    assert f"Заметка сохранена на сервере\n{note.name}" in replies
-    assert all(note.stem[-36:] in reply for reply in replies)
+    assert replies[0] == replies[1]
 
 
 def redeliver(vault: Path, message_id: int) -> str:
@@ -83,14 +90,14 @@ def redeliver(vault: Path, message_id: int) -> str:
 
 def test_equal_messages_survive_process_restart(tmp_path: Path) -> None:
     ids = (103, 104)
-    for message_id in ids:
-        redeliver(tmp_path, message_id)
+    actions = [redeliver(tmp_path, message_id) for message_id in ids]
+    assert len(set(actions)) == 2
     notes = {note: assert_saved_note(note, TEXT) for note in tmp_path.rglob("*.md")}
     assert len(notes) == len(set(notes.values())) == 2
     with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as process:
         replies = [process.submit(redeliver, tmp_path, mid).result() for mid in ids]
     assert {note: note.read_bytes() for note in tmp_path.rglob("*.md")} == notes
-    assert all(any(note.stem[-36:] in reply for reply in replies) for note in notes)
+    assert replies == actions
 
 
 def test_same_message_id_is_scoped_to_bot_and_chat(tmp_path: Path) -> None:
@@ -101,15 +108,14 @@ def test_same_message_id_is_scoped_to_bot_and_chat(tmp_path: Path) -> None:
 
 
 def test_repeats_respect_owner_changes(tmp_path: Path) -> None:
-    redeliver(tmp_path, 106)
+    action = redeliver(tmp_path, 106)
     (note,) = tmp_path.rglob("*.md")
     original_name = note.name
-    note_id = note.stem[-36:]
     edited = note.read_bytes().replace(TEXT.encode(), b"Edited")
 
     def verify(expected: dict[Path, bytes]) -> None:
         reply = redeliver(tmp_path, 106)
-        assert note_id in reply
+        assert reply == action
         assert original_name not in reply
         assert {file: file.read_bytes() for file in tmp_path.rglob("*.md")} == expected
 
@@ -195,4 +201,4 @@ def test_concurrent_retry_completes_interrupted_publication(tmp_path: Path) -> N
     assert os.path.samestat(note.stat(), published[0])
     assert_saved_note(note, TEXT)
     assert sum(isinstance(item, asyncio.CancelledError) for item in results) == 1
-    assert f"Заметка сохранена на сервере\n{note.name}" in results
+    assert sum(isinstance(item, str) for item in results) == 1

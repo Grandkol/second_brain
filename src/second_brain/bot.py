@@ -58,6 +58,9 @@ from second_brain.delivery import (
 from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
 from second_brain.event_choices import EventNotice, MovedEvent, event_notices
+from second_brain.note_chat import SAVED, show_note
+from second_brain.note_reminders import pending_reminders
+from second_brain.notes import note_buttons
 from second_brain.notifications import heading
 from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
@@ -66,12 +69,14 @@ from second_brain.recognition import Fast
 from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
 from second_brain.series import series_hint
-from second_brain.summary_pages import read_page
+from second_brain.summary_pages import Entry, read_page
 from second_brain.task_actions import (
     DatePrompt,
+    OpenedTask,
     apply_action,
     card_buttons,
     pending_actions,
+    prompt_route,
     remember_prompt,
 )
 from second_brain.task_batches import BatchReceipt
@@ -82,17 +87,18 @@ from second_brain.task_lists import (
     VIEWS,
     active_tasks,
     open_command,
-    telegram_list,
     views,
 )
 from second_brain.task_sync import synchronize
 from second_brain.task_versions import TaskSession, confirm_common
+from second_brain.task_views import NAV, display, list_page, return_to
 from second_brain.tasks import (
     DEFAULT_ZONE,
     Clock,
     InvalidTask,
     read_task,
     schedule,
+    task_title,
     utc_now,
 )
 from second_brain.telegram_menu import PROMPTS, menu, prompted_kind, register_commands
@@ -166,6 +172,18 @@ def create_dispatcher(
             or message.sender_chat is not None
         ):
             return
+        if database and message.reply_to_message:
+            try:
+                if await show_note(
+                    bot,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    message,
+                    clock(),
+                    zone,
+                ):
+                    return
+            except psycopg.Error:
+                await registration_failed(bot)
         if (
             database
             and speech
@@ -280,6 +298,7 @@ def create_dispatcher(
                 if await handle_action(
                     bot,
                     message.reply_to_message.message_id,
+                    source=message.reply_to_message,
                     text=text,
                     sent=message.date,
                 ):
@@ -437,50 +456,48 @@ def create_dispatcher(
             await warn_overlaps(bot, *result.events)
         return True
 
-    async def show_view(bot: Bot, text: str) -> None:
+    async def show_view(
+        bot: Bot,
+        text: str,
+        message: Message | None = None,
+        index: int = 0,
+        back: str = "",
+    ) -> None:
         assert database is not None
         current = await asyncio.to_thread(preferences, database, bot.id, owner_id, zone)
         local = clock().astimezone(ZoneInfo(current.zone))
         tasks = await asyncio.to_thread(active_tasks, vault, database, bot.id, owner_id)
-        if text in VIEWS:
-            lists = views(tasks, local)
-            warning = await asyncio.to_thread(
-                update_file, database, bot.id, owner_id, vault, lists, local
+        lists = views(tasks, local)
+        if text in VIEWS or text in ("morning", "without"):
+            warning = (
+                await asyncio.to_thread(
+                    update_file, database, bot.id, owner_id, vault, lists, local
+                )
+                if message is None
+                else ""
             )
-            title = VIEWS[text]
-            if text == "/today":
-                title += f" · {local:%d.%m.%Y}"
-            if warning:
-                title = f"{warning}\n\n{title}"
             status = await asyncio.to_thread(
                 delivery_status, database, bot.id, owner_id
             )
-            if status:
-                title = f"{status}\n\n{title}"
-            for page in telegram_list(
-                title, lists[text], local, today=text == "/today"
-            ):
-                await bot.send_message(
-                    owner_id,
-                    page.text,
-                    entities=heading(page.text),
-                    reply_markup=page.markup,
-                )
-        else:
-            task = next(
-                (t for t in views(tasks, local)["/tasks"] if open_command(t) == text),
-                None,
+            morning = datetime.combine(local.date(), current.digest_time, local.tzinfo)
+            page = list_page(
+                lists,
+                local,
+                text,
+                index,
+                "\n\n".join(filter(None, (status, warning))),
+                morning,
             )
+        else:
+            task = next((t for t in lists["/tasks"] if open_command(t) == text), None)
             if task:
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, task
                 )
-                card = task.card(local)
-                await bot.send_message(
-                    owner_id, card, entities=heading(card), reply_markup=markup
-                )
+                page = Entry(task.card(local, zone=current.zone), markup)
             else:
-                await bot.send_message(owner_id, "Активная задача не найдена.")
+                page = Entry("Активная задача не найдена.")
+        await display(bot, owner_id, page, message, back)
 
     async def listen(bot: Bot, request: int | UUID) -> None:
         assert database and speech
@@ -622,6 +639,21 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch(
+            "n:(remind|morning|evening|custom|confirm|abort|read[0-9]{0,9}|open[0-9]{0,9}|info[0-9]{0,9}|back|edit|save|cancel):[0-9a-f]{32}",
+            data,
+        ):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await show_note(
+                bot,
+                TaskSession(database, vault, bot.id, owner_id),
+                data,
+                clock(),
+                zone,
+                back=return_to(message) if data.startswith("n:read") else "",
+            )
+            return
         if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+", data):
             decision = await asyncio.to_thread(
                 choose_plan, database, vault, bot.id, owner_id, data, clock()
@@ -659,6 +691,17 @@ def create_dispatcher(
                 await query.answer()
             await handle_context(bot, message.message_id, message.date, callback=data)
             return
+        if match := NAV.fullmatch(data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await show_view(
+                bot,
+                match[3] or match[1],
+                message,
+                int(match[2]),
+                data.rsplit(":", 1)[0] if match[3] else "",
+            )
+            return
         if data in VIEWS or OPEN.fullmatch(data) or data in ("/menu", "/settings"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -691,11 +734,9 @@ def create_dispatcher(
                 read_page, database, bot.id, owner_id, token
             )
             if result:
-                await message.answer(
-                    result.text,
-                    entities=heading(result.text),
-                    reply_markup=result.markup,
-                )
+                await display(bot, owner_id, result, message)
+            else:
+                await show_view(bot, "/today", message)
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             return
@@ -712,6 +753,7 @@ def create_dispatcher(
                 token,
                 text="отключить" if prefix == "mute" else None,
                 cancel=prefix == "exit",
+                source=message,
                 day_index=int(prefix[4:]) if prefix.startswith("move") else None,
             )
             with suppress(TelegramAPIError, OSError):
@@ -747,6 +789,7 @@ def create_dispatcher(
         sent: datetime | None = None,
         day_index: int | None = None,
         cancel: bool = False,
+        source: Message | None = None,
     ) -> bool:
         assert database is not None
         now = clock()
@@ -764,35 +807,56 @@ def create_dispatcher(
             )
             if result is None:
                 return False
+            back = return_to(source)
+            target = source if back else None
+            if sent and not back:
+                # A reply can omit the original Telegram keyboard.
+                back = await asyncio.to_thread(
+                    prompt_route, TaskSession(database, vault, bot.id, owner_id), token
+                )
             if isinstance(result, EventNotice):
-                await bot.send_message(
-                    owner_id, result.text, reply_markup=result.markup
+                await display(
+                    bot, owner_id, Entry(result.text, result.markup), target, back
                 )
             elif isinstance(result, DatePrompt):
-                reply = await bot.send_message(
-                    owner_id, result.text, reply_markup=result.markup
+                # Free-form answers need a distinct prompt id for every proposal.
+                reply = await display(
+                    bot, owner_id, Entry(result.text, result.markup), back=back
                 )
                 await asyncio.to_thread(
                     remember_prompt,
                     database,
                     result.token,
                     reply.message_id,
+                    back,
                 )
             else:
+                opened = result if isinstance(result, OpenedTask) else None
                 cards = (
                     [result.task, result.peer]
                     if isinstance(result, MovedEvent)
-                    else [result]
+                    else [result.task if isinstance(result, OpenedTask) else result]
+                )
+                current = await asyncio.to_thread(
+                    preferences, database, bot.id, owner_id, zone
                 )
                 for task_card in cards:
                     if task_card:
                         markup = await asyncio.to_thread(
-                            card_buttons, database, bot.id, owner_id, task_card
+                            card_buttons,
+                            database,
+                            bot.id,
+                            owner_id,
+                            task_card,
+                            signal_id=opened.signal_id if opened else None,
                         )
-                        card = task_card.card(now)
-                        await bot.send_message(
-                            owner_id, card, entities=heading(card), reply_markup=markup
+                        card = task_card.card(
+                            None if opened else now,
+                            zone=current.zone,
+                            feedback=opened.feedback if opened else "",
                         )
+                        await display(bot, owner_id, Entry(card, markup), target, back)
+                        target = None
                 if isinstance(result, MovedEvent):
                     await warn_overlaps(bot, result.task.id)
         except psycopg.Error:
@@ -834,6 +898,12 @@ def create_dispatcher(
                 )
                 with suppress(TelegramAPIError, OSError):
                     await send_plan(bot, owner_id, database, result)
+            session = TaskSession(database, vault, bot.id, owner_id)
+            for identifier in await asyncio.to_thread(pending_reminders, session):
+                with suppress(TelegramAPIError, OSError):
+                    await show_note(
+                        bot, session, f"n:recover:{identifier.hex}", clock(), zone
+                    )
             for token in tokens:
                 await handle_action(bot, token)
             for message_id in ids:
@@ -896,8 +966,8 @@ def create_dispatcher(
         kind: DocumentKind, name: str, properties: dict[str, object]
     ) -> str:
         if kind == "task":
-            return f"Задача сохранена на сервере\n\n{schedule(properties).describe(clock())}{series_hint(properties)}\n\n{name}"
-        return f"Заметка сохранена на сервере\n{name}"
+            return f"✅ Задача сохранена\n\n{name[:280]}\n\n{schedule(properties).describe(clock())}{series_hint(properties)}"
+        return SAVED
 
     async def deliver(
         bot: Bot,
@@ -915,7 +985,14 @@ def create_dispatcher(
                 name = save_document(
                     vault, payload.created, payload.text, kind=payload.kind
                 )
-                await bot.send_message(owner_id, confirmation(payload.kind, name, {}))
+                await bot.send_message(
+                    owner_id,
+                    confirmation(
+                        payload.kind,
+                        payload.text if payload.kind == "task" else name,
+                        {},
+                    ),
+                )
                 return
 
             key = MessageKey(bot.id, owner_id, message_id)
@@ -1045,12 +1122,18 @@ def create_dispatcher(
                 await warn(bot, database, key, clock())
             return
         lock = "🔒 " if properties.get("private") else ""
+        if lock and kind == "task":
+            lock = "🔒 Приватная задача\n"
         if result is None:
-            label = "Задача" if kind == "task" else "Заметка"
-            answer = f"{label} уже была сохранена на сервере. UUID {document_id}"
+            answer = SAVED if kind == "note" else "Задача уже была сохранена."
             if source_id:
-                answer += f"\nЗаметка уже была сохранена на сервере. UUID {source_id}"
-            await bot.send_message(owner_id, lock + notice + answer)
+                answer += "\n" + SAVED
+            selected = document_id if kind == "note" else source_id
+            await bot.send_message(
+                owner_id,
+                lock + notice + answer,
+                reply_markup=note_buttons(selected) if selected else None,
+            )
         else:
             markup = None
             if kind == "task":
@@ -1060,9 +1143,14 @@ def create_dispatcher(
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, task
                 )
+                result = task_title(task, first_line=True)
             answer = confirmation(kind, result, properties)
             if source_name:
-                answer += "\n\n" + confirmation("note", source_name, {})
+                answer += "\n\n" + SAVED
+            if kind == "note":
+                markup = note_buttons(document_id)
+            elif source_id:
+                markup = note_buttons(source_id, markup)
             answer = lock + notice + answer
             await bot.send_message(
                 owner_id, answer, entities=heading(answer), reply_markup=markup

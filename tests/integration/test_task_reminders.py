@@ -5,7 +5,7 @@ from shutil import copyfile
 import pytest
 
 from tests.disk import fail_directory_sync
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.test_capture import incoming
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -15,7 +15,7 @@ def test_only_requested_advance_reminders(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     card = app.message("2026-10-06 в 15:00 встреча, напомни за два часа и за 15 минут")
     assert "06.10.2026 13:00" in card.text and "06.10.2026 14:45" in card.text
-    assert "встреча" in app.message("/today", 3).text
+    assert "встреча" in visible(app.message("/today", 3))
     app.restart()
     assert not app.tick("2026-10-06T09:59:59Z")
     assert len(app.tick("2026-10-06T10:00Z", workers=2)) == 1
@@ -140,8 +140,9 @@ def test_replace_then_disable_one_schedule(tmp_path: Path) -> None:
     assert app.read()["due"] == "2026-10-07T15:00"
     assert not app.tick("2026-10-06T12:00Z")
     (only,) = app.tick("2026-10-07T11:00Z", workers=2)
-    assert "14:45" in only.text
-    app.click(only, "Напоминания")
+    app.click(only, "Открыть задачу")
+    assert "14:45" in app.messages[-1].text
+    app.click(app.messages[-1], "Напоминания")
     app.click(app.messages[-1], "Отключить")
     assert "Без отдельного" in app.messages[-1].text
     app.restart()
@@ -168,13 +169,13 @@ def test_move_preserves_absolute_and_recalculates_advance(
         )
         copyfile(peer, path)
     else:
-        app.click(card, "Выбрать дату")
+        app.reschedule(card, "Выбрать дату")
         app.feed(
             incoming(
                 text="2026-10-07 17:00",
                 message_id=4,
                 date=app.now,
-                reply_to_message=incoming(message_id=102).message,
+                reply_to_message=incoming(message_id=100 + len(app.messages)).message,
             )
         )
         preview = app.messages[-1]
@@ -187,7 +188,8 @@ def test_move_preserves_absolute_and_recalculates_advance(
     assert not app.tick("2026-10-05T21:40:02Z")
     assert not app.tick("2026-10-05T22:29:59Z")
     (early,) = app.tick("2026-10-05T22:30Z")
-    assert "07.10.2026 16:00" in early.text
+    app.click(early, "Открыть задачу")
+    assert "07.10.2026 16:00" in app.messages[-1].text
     assert not app.tick("2026-10-06T11:00Z")
     assert not app.tick("2026-10-06T12:00Z")
     assert len(app.tick("2026-10-07T13:00Z", workers=2)) == 1
@@ -210,7 +212,7 @@ def test_snooze_merged_due_and_absolute_reminder(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     app.message("/task 2026-10-06 в 15:00 встреча, напомни в 15:00 и в срок")
     (only,) = app.tick("2026-10-06T12:00Z", workers=2)
-    app.click(only, "Отложить на час")
+    app.click(only, "Напомнить через час")
     app.restart()
     assert not app.tick("2026-10-06T12:00:10Z")
     assert len(app.tick("2026-10-06T13:00Z")) == 1

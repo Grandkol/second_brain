@@ -318,8 +318,8 @@ def test_unresolved_source_stays_local(tmp_path: Path) -> None:
     )
     app.tick("2026-10-06T01:00Z")
     app.tick("2026-10-06T01:01Z")
-    app.click(app.messages[0], "На завтра")
-    app.click(app.messages[-1], "На завтра")
+    app.click(app.messages[0], "Перенести срок")
+    app.reschedule(app.messages[-1], "На завтра")
     path.write_text(peer.read_text().replace("T15:00", "T14:00"))
     fast = Recognizer()
     app.fast = fast

@@ -5,7 +5,7 @@ from shutil import copyfile
 import pytest
 
 from tests.disk import fail_directory_sync
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_obsidian import copies, proof
 from tests.test_capture import OWNER, incoming
 
@@ -13,7 +13,7 @@ pytestmark = pytest.mark.usefixtures("database")
 
 
 def reschedule(app: Scenario, date: str) -> None:
-    app.click(app.messages[0], "Выбрать дату")
+    app.reschedule(app.messages[0], "Выбрать дату")
     app.feed(
         incoming(
             text=date,
@@ -100,7 +100,7 @@ def test_disputed_times_warn_once_before_explicit_later_choice(tmp_path: Path) -
         assert sha256(raw).hexdigest() in report
     assert not app.tick("2026-10-06T12:00Z")
     (card,) = app.tick("2026-10-06T13:00Z", workers=2)
-    assert "активна" in card.text and "16:00" in card.text
+    assert "Сейчас · 16:00" in card.text and "16:00" in card.text
     assert not app.tick("2026-10-06T13:01Z")
 
 
@@ -118,6 +118,8 @@ def test_closure_and_move_require_precise_choice(
     app, path, peer = copies(tmp_path)
     app.message(proof(peer), 3)
     app.click(app.messages[0], button)
+    if button == "Отменить задачу":
+        app.click(app.messages[-1], "Подтвердить отмену")
     peer.write_text(peer.read_text().replace("T15:00", "T16:00") + "\nНовые данные")
     copyfile(peer, path)
     app.restart()
@@ -138,7 +140,7 @@ def test_closure_and_move_require_precise_choice(
     else:
         assert app.read()["status"] == "active"
         (signal,) = app.tick("2026-10-06T13:00Z")
-        assert "активна" in signal.text
+        assert "Сейчас · 16:00" in signal.text
 
 
 @pytest.mark.parametrize("choice", ["Telegram", "Obsidian"])
@@ -157,7 +159,7 @@ def test_description_as_one_field_keeps_independent_user_properties(
     app.restart()
     app.tick("2026-10-06T01:00Z")
     app.click(app.messages[0], "Выполнено")
-    app.click(app.messages[-1], "На завтра")
+    app.reschedule(app.messages[-1], "На завтра")
     peer.write_text(
         peer.read_text().replace(
             "status: active", "tags: [метка]   # keep\npriority: низкая\nstatus: active"
@@ -283,7 +285,7 @@ def test_matching_edit_after_dispute_restores_schedule(tmp_path: Path) -> None:
     app.tick("2026-10-06T01:01Z")
     assert not app.tick("2026-10-06T01:02Z")
     app.click(prompt, "Оставить Obsidian")
-    assert "16:00" in app.message("/today").text
+    assert "16:00" in visible(app.message("/today"))
     assert not app.tick("2026-10-06T11:00Z")
     assert len(app.tick("2026-10-06T13:00Z")) == 1
 
@@ -301,7 +303,7 @@ def test_series_moves_merge_by_original_date(tmp_path: Path, same: bool) -> None
     peer = copyfile(path, tmp_path / "peer.md")
     app.message(proof(peer), 3)
     app.tick("2026-10-10T01:00Z")
-    app.click(app.open_task(app.message("/week", 4)), "Выбрать дату")
+    app.reschedule(app.open_task(app.message("/week", 4)), "Выбрать дату")
     app.feed(
         incoming(
             text="2026-10-12 16:00",

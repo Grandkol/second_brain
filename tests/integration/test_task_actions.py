@@ -37,6 +37,8 @@ def test_close_once_before_deadline(
     assert app.messages == [card] and app.read()["status"] == "active"
     app.now = datetime.fromisoformat("2026-10-06T14:59:59+03:00")
     app.click(card, button)
+    if button == "Отменить задачу":
+        app.click(app.messages[-1], "Подтвердить отмену")
     assert label in app.messages[-1].text
     saved = app.read()
     assert saved["status"] == state
@@ -55,16 +57,16 @@ def test_snooze_one_signal_from_click_until_completion(tmp_path: Path) -> None:
     app.message("/task Завтра в 15:00 проверить сервер, напомни в 14:30 и в срок")
     (card,) = app.tick("2026-10-06T11:30Z")
     app.now = datetime.fromisoformat("2026-10-06T11:35Z")
-    app.click(card, "Отложить на час")
+    app.click(card, "Напомнить через час")
     assert app.read()["snoozed_until"] == "2026-10-06T12:35:00+00:00"
     assert app.read()["due"] == "2026-10-06T15:00"
     app.restart()
     assert len(app.tick("2026-10-06T12:00Z")) == 1
-    app.click(card, "Отложить на час", query="retry")
+    app.click(card, "Напомнить через час", query="retry")
     assert not app.tick("2026-10-06T12:34:59Z")
     (again,) = app.tick("2026-10-06T12:35Z")
     assert "15:00" in again.text
-    app.click(again, "Отложить на час")
+    app.click(again, "Напомнить через час")
     assert app.read()["due"] == "2026-10-06T15:00"
     app.click(app.messages[-1], "Выполнено")
     assert not app.read().get("snoozed_until")
@@ -82,11 +84,13 @@ def test_tomorrow_uses_click_and_keeps_independent_signal(
         + " отчёт, напомни 2026-10-08 в 09:00"
     )
     app.now = datetime.fromisoformat("2026-10-06T20:59:59Z")
-    app.click(card, "На завтра")
+    app.click(card, "Перенести срок")
+    menu = app.messages[-1]
+    app.click(menu, "На завтра")
     assert app.read()["due"] == ("2026-10-07T15:00" if hour else "2026-10-07")
     app.restart()
     assert not app.tick("2026-10-06T21:00Z")
-    app.click(card, "На завтра", query="retry")
+    app.click(menu, "На завтра", query="retry")
     assert "07.10.2026" in app.messages[-1].text
     assert not app.tick("2026-10-07T12:00Z")
     assert len(app.tick("2026-10-08T06:00Z")) == 1
@@ -100,7 +104,7 @@ def test_preview_and_refine_before_moving(tmp_path: Path, confirm: bool) -> None
     card = app.message("/task Завтра в 15:00 отчёт")
     (path,) = tmp_path.rglob("*.md")
     before = path.read_bytes()
-    app.click(card, "Выбрать дату")
+    app.reschedule(card, "Выбрать дату")
     assert "ГГГГ-ММ-ДД" in app.messages[-1].text
     app.restart()
 
@@ -163,7 +167,7 @@ def test_recover_after_replacement_before_replanning(tmp_path: Path) -> None:
     card = app.message("/task Завтра в 15:00 отчёт")
     app.now = datetime.fromisoformat("2026-10-06T01:00Z")
     with fail_directory_sync(tmp_path / "Inbox", OSError()):
-        app.click(card, "На завтра")
+        app.reschedule(card, "На завтра")
     assert app.read()["due"] == "2026-10-07T15:00"
     assert "Не удалось" in app.messages[-1].text
     (path,) = tmp_path.rglob("*.md")
@@ -277,12 +281,12 @@ def test_expired_preview_requires_fresh_owner_choice(tmp_path: Path) -> None:
 
     app = Scenario(tmp_path)
     card = app.message("/task Завтра в 15:00 отчёт")
-    app.click(card, "Выбрать дату")
+    app.reschedule(card, "Выбрать дату")
     app.feed(
         incoming(
             text="2026-10-06 01:00",
             message_id=3,
-            reply_to_message=incoming(message_id=102).message,
+            reply_to_message=incoming(message_id=100 + len(app.messages)).message,
         )
     )
     preview = app.messages[-1]
@@ -300,7 +304,7 @@ def test_action_from_list_uses_owner_day_for_undated_task(tmp_path: Path) -> Non
     app.now = datetime.fromisoformat("2026-10-06T16:00Z")
     listing = app.message("/undated", message_id=4)
     card = app.open_task(listing)
-    app.click(card, "На завтра")
+    app.reschedule(card, "На завтра")
     assert "08.10.2026" in app.messages[-1].text
     app.click(app.messages[-1], "Выполнено")
     assert "Нет задач" in app.message("/tasks", message_id=6).text
@@ -348,7 +352,7 @@ def test_old_button_after_move_shows_current_card(tmp_path: Path) -> None:
     app.tick("2026-10-06T01:00:02Z")
     app.click(old, "Выполнено")
     assert renamed.read_bytes() == original
-    assert "активна" in app.messages[-1].text
+    assert "📅 Архив" in app.messages[-1].text and app.read()["status"] == "active"
     app.click(app.messages[-1], "Выполнено", query="new")
     assert app.read()["status"] == "completed"
 
@@ -383,3 +387,43 @@ def test_concurrent_editor_at_last_check(tmp_path: Path, digest: bool) -> None:
     assert checks >= 2
     assert path.read_bytes() == manual
     assert ("не обновлена" if digest else "Не удалось") in app.messages[-1].text
+
+
+def test_snooze_after_exiting_manual_date(tmp_path: Path) -> None:
+    from tests.integration.scenario import visible
+
+    app = Scenario(tmp_path)
+    app.message("/task Завтра в 15:00 проверить сервер")
+    (alarm,) = app.tick("2026-10-06T12:00Z")
+    app.click(alarm, "Открыть задачу")
+    app.reschedule(app.messages[-1], "Выбрать дату")
+    app.restart()
+    app.click(app.messages[-1], "Выйти")
+    assert "Напомнить через час" in visible(app.messages[-1])
+    app.click(app.messages[-1], "Напомнить через 15 минут")
+    assert app.read()["snoozed_until"] == "2026-10-06T12:15:00+00:00"
+    assert len(app.tick("2026-10-06T12:15Z")) == 1
+
+
+def test_pre_upgrade_cancel_button_requires_confirmation(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    card = app.message("/task Архив")
+    assert isinstance(card.reply_markup, InlineKeyboardMarkup)
+    (data,) = [
+        b.callback_data
+        for row in card.reply_markup.inline_keyboard
+        for b in row
+        if b.text == "Отменить задачу"
+    ]
+    assert data
+    # Reproduce the persisted button from before cancellation panels.
+    with psycopg.connect(DB) as db:
+        db.execute(
+            "UPDATE task_actions SET action='cancelled',panel=NULL,clicked=NULL WHERE token=%s",
+            (data.split(":")[1],),
+        )
+    app.restart()
+    app.click(card, "Отменить задачу")
+    assert app.read()["status"] == "active"
+    app.click(app.messages[-1], "Подтвердить отмену")
+    assert app.read()["status"] == "cancelled"

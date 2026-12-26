@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 
 from second_brain.dates import Clarify, with_known_part
 from second_brain.intent import local_intent
+from second_brain.note_chat import initialize_edits
 from second_brain.personal_time import PersonalClock
 from second_brain.preferences import (
     initialize_preferences,
@@ -78,6 +79,7 @@ def initialize(database: str) -> None:
         initialize_context(db)
         initialize_preferences(db)
         initialize_privacy(db)
+        initialize_edits(db)
         db.execute("""
             CREATE TABLE IF NOT EXISTS telegram_captures (
                 bot_id bigint NOT NULL,
