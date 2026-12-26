@@ -71,10 +71,7 @@ def test_interrupted_write_stays_invisible_and_retry_publishes_once(
         asyncio.run(dispatcher.feed_update(bot, update))
         api.assert_awaited_once()
         (note,) = set(inbox.iterdir()) - {existing}
-        assert (
-            api.await_args_list[0].args[1].text
-            == f"Заметка сохранена на сервере\n{note.name}"
-        )
+        assert api.await_args_list[0].args[1].text == "✅ Заметка сохранена"
     assert_saved_note(note, TEXT)
     assert existing.read_bytes() == b"untouched"
 
