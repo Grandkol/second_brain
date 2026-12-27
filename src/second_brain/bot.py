@@ -688,6 +688,12 @@ def create_dispatcher(
                         MessageKey(bot.id, owner_id, message_id),
                         "Расшифровка ответа\n\n" + transcript[:2000],
                     )
+                    # Retire the stop button atomically before applying a reply.
+                    if not await asyncio.to_thread(
+                        can_display, database, identifier, clock(), claim_reply=True
+                    ):
+                        await finish()
+                        return
                     correction = spoken_correction(transcript)
                     if reply.capture_id is None:
                         if correction:
@@ -1212,8 +1218,15 @@ def create_dispatcher(
                 with suppress(TelegramAPIError, OSError):
                     await send_plan(bot, owner_id, database, result)
             session = TaskSession(database, vault, bot.id, owner_id)
-            for item in await asyncio.to_thread(pending_undo, session, clock()):
-                response = await asyncio.to_thread(undo, session, item, clock())
+            for item, action in await asyncio.to_thread(pending_undo, session, clock()):
+                response = await asyncio.to_thread(
+                    undo,
+                    session,
+                    item,
+                    clock(),
+                    restore=action == "restore",
+                    reading=action == "reading",
+                )
                 with suppress(TelegramAPIError, OSError):
                     await bot.send_message(
                         owner_id, response.text, reply_markup=response.markup
@@ -1360,7 +1373,7 @@ def create_dispatcher(
                         registered if payload else None,
                     )
                 )
-                card = key if not payload and not token else None
+                card = key if not token else None
                 if received is not None:
                     work.add_done_callback(lambda _: ready.set())
                     await ready.wait()
@@ -1370,7 +1383,6 @@ def create_dispatcher(
                     )
                     if not work.done():
                         await progress.status(bot, database, key)
-                        card = key
                 outcome = await work
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
@@ -1522,6 +1534,14 @@ def create_dispatcher(
                 markup = note_buttons(document_id)
             elif source_id:
                 markup = note_buttons(source_id, markup)
+                markup.inline_keyboard.insert(
+                    0,
+                    [
+                        InlineKeyboardButton(
+                            text="Отменить всё", callback_data=f"undo:{document_id.hex}"
+                        )
+                    ],
+                )
             if not source_id and markup:
                 edit = (
                     button("Изменить", "edit", document_id)
@@ -1541,7 +1561,10 @@ def create_dispatcher(
                 )
             answer = lock + notice + answer
             if card:
-                await progress.finish(bot, database, card, answer, markup)
+                try:
+                    await progress.finish(bot, database, card, answer, markup)
+                except TelegramBadRequest:
+                    return
             else:
                 await bot.send_message(
                     owner_id, answer, entities=heading(answer), reply_markup=markup

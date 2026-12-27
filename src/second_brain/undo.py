@@ -35,6 +35,9 @@ def initialize_undo(db: Connection) -> None:
         item uuid PRIMARY KEY, kind text NOT NULL, path text NOT NULL, version text NOT NULL,
         state text NOT NULL DEFAULT 'created', target text, trash bytea, removed timestamptz
     )""")
+    db.execute(
+        "ALTER TABLE capture_creations ADD COLUMN IF NOT EXISTS pending_action text"
+    )
 
 
 def record_creation(
@@ -109,6 +112,23 @@ def verify_links(
             if path in own or path == DIGEST_PATH or path.suffix.lower() != ".md":
                 continue
             text = unquote(read_document(vault, path).decode()).casefold()
+            # Compare Markdown paths from the referring document as well as
+            # Vault-relative and short Obsidian links.
+            for link in re.findall(r"\]\(\s*<?([^>\n#)]+)", text):
+                target = re.split(r"""\s+["'(]""", link, maxsplit=1)[0].strip()
+                resolved = os.path.normpath(path.parent / target).casefold()
+                if source and Path(target).name in (
+                    source.name.casefold(),
+                    source.stem.casefold(),
+                ):
+                    raise OSError("New source link")
+                for media in attachments:
+                    if (
+                        str(media).casefold() in (target, resolved)
+                        or media.name.casefold() == target
+                    ):
+                        shared.add(media)
+                        text = text.replace(target, "")
             for media in attachments:
                 if str(media).casefold() in text or re.search(
                     r"(?:\[\[|\]\()" + re.escape(media.name.casefold()) + r"[|#\])]",
@@ -185,6 +205,13 @@ def undo_note(
     )
 
 
+def begin_action(db: Connection, item: UUID, action: str) -> None:
+    db.execute(
+        "UPDATE capture_creations SET pending_action=%s WHERE item=%s AND pending_action IS NULL",
+        (action, item),
+    )
+
+
 def undo_files(
     db: Connection,
     vault: Path,
@@ -210,6 +237,8 @@ def undo_files(
             raise OSError("Changed attachment")
     if restore and main.state not in ("removed", "restoring"):
         return undo_note(db, vault, main, now, True)
+    if restore or main.kind == "note":
+        begin_action(db, main.item, "restore" if restore else "undo")
     if restore:
         for item in media:
             if item.state != "created":
@@ -223,7 +252,7 @@ def undo_files(
 
 def undo_task(
     db: Connection, session: TaskSession, creation: Creation, now: datetime
-) -> Entry:
+) -> tuple[Entry, bool]:
     _, vault, bot_id, owner_id = session
     item, _, _, version, state, target, _, _ = creation
     path = creation.path
@@ -236,7 +265,9 @@ def undo_task(
         version,
         target,
     ):
-        return Entry(task.card(now, feedback="Версия изменилась. Отмена не выполнена."))
+        return Entry(
+            task.card(now, feedback="Версия изменилась. Отмена не выполнена.")
+        ), False
     if task.version == version and state != "cancelled":
         updated = changed(task, {"status": "cancelled"})
         db.execute(
@@ -247,9 +278,11 @@ def undo_task(
         target = updated.version
         task = read_task(vault, path)
     if task.version != target or task.status != "cancelled":
-        return Entry(task.card(now, feedback="Версия изменилась. Отмена не выполнена."))
+        return Entry(
+            task.card(now, feedback="Версия изменилась. Отмена не выполнена.")
+        ), False
     if state == "cancelled":
-        return Entry(task.card(now))
+        return Entry(task.card(now)), True
     with document_directory(vault, path) as folder:
         os.fsync(folder)
     with db.transaction():
@@ -259,7 +292,7 @@ def undo_task(
             "UPDATE capture_creations SET state='cancelled' WHERE item=%s",
             (item,),
         )
-    return Entry(task.card(now))
+    return Entry(task.card(now)), True
 
 
 def expire_trash(session: TaskSession, now: datetime) -> None:
@@ -276,21 +309,18 @@ def expire_trash(session: TaskSession, now: datetime) -> None:
         )
 
 
-def pending_undo(session: TaskSession, now: datetime) -> list[UUID]:
+def pending_undo(session: TaskSession, now: datetime) -> list[tuple[UUID, str]]:
     expire_trash(session, now)
     with psycopg.connect(session.database) as db:
-        return [
-            row[0]
-            for row in db.execute(
-                """SELECT CASE WHEN state='restoring' AND d.kind='note' THEN item ELSE operation END FROM capture_creations d
+        return db.execute(
+            """SELECT item,coalesce(pending_action,'undo') FROM capture_creations d
             JOIN telegram_captures c ON operation=c.note_id
-            WHERE bot_id=%s AND chat_id=%s AND (state='restoring'
-                   OR (item=operation OR d.kind IN ('attachment','summary')) AND state IN ('removing','cancelling'))
-            UNION SELECT note_id FROM telegram_captures
+            WHERE bot_id=%s AND chat_id=%s AND (pending_action IS NOT NULL
+                OR item=operation AND state='cancelling')
+            UNION SELECT note_id,'undo' FROM telegram_captures
             WHERE bot_id=%s AND chat_id=%s AND plan->>'undo'='pending'""",
-                (session.bot_id, session.owner_id) * 2,
-            )
-        ]
+            (session.bot_id, session.owner_id) * 2,
+        ).fetchall()
 
 
 def locked_creations(db: Connection, operation: UUID) -> list[Creation]:
@@ -399,11 +429,8 @@ def undo_batch(
             if item.state == "cancelled":
                 continue
             verify_links(session.vault, item.item, own)
-            result = undo_task(db, session, item, now)
-            if not db.execute(
-                "SELECT 1 FROM capture_creations WHERE item=%s AND state='cancelled'",
-                (item.item,),
-            ).fetchone():
+            result, cancelled_ok = undo_task(db, session, item, now)
+            if not cancelled_ok:
                 return Entry(report(result.text))
             cancelled += 1
         if notes:
@@ -454,14 +481,12 @@ def undo_material(
                 raise OSError("Changed attachment")
         elif warning := check_creation(db, session, item, own, now):
             return Entry(warning)
+    begin_action(db, material.item, "reading" if reading else "undo")
     if not reading:
         stop_summary(db, material.item)
     if task:
-        result = undo_task(db, session, task, now)
-        if not db.execute(
-            "SELECT 1 FROM capture_creations WHERE item=%s AND state='cancelled'",
-            (task.item,),
-        ).fetchone():
+        result, cancelled_ok = undo_task(db, session, task, now)
+        if not cancelled_ok:
             return result
     if reading:
         return Entry("")
@@ -493,7 +518,7 @@ def undo(
                 if batch:
                     return undo_batch(db, session, operation, now, *batch)
             result = db.execute(
-                """SELECT item,d.kind,path,version,state,target,trash,removed,operation FROM capture_creations d
+                """SELECT item,d.kind,path,version,state,target,trash,removed,operation,pending_action FROM capture_creations d
                 JOIN telegram_captures c ON operation=c.note_id
                 JOIN capture_privacy p ON p.bot_id=c.bot_id AND p.owner_id=c.chat_id
                 WHERE c.bot_id=%s AND c.chat_id=%s AND item=%s AND (item=operation OR %s OR state='restoring')
@@ -503,12 +528,28 @@ def undo(
             if not result:
                 return Entry("Отмена недоступна. Проверьте режим приватности.")
             creation = Creation(*result[:8])
-            if creation.kind == "material":
-                return undo_material(db, session, creation, now, restore, reading)
-            if creation.kind == "note":
-                return undo_files(
-                    db, vault, creation, locked_creations(db, result[8]), now, restore
+            if creation.kind in ("material", "note"):
+                action = "restore" if restore else "reading" if reading else "undo"
+                if result[9] and result[9] != action:
+                    return Entry("Сначала завершите начатую операцию.")
+                if creation.kind == "material":
+                    receipt = undo_material(
+                        db, session, creation, now, restore, reading
+                    )
+                else:
+                    receipt = undo_files(
+                        db,
+                        vault,
+                        creation,
+                        locked_creations(db, result[8]),
+                        now,
+                        restore,
+                    )
+                db.execute(
+                    "UPDATE capture_creations SET pending_action=NULL WHERE item=%s",
+                    (operation,),
                 )
+                return receipt
             if (
                 creation.state in ("created", "cancelling", "removing", "restoring")
                 or restore
@@ -524,7 +565,7 @@ def undo(
                 verify_links(vault, creation.item, own)
             if restore:
                 return Entry("Задача остаётся в истории.")
-            return undo_task(db, session, creation, now)
+            return undo_task(db, session, creation, now)[0]
     except (
         OSError,
         InvalidTask,

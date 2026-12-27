@@ -121,6 +121,19 @@ def material_card(
     )
 
 
+def related_passages(blocks: dict[str, str]) -> str:
+    """Suggest one connection supported by a shared phrase in two distinct passages."""
+    seen: dict[str, str] = {}
+    for paragraph in blocks.values():
+        for phrase in re.findall(
+            r"(?=\b([^\W\d_]{4,} [^\W\d_]{4,})\b)", paragraph.casefold()
+        ):
+            first = seen.setdefault(phrase, paragraph)
+            if first != paragraph:
+                return f"Возможная связь по фразе «{phrase}»\n• {first[:180]}\n• {paragraph[:180]}"
+    return ""
+
+
 def material_choice(
     ai: AI, operation: UUID, card: int, action: str, categories: tuple[str, ...]
 ) -> Receipt:
@@ -182,6 +195,8 @@ def material_choice(
                         r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.IGNORECASE
                     )
                 ]
+                if hint := related_passages(material.blocks):
+                    hints.append(hint)
                 back = InlineKeyboardButton(
                     text="К карточке", callback_data=f"material:back:{operation.hex}"
                 )

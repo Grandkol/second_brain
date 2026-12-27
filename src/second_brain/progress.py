@@ -117,9 +117,13 @@ async def finish(
             entities=heading(text),
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
-    except (TelegramAPIError, OSError):
+    except TelegramBadRequest:
         if not card:
             raise
+        return 0
+    except (TelegramAPIError, OSError):
+        if not card:
+            await asyncio.to_thread(_remember, database, key, 0)
         return 0
     if card:
         await asyncio.to_thread(_remember, database, key, sent.message_id)

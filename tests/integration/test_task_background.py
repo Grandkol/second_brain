@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -327,3 +327,77 @@ def test_time_for_another_request_is_not_offered(tmp_path: Path) -> None:
     assert "Неверный формат" in question.text
     assert "пятниц" not in question.text.lower() and not list(tmp_path.rglob("*.md"))
     assert "Остаток $14,96" in app.message("/budget", 4).text
+
+
+def test_cancel_after_paid_plan_before_deadline_check(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from unittest.mock import patch
+
+    from aiogram import Bot
+
+    shown, checking, release = Event(), Event(), Event()
+    due = datetime.fromisoformat("2026-10-06T15:00+03:00")
+
+    class PausedClock(datetime):
+        def __gt__(self, other: date, /) -> bool:
+            if other == due:
+                checking.set()
+                assert release.wait(5)
+            assert isinstance(other, datetime)
+            return super().__gt__(other)
+
+    def exchange(
+        url: str, headers: dict[str, str], body: dict[str, Any], timeout: float
+    ) -> tuple[int, dict[str, Any]]:
+        assert shown.wait(3)
+        app.now = PausedClock.fromisoformat("2026-10-05T18:00:08+03:00")
+        return completed({"note": 1, "tasks": [2]})
+
+    app = Scenario(tmp_path, provider=Provider((MODEL,), exchange))
+    app.sent = app.now = START
+    owner = Scenario(tmp_path)
+    telegram = app.exchange
+
+    async def observe(bot: Bot, method: object, **kwargs: object) -> object:
+        result = await telegram(bot, method, **kwargs)
+        shown.set()
+        return result
+
+    with (
+        patch.object(app, "exchange", side_effect=observe),
+        ThreadPoolExecutor() as pool,
+    ):
+        work = pool.submit(
+            app.message, "Для выставки подходит синий. Позвонить завтра в 15"
+        )
+        try:
+            assert checking.wait(5)
+            owner.ids.update(app.ids)
+            owner.click(app.messages[0], "Отменить")
+        finally:
+            release.set()
+            work.result()
+    app.restart()
+    assert not list(tmp_path.rglob("*.md"))
+    assert "отменена" in owner.messages[-1].text
+    assert "Остаток $14,96" in app.message("/budget", 4).text
+
+
+def test_fast_result_with_lost_receipt_is_not_sent_twice(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from aiogram import Bot
+
+    app = Scenario(tmp_path)
+    exchange = app.exchange
+
+    async def lose(bot: Bot, method: object, **kwargs: object) -> object:
+        await exchange(bot, method, **kwargs)
+        raise OSError("no receipt")
+
+    with patch.object(app, "exchange", side_effect=lose):
+        app.message("/task Купить билет")
+    app.restart()
+    app.message("/task Купить билет")
+    assert len(app.messages) == 1 and app.read()["body"] == "Купить билет"

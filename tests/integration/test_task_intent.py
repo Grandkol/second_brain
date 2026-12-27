@@ -251,3 +251,34 @@ def test_database_loss_after_source_preserves_pair(
     assert source.stat().st_ino == inode
     assert properties(task)["source_id"] == properties(source)["id"]
     assert len(app.tick("2026-10-06T12:00Z")) == 1
+
+
+def test_task_objects_remain_one_instruction(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    text = "Купить хлеб и сладости"
+    app.message(text)
+    assert app.read()["body"] == text and app.read()["type"] == "task"
+
+
+def test_date_with_unclear_intent_needs_choice(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    question = app.message("Завтра в 10 футбол")
+    assert not list(tmp_path.rglob("*.md"))
+    app.click(question, "Создать задачу")
+    assert app.read()["due"] == "2026-10-06T10:00"
+
+
+def test_cancel_both_and_restore_note(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.click(app.message(MATERIAL), "Создать оба")
+    card = app.messages[-1]
+    source, task = pair(tmp_path)
+    original = source.read_bytes()
+    app.restart()
+    app.click(card, "Отменить всё")
+    app.restart()
+    app.click(card, "Отменить всё")
+    assert not source.exists() and properties(task)["status"] == "cancelled"
+    assert not app.tick("2026-10-06T12:00Z")
+    app.click(app.messages[-1], "Восстановить")
+    assert source.read_bytes() == original

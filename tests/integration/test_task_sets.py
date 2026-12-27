@@ -410,3 +410,13 @@ def test_restart_interrupted_set_restore(tmp_path: Path) -> None:
     app.restart()
     assert "восстановлена" in app.messages[-1].text
     assert documents(tmp_path)[note] == original
+
+
+def test_nearby_mixed_signal_skips_model(tmp_path: Path) -> None:
+    wire = ProviderCapture({"note": 1, "tasks": [2]})
+    app = Scenario(tmp_path, provider=wire.provider("Fast"))
+    app.sent = app.now = datetime.fromisoformat("2026-10-05T18:00:55+03:00")
+    card = app.message("Для выставки подходит синий. Позвонить сегодня в 18:01")
+    assert not wire.bodies and not documents(tmp_path)
+    assert "сигнал не назначен" in card.text.lower()
+    assert not app.tick("2026-10-05T18:01:03+03:00")

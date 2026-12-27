@@ -246,7 +246,9 @@ def test_material_cancellation(tmp_path: Path, stage: str) -> None:
     assert not app.tick("2026-10-06T11:01+03:00")
 
 
-@pytest.mark.parametrize("change", ["link", "article", "summary", "image", "due"])
+@pytest.mark.parametrize(
+    "change", ["link", "markdown", "article", "summary", "image", "due"]
+)
 def test_undo_rechecks_whole_source_set(tmp_path: Path, change: str) -> None:
     server = tmp_path / "server"
     server.mkdir()
@@ -259,6 +261,10 @@ def test_undo_rechecks_whole_source_set(tmp_path: Path, change: str) -> None:
     (article,) = (desktop / "02 Материалы").rglob("*.md")
     if change == "link":
         (desktop / "Другая.md").write_text(f"[[{article.stem}]]")
+    elif change == "markdown":
+        (desktop / "Другая.md").write_text(
+            f'[статья](<{article.relative_to(desktop)}> "источник")'
+        )
     elif change == "image":
         (image,) = desktop.rglob("*.png")
         image.write_bytes(b"edited")
@@ -385,3 +391,66 @@ def test_cancel_after_analysis_before_preview_publication(tmp_path: Path) -> Non
     assert app.read()["status"] == "cancelled"
     assert not app.tick("2026-10-06T11:00+03:00")
     assert "Резерв $0,00 · Остаток $14,98" in app.message("/budget", 7).text
+
+
+def test_markdown_shared_attachment(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.message(URL)
+    download(app, illustrated)
+    (source,) = tmp_path.rglob("*.md")
+    (image,) = tmp_path.rglob("*.png")
+    image.with_name("Другая.md").write_text(f'![фото](./{image.name} "подпись")')
+    app.click(app.messages[-1], "Отменить")
+    assert not source.exists() and image.read_bytes() == PNG
+
+
+@pytest.mark.parametrize("operation", ["restore", "reading", "all"])
+def test_resume_material_change(tmp_path: Path, operation: str) -> None:
+    from tests.disk import fail_directory_sync
+
+    app = Scenario(tmp_path)
+    app.message(CASES["34"][0])
+    download(app, illustrated)
+    card = app.messages[-1]
+    (source,) = (tmp_path / "02 Материалы").rglob("*.md")
+    (image,) = tmp_path.rglob("*.png")
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    original = source.read_bytes()
+    if operation == "restore":
+        app.click(card, "Отменить всё")
+        with fail_directory_sync(image.parent, OSError("disk")):
+            app.click(app.messages[-1], "Восстановить")
+    else:
+        with fail_directory_sync(task.parent, OSError("disk")):
+            app.click(
+                card, "Отменить чтение" if operation == "reading" else "Отменить всё"
+            )
+    app.restart()
+    assert read(task)["status"] == "cancelled"
+    assert not app.tick("2026-10-06T11:00+03:00")
+    if operation == "all":
+        assert not source.exists() and not image.exists()
+    else:
+        assert source.read_bytes() == original and image.read_bytes() == PNG
+
+
+def test_suggest_related_passages_without_linking(tmp_path: Path) -> None:
+    reader = Reader()
+    app = Scenario(tmp_path, provider=reader.provider)
+    app.message(URL)
+    download(
+        app,
+        lambda _: response(
+            f"<article><p>{FACT}</p><p>{LIMIT}</p><p>Пакетная обработка экономит время.</p><p>Для архивов подойдёт пакетная обработка.</p></article>"
+        ),
+    )
+    assert analyze(app)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.md")}
+    app.click(app.messages[-1], "Подробнее")
+    details = app.messages[-1].text
+    assert "Возможная связь" in details and "пакетная обработка" in details
+    assert "экономит время" in details and "Для архивов" in details
+    assert (
+        len(reader.inputs) == 1
+        and {p: p.read_bytes() for p in tmp_path.rglob("*.md")} == before
+    )

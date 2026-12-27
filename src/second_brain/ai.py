@@ -104,10 +104,18 @@ def revoke_ai(
     db: Connection, bot_id: int, owner_id: int, test: bool | None = None
 ) -> None:
     """Cancel pending work without losing open reservations or late settlements."""
+    # Include dictations without an AI job yet and their open drafts.
     db.execute(
-        """UPDATE telegram_captures SET private=true
-        WHERE bot_id=%s AND chat_id=%s AND analyzing AND pending_text IS NOT NULL""",
-        (bot_id, owner_id),
+        """WITH closed AS (
+            UPDATE telegram_captures SET private=true
+            WHERE bot_id=%s AND chat_id=%s AND pending_text IS NOT NULL
+              AND (analyzing OR voice_file IS NOT NULL AND prompt IS NULL AND plan IS NULL)
+            RETURNING reply_to
+        )
+        UPDATE telegram_captures SET private=true
+        WHERE bot_id=%s AND chat_id=%s AND prompt IS NOT NULL AND plan IS NULL
+          AND EXISTS (SELECT FROM closed WHERE reply_to=ANY(prompt_ids))""",
+        (bot_id, owner_id, bot_id, owner_id),
     )
     db.execute(
         """UPDATE ai_accounts SET access_epoch=access_epoch+1, revision=revision+1

@@ -657,9 +657,9 @@ def capture_message(
                 parts = mixed.tasks
             elif selected_task or (not prompt and task_input):
                 parts = instructions(pending)
-                if voice_file and classify and not parts and needs_review(pending):
+                if voice_file and classify and needs_review(pending):
                     review_voice = True
-                    parts = [pending]
+                    parts = parts or [pending]
         if batch or parts or mixed:
             if (token and token != prompt) or (not token and prompt_ids):
                 return None
@@ -704,13 +704,15 @@ def capture_message(
             clear = not (review_voice or mixed and mixed.ambiguous)
             if not clear:
                 notice = "Локальный разбор. Проверьте текст и связи."
-                urgent = review_voice and (
-                    entries[0].warning
-                    or any(
-                        at <= now + timedelta(seconds=30)
-                        for at, _ in schedule(entries[0].plan).signals()
-                    )
+                urgent = any(
+                    at <= now + timedelta(seconds=30)
+                    for row in entries
+                    for at, _ in schedule(row.plan).signals()
                 )
+                if urgent:
+                    notice = "Время не подтверждено, сигнал не назначен."
+                if review_voice and entries[0].warning:
+                    urgent = True
                 if ai and ai.expires and not private and not urgent:
                     if not analyzing(True):
                         return None
@@ -720,8 +722,8 @@ def capture_message(
                         proposal_text, notice = compare(
                             ai, document_id, pending, current_input
                         )
-                    if not analyzing(False):
-                        return None
+                    now = ai.clock()
+                    planning = replace(planning, timing=replace(timing, now=now))
                     if not current_input(db):
                         private = True
                         clear = False
@@ -731,10 +733,17 @@ def capture_message(
                 working = repaired(pending)
                 if proposal_text in (working, pending):
                     proposal_text = None
+                if proposal_text and len(
+                    instructions(proposal_text) or [proposal_text]
+                ) != len(entries):
+                    proposal_text = None
+                    working = pending
+                    notice = "Изменился состав списка. Проверьте расшифровку вручную."
                 if proposal_text:
                     notice = "Вариант AI · не применён\n" + proposal_text
                 elif working != pending:
-                    entries[0].text = working
+                    for entry in entries:
+                        entry.text = repaired(entry.text)
                     clear = True
             if batch and batch.get("review_voice"):
                 review_voice = True
@@ -747,9 +756,15 @@ def capture_message(
                         )
                         choice = None
                     else:
-                        entry = planning.parse(batch["proposal"], None)
-                        entry.original = pending
-                        entries = [entry]
+                        proposed = batch["proposal"]
+                        revised = planning.entries(
+                            instructions(proposed) or [proposed], proposed
+                        )
+                        if len(revised) != len(entries):
+                            return None
+                        for before, after in zip(entries, revised, strict=True):
+                            after.original = before.original
+                        entries = revised
                         choice = "create"
                         review_voice = False
             is_mixed = bool(mixed or review_voice or batch and batch.get("mixed"))
@@ -838,7 +853,7 @@ def capture_message(
                     original,
                     mode,
                 )
-            prompt, text, buttons = preview(
+            draft = preview(
                 db,
                 document_id,
                 entries,
@@ -854,6 +869,9 @@ def capture_message(
                 proposal_text,
                 focused,
             )
+            if not draft:
+                return None
+            prompt, text, buttons = draft
             return Question(prompt, text, buttons=tuple(buttons))
         if choice and (
             choice.startswith(("edit", "drop"))
@@ -1244,9 +1262,33 @@ def capture_message(
                     vault, source_name, source_id, created, source_text, private
                 )
             with db.transaction():
-                if not source_id:
+                record_creation(
+                    db, document_id, document_id, kind, Path("Inbox") / name, raw
+                )
+                if source_id:
                     record_creation(
-                        db, document_id, document_id, kind, Path("Inbox") / name, raw
+                        db,
+                        document_id,
+                        source_id,
+                        "note",
+                        Path("Inbox") / source_name,
+                        note_markdown(
+                            source_id, created, source_text, private
+                        ).encode(),
+                    )
+                    # The verified pair can now use the same undo and restore as a saved list.
+                    db.execute(
+                        """UPDATE telegram_captures SET batch='true',plan=%s WHERE note_id=%s""",
+                        (
+                            Jsonb(
+                                {
+                                    "ids": [str(source_id), str(document_id)],
+                                    "saved": 2,
+                                    "note": str(source_id),
+                                }
+                            ),
+                            document_id,
+                        ),
                     )
                 if task:
                     remember(db, (key.bot_id, key.chat_id, task.id), task)

@@ -287,7 +287,17 @@ def test_voice_undo_retains_shared_recordings(tmp_path: Path, case: str) -> None
 
 @pytest.mark.parametrize(
     "reason",
-    ["private", "refused", "budget", "past", "unclear", "midnight", "near", "late"],
+    [
+        "private",
+        "disabled",
+        "refused",
+        "budget",
+        "past",
+        "unclear",
+        "midnight",
+        "near",
+        "late",
+    ],
 )
 def test_speech_fallback_after_midnight(tmp_path: Path, reason: str) -> None:
     from datetime import timedelta
@@ -321,6 +331,9 @@ def test_speech_fallback_after_midnight(tmp_path: Path, reason: str) -> None:
     server.mkdir()
 
     def transcribe(data: bytes) -> str:
+        if reason == "disabled":
+            app.click(app.message("/ai", 5), "Отключить AI")
+            app.click(app.messages[-1], "Включить AI")
         app.now += timedelta(hours=1, seconds=40 if reason == "near" else 0)
         return phrase
 
@@ -352,8 +365,38 @@ def test_speech_fallback_after_midnight(tmp_path: Path, reason: str) -> None:
             and task["original_message"] == phrase
             and task["body"] == "Завтра проверить 12 отчётов"
         )
-        assert task.get("private", False) is (reason == "private")
-    if reason in {"private", "budget"}:
+        assert task.get("private", False) is (reason in {"private", "disabled"})
+    if reason in {"private", "budget", "disabled"}:
         assert not wire.bodies and "Резерв $0,00" in app.message("/budget", 4).text
     elif reason in {"refused", "midnight", "late"}:
         assert len(wire.bodies) == 1
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_review_spoken_list(tmp_path: Path, safe: bool) -> None:
+    original = "Завтра проверить 12 от чётов, купить чай"
+    corrected = "Завтра проверить 12 отчётов" if safe else "Завтра проверить 20 отчётов"
+    proposal = corrected + ", купить чай"
+    wire = ProviderCapture({"correction": proposal})
+    vault = tmp_path / "server"
+    vault.mkdir()
+    app = Scenario(
+        vault,
+        provider=wire.provider("Fast"),
+        speech=Speech(tmp_path / "spool", lambda _: original),
+    )
+    with patch.object(Bot, "download", return_value=BytesIO(AUDIO)):
+        speak(app)
+    assert len(wire.bodies) == 1
+    if not safe:
+        question = app.messages[-1]
+        assert (
+            original in question.text
+            and proposal in question.text
+            and not documents(vault)
+        )
+        app.click(question, "Принять исправление")
+    files = documents(vault)
+    assert set(files) == {corrected, "купить чай"}
+    assert all(t["original_message"] == original for t in files.values())
+    assert files[corrected]["due"] == "2026-10-06"

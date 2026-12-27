@@ -319,12 +319,12 @@ def preview(
     review_voice: bool,
     proposal: str | None,
     focused: bool,
-) -> tuple[UUID, str, list[tuple[str, str]]]:
+) -> tuple[UUID, str, list[tuple[str, str]]] | None:
     token = uuid4()
-    db.execute(
-        """UPDATE telegram_captures SET batch=%s,private=%s,prompt=%s,
+    claimed = db.execute(
+        """UPDATE telegram_captures SET analyzing=false,batch=%s,private=%s,prompt=%s,
            classify=false,kind='task',previous_prompt_ids=previous_prompt_ids || prompt_ids,
-           prompt_ids='{}' WHERE note_id=%s""",
+           prompt_ids='{}' WHERE note_id=%s AND pending_text IS NOT NULL AND (NOT private OR %s)""",
         (
             Jsonb(
                 {
@@ -344,8 +344,11 @@ def preview(
             private,
             token,
             identifier,
+            private,
         ),
     )
+    if not claimed.rowcount:
+        return None
     lock = "🔒 " if private else ""
     if editing is not None and not focused:
         return (
@@ -383,7 +386,10 @@ def preview(
             )
         lines.append(f"{index}. {entry.text}\n{details}")
         buttons.append(
-            (f"edit{index}", "Исправить" if review_voice else f"Изменить {index}")
+            (
+                f"edit{index}",
+                "Исправить" if review_voice and len(rows) == 1 else f"Изменить {index}",
+            )
         )
         if len(rows) > 1:
             buttons.append((f"drop{index}", f"Исключить {index}"))
@@ -618,10 +624,10 @@ def publish(
         progress = Progress([str(uuid4()) for _ in rows])
         if rows[0].kind == "note":
             progress.note = progress.ids[0]
-        db.execute(
-            """UPDATE telegram_captures SET plan=%s,private=%s,prompt=NULL,chosen_at=%s,
+        claimed = db.execute(
+            """UPDATE telegram_captures SET analyzing=false,plan=%s,private=%s,prompt=NULL,chosen_at=%s,
             batch=%s,
-            previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s""",
+            previous_prompt_ids=previous_prompt_ids || prompt_ids,prompt_ids='{}' WHERE note_id=%s AND pending_text IS NOT NULL AND (NOT private OR %s)""",
             (
                 Jsonb(asdict(progress)),
                 private,
@@ -634,8 +640,11 @@ def publish(
                     }
                 ),
                 identifier,
+                private,
             ),
         )
+        if not claimed.rowcount:
+            return None
     if not progress.audio_link and (link := original_audio(bool(progress.note))):
         progress.audio_link = link
         db.execute(

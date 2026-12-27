@@ -5,7 +5,7 @@ from second_brain.personal_time import CLOCK, normalized
 from second_brain.series import AFTER_COMPLETION, HOURLY
 from second_brain.vault import DocumentKind
 
-ACTION = r"\b[а-яё]{2,}(?:ать|ять|еть|ить|ыть|уть|сти|зти)(?:ся)?\b"
+ACTION = r"\b(?:[а-яё]{2,}(?:ать|ять|еть|ить|ыть|уть|зти)|[а-яё]*(?:нести|вести|расти|плести|грести|обрести))(?:ся)?\b"
 WHEN = rf"(?:{NATURAL_DAY}|{INTERVAL}|{CLOCK}|\b(?:по будням|ежедневно)\b|\bкажд(?:ый|ую|ое|ые)\b)"
 
 
@@ -35,6 +35,6 @@ def local_intent(text: str) -> DocumentKind | None:
         if re.search(ACTION, words) or re.search(r"\bнапомни\b", words):
             return "task"
         # A past-tense observation can mention a date without setting a due date.
-        if not re.search(r"\b[а-яё]{3,}л[аио]?(?:сь|ся)?\b", words):
+        if not re.search(r"\b[а-яё]{3,}л(?:[аио]сь|ся)\b", words):
             return None
     return "note"
