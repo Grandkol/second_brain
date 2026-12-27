@@ -75,8 +75,9 @@ def compare(
             )
         ),
     )
-    if not result.value:
-        return STATES[result.status] + ". Проверьте расшифровку вручную."
+    if not result.value or not ai.current(identifier):
+        status = "denied" if result.value else result.status
+        return STATES[status] + ". Проверьте расшифровку вручную."
     return (
         "Вариант AI · не применён\n"
         + str(result.value["correction"])

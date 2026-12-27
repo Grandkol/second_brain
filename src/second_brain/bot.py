@@ -1496,6 +1496,16 @@ async def run_bot(
                 for update in updates:
                     if pending and update.message:
                         await register_update(pending, update)
+                    elif (
+                        pending
+                        and update.callback_query
+                        and (update.callback_query.data or "").startswith(
+                            ("n:structure:", "n:develop:")
+                        )
+                    ):
+                        # These buttons already identify a durable note version.
+                        # Keep accepting privacy commands during the model request.
+                        pending.create_task(dispatcher.feed_update(bot, update))
                     elif update.message or update.callback_query:
                         await dispatcher.feed_update(bot, update)
                     # Only the next getUpdates request acknowledges this update.

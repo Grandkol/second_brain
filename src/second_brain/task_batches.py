@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.types.json import Jsonb
+from ruamel.yaml.error import YAMLError
 
 from second_brain.ai import AI, STATES
 from second_brain.dates import (
@@ -17,6 +18,7 @@ from second_brain.dates import (
     with_known_part,
 )
 from second_brain.intent import ACTION, local_intent
+from second_brain.notes import read_note
 from second_brain.personal_time import normalized
 from second_brain.recognition import confirm_time, time_candidate
 from second_brain.reminder_rules import (
@@ -24,7 +26,7 @@ from second_brain.reminder_rules import (
 )
 from second_brain.reminders import reconcile
 from second_brain.task_planning import TaskTiming
-from second_brain.task_versions import Connection, remember
+from second_brain.task_versions import Connection, TaskSession, remember
 from second_brain.tasks import InvalidTask, read_task, schedule
 from second_brain.vault import AmbiguousNote, DocumentKind, WriteFailure, save_document
 
@@ -81,8 +83,9 @@ class Mixed(NamedTuple):
         )
         return (
             "Предложение AI · проверьте связи."
-            if result.value
-            else STATES[result.status] + ". Проверьте локальный разбор."
+            if result.value and ai.current(identifier)
+            else STATES["denied" if result.value else result.status]
+            + ". Проверьте локальный разбор."
         )
 
 
@@ -342,8 +345,7 @@ class Progress:
 
 def publish(
     db: Connection,
-    vault: Path,
-    owner: tuple[int, int],
+    session: TaskSession,
     identifier: UUID,
     original: str,
     rows: list[Entry],
@@ -353,6 +355,8 @@ def publish(
     progress: Progress | None,
     original_audio: Callable[[bool], str | None],
 ) -> BatchReceipt:
+    _, vault, bot_id, owner_id = session
+    owner = bot_id, owner_id
     resume = progress is not None
     if not progress:
         # Commit all identities before the first file, including pending rows.
@@ -392,12 +396,7 @@ def publish(
             properties["private"] = True
         try:
             if progress.note and index:
-                from second_brain.notes import read_note
-                from second_brain.task_versions import TaskSession
-
-                note = read_note(
-                    db, TaskSession("", vault, *owner), UUID(progress.note)
-                )
+                note = read_note(db, session, UUID(progress.note))
                 properties["source_id"] = progress.note
                 properties["source_link"] = f"[[{note.path.with_suffix('')}]]"
                 if note.private:
@@ -445,6 +444,9 @@ def publish(
             WriteFailure,
             AmbiguousNote,
             InvalidTask,
+            YAMLError,
+            KeyError,
+            TypeError,
             ValueError,
             OSError,
             psycopg.Error,

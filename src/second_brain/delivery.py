@@ -49,7 +49,7 @@ from second_brain.task_batches import (
 )
 from second_brain.task_context import initialize_context
 from second_brain.task_planning import TaskTiming
-from second_brain.task_versions import Connection, remember
+from second_brain.task_versions import Connection, TaskSession, remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import (
     AmbiguousNote,
@@ -669,8 +669,7 @@ def capture_message(
             ):
                 return publish(
                     db,
-                    vault,
-                    (key.bot_id, key.chat_id),
+                    TaskSession(database, vault, key.bot_id, key.chat_id),
                     document_id,
                     pending,
                     entries,
