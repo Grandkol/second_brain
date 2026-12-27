@@ -434,7 +434,7 @@ def undo(
                 if batch:
                     return undo_batch(db, session, operation, now, *batch)
             result = db.execute(
-                """SELECT item,d.kind,path,version,state,target,trash,removed FROM capture_creations d
+                """SELECT item,d.kind,path,version,state,target,trash,removed,operation FROM capture_creations d
                 JOIN telegram_captures c ON operation=c.note_id
                 JOIN capture_privacy p ON p.bot_id=c.bot_id AND p.owner_id=c.chat_id
                 WHERE c.bot_id=%s AND c.chat_id=%s AND item=%s AND (item=operation OR %s OR state='restoring')
@@ -443,10 +443,10 @@ def undo(
             ).fetchone()
             if not result:
                 return Entry("Отмена недоступна. Проверьте режим приватности.")
-            creation = Creation(*result)
+            creation = Creation(*result[:8])
             if creation.kind == "note":
                 return undo_files(
-                    db, vault, creation, locked_creations(db, operation), now, restore
+                    db, vault, creation, locked_creations(db, result[8]), now, restore
                 )
             if (
                 creation.state in ("created", "cancelling", "removing", "restoring")
