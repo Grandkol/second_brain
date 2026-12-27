@@ -6,6 +6,7 @@ from uuid import UUID
 import psycopg
 from ruamel.yaml.error import YAMLError
 
+from second_brain.ai import revoke_ai
 from second_brain.task_versions import head
 from second_brain.tasks import frontmatter
 from second_brain.vault import (
@@ -50,8 +51,14 @@ def privacy_command(
     database: str, bot_id: int, owner_id: int, message_id: int, command: str
 ) -> str:
     with psycopg.connect(database) as db:
+        if command == "/private_on":
+            # Use the same order as AI workers checking source access.
+            db.execute(
+                "SELECT 1 FROM ai_accounts WHERE bot_id=%s AND owner_id=%s ORDER BY test FOR UPDATE",
+                (bot_id, owner_id),
+            )
         enabled, once = privacy_mode(db, bot_id, owner_id)
-        db.execute(
+        changed = db.execute(
             """UPDATE capture_privacy SET last_command=%s,enabled=%s,once=%s
                WHERE bot_id=%s AND owner_id=%s AND last_command < %s""",
             (
@@ -62,7 +69,22 @@ def privacy_command(
                 owner_id,
                 message_id,
             ),
-        )
+        ).rowcount
+        if changed and command == "/private_on":
+            revoke_ai(db, bot_id, owner_id)
+            # A pending voice may not have an AI job yet. Protect it and its
+            # draft even when the owner switches back before a local retry.
+            db.execute(
+                """WITH closed AS (
+                    UPDATE telegram_captures SET private=true
+                    WHERE bot_id=%s AND chat_id=%s AND voice_file IS NOT NULL
+                      AND pending_text='' RETURNING reply_to
+                )
+                UPDATE telegram_captures SET private=true
+                WHERE bot_id=%s AND chat_id=%s AND prompt IS NOT NULL AND plan IS NULL
+                  AND EXISTS (SELECT FROM closed WHERE reply_to=ANY(prompt_ids))""",
+                (bot_id, owner_id, bot_id, owner_id),
+            )
         enabled, once = privacy_mode(db, bot_id, owner_id)
     status = (
         "🔒 Приватный режим включён. Для выхода отправьте /private_off."
@@ -147,16 +169,53 @@ def reply_sources(
     include_private: bool = False,
 ) -> set[UUID] | None:
     sources: set[UUID] = set()
-    while reply_to is not None:
+    # Several parts of an album can refer to the same parent. Only a
+    # reference back to an ancestor on the current path is a cycle.
+    visiting: set[int] = set()
+    checked: set[int] = set()
+    pending = [(reply_to, False)] if reply_to is not None else []
+    while pending:
+        message, finished = pending.pop()
+        if finished:
+            visiting.remove(message)
+            checked.add(message)
+            continue
+        if message in checked:
+            continue
+        if message in visiting:
+            return None
+        visiting.add(message)
+        pending.append((message, True))
         row = db.execute(
-            """SELECT note_id,source_id,reply_to,article_plan
+            """SELECT note_id,source_id,reply_to,article_plan,batch IS NOT NULL,plan,media_group_id
             FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s
               AND pending_text IS NULL AND (NOT private OR %s)""",
-            (bot_id, owner_id, reply_to, include_private),
+            (bot_id, owner_id, message, include_private),
         ).fetchone()
-        if not row or row[0] in sources or not isinstance(row[0], UUID):
+        if not row or not isinstance(row[0], UUID):
             return None
-        sources.add(row[0])
+        if row[6]:
+            pending.extend(
+                (int(str(parent)), False)
+                for (parent,) in db.execute(
+                    "SELECT DISTINCT reply_to FROM forward_parts WHERE note_id=%s AND reply_to IS NOT NULL",
+                    (row[0],),
+                )
+            )
+        if row[4]:
+            # The batch UUID has no corresponding Markdown file.
+            batch = row[5]
+            if not isinstance(batch, dict):
+                return None
+            ids = batch.get("ids")
+            if not isinstance(ids, list) or not ids or batch.get("saved") != len(ids):
+                return None
+            try:
+                sources.update(UUID(str(value)) for value in ids)
+            except ValueError:
+                return None
+        else:
+            sources.add(row[0])
         if isinstance(row[1], UUID):
             sources.add(row[1])
         plan = row[3]
@@ -168,7 +227,8 @@ def reply_sources(
                     sources.add(UUID(str(plan["task_id"])))
             except (KeyError, ValueError):
                 return None
-        reply_to = int(str(row[2])) if row[2] is not None else None
+        if row[2] is not None:
+            pending.append((int(str(row[2])), False))
     return sources
 
 
@@ -186,6 +246,16 @@ def shareable(
     if not row or row[0] is not False:
         return False
 
+    return open_context(db, vault, bot_id, owner_id, reply_to)
+
+
+def open_context(
+    db: psycopg.Connection[tuple[object, ...]],
+    vault: Path,
+    bot_id: int,
+    owner_id: int,
+    reply_to: int | None,
+) -> bool:
     sources = reply_sources(db, bot_id, owner_id, reply_to)
     if sources is None:
         return False

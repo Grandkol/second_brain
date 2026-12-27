@@ -3,6 +3,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from datetime import date, datetime
 from difflib import get_close_matches
+from time import monotonic
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
@@ -131,6 +132,7 @@ def recognize(
     allowed: Callable[[], bool],
 ) -> tuple[Proposal | None, str]:
     notice = ""
+    deadline = monotonic() + 1
 
     def permitted(*, background: bool = False) -> bool:
         nonlocal notice
@@ -149,26 +151,34 @@ def recognize(
         if not permitted():
             return None, notice
         for retry in (False, True):
-            if not permitted(background=retry):
+            if not permitted(background=retry) or monotonic() >= deadline:
                 return None, notice
             try:
-                raw = fast.submit(text, timing.created, timing.zone).result(timeout=1)
+                request = fast.submit(text, timing.created, timing.zone)
+                raw = request.result(timeout=max(0, deadline - monotonic()))
                 break
             except ConnectionError:
                 if retry:
                     return None, notice
+        return (checked(raw, timing) if monotonic() < deadline else None), notice
+    except Exception:  # noqa: BLE001 - response and provider errors are confidential
+        return None, notice
+
+
+def checked(raw: object, timing: TaskTiming) -> Proposal | None:
+    try:
         proposal = Proposal.model_validate(raw)
         if proposal.policy and proposal.kind != "task":
-            return None, notice
+            return None
         if proposal.when == "unclear" and proposal.kind != "task":
-            return None, notice
+            return None
         if proposal.when not in (None, "unclear"):
             if proposal.kind != "task" or not re.fullmatch(
                 rf"(?:{NATURAL_DAY})(?: (?:в )?{CLOCK})?|{CLOCK}|{INTERVAL}",
                 normalized(proposal.when),
             ):
-                return None, notice
+                return None
             timing.when(proposal.when)
-        return proposal, notice
-    except Exception:  # noqa: BLE001 - response and provider errors are confidential
-        return None, notice
+        return proposal
+    except Exception:  # noqa: BLE001 - untrusted response data is confidential
+        return None

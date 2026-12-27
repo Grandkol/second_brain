@@ -235,7 +235,8 @@ def test_existing_commands_forwards_and_voice_keep_links_as_text(
                 },
             )
         )
-        assert "Формат пока не поддерживается" in app.messages[-1].text
+        assert "Пересылка принята" in app.messages[-1].text
+        assert asyncio.run(process(app))
         for number, cmd in enumerate(("/note", "/task"), start=4):
             prompt = app.message(cmd, number)
             reply = incoming(
@@ -258,7 +259,9 @@ def test_existing_commands_forwards_and_voice_keep_links_as_text(
         dns.assert_not_called()
     assert all(path.read_bytes() == data for path, data in old.items())
     items = [read(path) for path in (vault / "Inbox").glob("*.md") if path not in old]
-    assert len(items) == 3 and not list((vault / "02 Материалы").rglob("*.md"))
+    assert len(items) == 3
+    (post,) = (vault / "02 Материалы").rglob("*.md")
+    assert read(post)["type"] == "forward" and "example.test" in post.read_text()
     assert {
         item.get("type", "note")
         for item in items

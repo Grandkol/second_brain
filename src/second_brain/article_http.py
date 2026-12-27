@@ -1,12 +1,13 @@
 """One anonymous, policy-checked HTTP resource, with no automatic retries."""
 
 import asyncio
+import re
 import socket
 import zlib
 from collections.abc import Callable
 from ipaddress import IPv6Address, ip_address
 from typing import NamedTuple
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import aiohttp
 
@@ -95,7 +96,11 @@ async def read_body(
 
 
 async def fetch(
-    url: str, allowed: Callable[[], bool], budget: ImageBudget | None = None
+    url: str,
+    allowed: Callable[[], bool],
+    budget: ImageBudget | None = None,
+    *,
+    redirects: list[str] | None = None,
 ) -> Resource:
     attempts = 0
 
@@ -123,6 +128,14 @@ async def fetch(
                 if not await asyncio.to_thread(allowed):
                     raise Unavailable(PRIVATE)
                 check_url(url)
+                if redirects is not None:
+                    redirects.append(url)
+                if re.search(
+                    r"\.(pdf|mp4|mp3|webm|m4a|vtt|srt)(?:$|[;/])",
+                    unquote(urlsplit(url).path),
+                    re.IGNORECASE,
+                ):
+                    raise Unavailable("PDF, видео, аудио и субтитры не загружаются.")
                 attempts = 0
                 async with client.get(url, allow_redirects=False) as response:
                     if response.status in (
@@ -138,6 +151,11 @@ async def fetch(
                         raise Unavailable("Сайт ограничил доступ или требует входа.")
                     if response.status != 200:
                         raise Unavailable("Сайт отказал в выдаче страницы.")
+                    if not budget and response.content_type not in {
+                        "text/html",
+                        "application/xhtml+xml",
+                    }:
+                        raise Unavailable("Сайт вернул документ другого формата.")
                     return Resource(
                         url,
                         await read_body(response, budget),

@@ -3,8 +3,21 @@ from uuid import UUID, uuid5
 
 from ruamel.yaml.error import YAMLError
 
-from second_brain.article_paths import ARTICLES, IMAGES, NOTES, TASKS
-from second_brain.privacy import open_folder, open_sources, reply_sources, shareable
+from second_brain.article_paths import (
+    IMAGES,
+    NOTES,
+    TASKS,
+    TELEGRAM,
+    TELEGRAM_FILES,
+    source_folder,
+)
+from second_brain.privacy import (
+    open_context,
+    open_folder,
+    open_sources,
+    reply_sources,
+    shareable,
+)
 from second_brain.task_versions import Connection
 from second_brain.vault import WriteFailure
 
@@ -13,17 +26,23 @@ def permissions(
     db: Connection, vault: Path, identifier: UUID, *, own_marker: bool = False
 ) -> list[bool]:
     row = db.execute(
-        """SELECT article_plan
-         FROM telegram_captures WHERE note_id=%s""",
+        """SELECT article_plan,scope FROM telegram_captures LEFT JOIN article_jobs USING(note_id) WHERE note_id=%s""",
         (identifier,),
     ).fetchone()
     plan = row[0] if row and row[0] else {}
     # Publishing private images creates a marker inside their own UUID directory.
     # It must not invalidate recovery of that same prepared private article.
+    files = TELEGRAM_FILES if row and row[1] == "forward" else IMAGES
+    kinds = plan.get("kinds") or [
+        item["kind"] for item in plan.get("rows", []) if item["included"]
+    ]
+    destinations = sorted({source_folder(kind) for kind in kinds}) or [
+        source_folder(plan.get("source_kind", "article"))
+    ]
     folders = [
-        ARTICLES,
-        IMAGES,
-        IMAGES if own_marker else IMAGES / identifier.hex,
+        *([TELEGRAM] if row and row[1] == "forward" else destinations),
+        files,
+        files if own_marker else files / identifier.hex,
         Path("Inbox"),
     ]
     if plan.get("task"):
@@ -44,10 +63,18 @@ def permissions(
 
 
 def allowed(
-    db: Connection, vault: Path, identifier: UUID, *, bookmark: bool = False
+    db: Connection,
+    vault: Path,
+    identifier: UUID,
+    *,
+    bookmark: bool = False,
+    report: bool = False,
 ) -> bool:
+    # Period summaries count each privacy class separately, irrespective of
+    # the current input mode. Only that mode may open the corresponding list.
+    check = open_context if report else shareable
     row = db.execute(
-        """SELECT bot_id,chat_id,reply_to FROM telegram_captures
+        """SELECT bot_id,chat_id,reply_to,media_group_id FROM telegram_captures
                     WHERE note_id=%s AND NOT private""",
         (identifier,),
     ).fetchone()
@@ -55,7 +82,17 @@ def allowed(
         return bool(
             row
             and all(permissions(db, vault, identifier))
-            and shareable(db, vault, *row)
+            and check(db, vault, *row[:3])
+            and (
+                not row[3]
+                or all(
+                    check(db, vault, row[0], row[1], reply)
+                    for (reply,) in db.execute(
+                        "SELECT DISTINCT reply_to FROM forward_parts WHERE note_id=%s AND reply_to IS NOT NULL",
+                        (identifier,),
+                    )
+                )
+            )
             and (
                 not bookmark or open_sources(vault, {identifier}, db, (row[0], row[1]))
             )
@@ -84,7 +121,7 @@ def grant(
     """Bind the explicit download choice to a known source and current restrictions."""
     row = db.execute(
         """SELECT url,enabled,last_command,chat_id,telegram_captures.bot_id,reply_to
-        FROM article_jobs JOIN telegram_captures USING(note_id)
+        FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
         JOIN capture_privacy ON capture_privacy.bot_id=telegram_captures.bot_id AND owner_id=chat_id
         WHERE note_id=%s""",
         (identifier,),
@@ -123,3 +160,15 @@ def grant(
         OverflowError,
     ):
         return None
+
+
+def collection_access(db: Connection, vault: Path, parent: UUID) -> bool:
+    row = db.execute(
+        "SELECT private,article_plan->>'access' FROM telegram_captures WHERE note_id=%s",
+        (parent,),
+    ).fetchone()
+    if not row:
+        return False
+    return (row[0] or allowed(db, vault, parent)) and row[1] == str(
+        grant(db, vault, parent) or ""
+    )

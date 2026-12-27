@@ -1,10 +1,8 @@
 import asyncio
-import os
-import re
-import unicodedata
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
@@ -15,25 +13,32 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import LinkPreviewOptions
 
 from second_brain.article_access import allowed, grant
-from second_brain.article_content import Article, escape, extract
+from second_brain.article_content import Article, escape
 from second_brain.article_documents import (
     Progress,
     Receipt,
     check_identity,
     confirmation,
+    material_name,
     publish_results,
+    restrict_prepared,
     with_comment,
 )
 from second_brain.article_http import BLOCKED, PRIVATE, Unavailable, fetch
 from second_brain.article_images import MISSING, collect, publish_images
-from second_brain.article_paths import ARTICLES, IMAGES
+from second_brain.article_paths import IMAGES, source_folder
 from second_brain.article_retry import changed, controls, preserve
+from second_brain.bulk import assign, grouped, routine_success
 from second_brain.delivery import Capture, MessageKey, register_capture
+from second_brain.forwards import forward_controls, process_forward
+from second_brain.link_collections import result as collection_result
+from second_brain.source_matches import find_match, link_plan, match_receipt
+from second_brain.source_revisions import process_revision
+from second_brain.sources import extract_source, request_url
 from second_brain.task_versions import Connection
 from second_brain.task_write import replace_document
 from second_brain.tasks import InvalidTask, frontmatter
 from second_brain.vault import (
-    publication_directory,
     read_document,
     task_markdown,
 )
@@ -42,8 +47,13 @@ ACCEPTED = "Ссылка принята"
 
 
 def register_article(
-    database: str, vault: Path, key: MessageKey, payload: Capture, url: str
-) -> tuple[UUID, str | None] | None:
+    database: str,
+    vault: Path,
+    key: MessageKey,
+    payload: Capture,
+    url: str,
+    now: datetime,
+) -> tuple[UUID, str | Receipt | None] | UUID | None:
     with psycopg.connect(database) as db:
         if not register_capture(db, key, payload):
             (identifier,) = (
@@ -62,11 +72,29 @@ def register_article(
                 "INSERT INTO article_jobs(note_id,url) VALUES (%s,%s)",
                 (identifier, url),
             )
-        return db.execute(
-            """SELECT note_id,receipt FROM article_jobs JOIN telegram_captures USING(note_id)
+            assert isinstance(identifier, UUID)
+            if assign(db, identifier, now):
+                return identifier
+        row = db.execute(
+            """SELECT note_id,receipt,private FROM article_jobs JOIN telegram_captures USING(note_id)
                  WHERE bot_id=%s AND chat_id=%s AND message_id=%s""",
             key,
         ).fetchone()
+        if not row:
+            return None
+        identifier, receipt, private = row
+        assert isinstance(identifier, UUID)
+        if grouped(db, identifier):
+            return identifier
+        if match := match_receipt(db, vault, identifier):
+            return identifier, match
+        if (
+            receipt
+            and not private
+            and not allowed(db, vault, identifier, bookmark=True)
+        ):
+            receipt = "🔒 Условия доступа изменились. Проверьте материал в хранилище."
+        return identifier, receipt
 
 
 def acknowledge(database: str, identifier: UUID) -> None:
@@ -78,8 +106,15 @@ def acknowledge(database: str, identifier: UUID) -> None:
 
 
 async def accept(
-    bot: Bot, owner_id: int, database: str, identifier: UUID, receipt: str | None
+    bot: Bot,
+    owner_id: int,
+    database: str,
+    identifier: UUID,
+    receipt: str | Receipt | None,
 ) -> None:
+    if isinstance(receipt, Receipt):
+        await receipt.send(bot, owner_id, database)
+        return
     await bot.send_message(
         owner_id,
         receipt or ACCEPTED,
@@ -100,10 +135,19 @@ class Job(NamedTuple):
     scope: str
     grant_token: UUID | None
     verified: list[str]
+    source_kind: str = "article"
+    collection_id: UUID | None = None
+    match_state: str | None = None
 
 
 def pending_acceptance(database: str, bot_id: int, owner_id: int) -> list[UUID]:
     with psycopg.connect(database) as db:
+        db.execute(
+            """UPDATE source_revisions r SET state=CASE WHEN state='fetching' THEN 'interrupted' ELSE 'resume' END
+        FROM telegram_captures c WHERE r.note_id=c.note_id AND c.bot_id=%s AND c.chat_id=%s
+        AND state IN ('publishing','fetching')""",
+            (bot_id, owner_id),
+        )
         # Retry a local failure once per startup, keeping the prepared bytes.
         db.execute(
             """UPDATE article_jobs j SET partial=false,receipt=NULL,notified=false
@@ -128,14 +172,25 @@ def claim(db: Connection, bot_id: int, owner_id: int, now: datetime) -> Job | No
     ).fetchone()
     if not lock or not lock[0]:
         return None
-    with db.cursor(row_factory=psycopg.rows.class_row(Job)) as cursor:
-        return cursor.execute(
-            """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token,verified
+    with db.transaction(), db.cursor(row_factory=psycopg.rows.class_row(Job)) as cursor:
+        job = cursor.execute(
+            """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token,verified,
+            COALESCE(article_plan->>'source_kind','article') AS source_kind,collection_id,
+            (SELECT state FROM source_matches m WHERE m.note_id=article_jobs.note_id) AS match_state
             FROM article_jobs JOIN telegram_captures USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND accepted AND NOT notified
-            AND (notify_after IS NULL OR notify_after <= %s) ORDER BY message_id LIMIT 1""",
-            (bot_id, owner_id, now),
+            AND (collect_until IS NULL OR collect_until <= %s)
+            AND (notify_after IS NULL OR notify_after <= %s) ORDER BY message_id LIMIT 1
+            FOR UPDATE OF article_jobs""",
+            (bot_id, owner_id, now, now),
         ).fetchone()
+        if job and job.scope == "forward":
+            # Freeze membership before starting any downloads.
+            db.execute(
+                "UPDATE article_jobs SET collect_until=NULL WHERE note_id=%s AND collect_until IS NOT NULL",
+                (job.identifier,),
+            )
+        return job
 
 
 async def process_article(
@@ -156,25 +211,81 @@ async def process_article(
     try:
         job = await asyncio.to_thread(claim, db, bot.id, owner_id, clock())
         if not job:
-            return False
+            return await process_revision(db, bot, owner_id, vault, database, clock())
         receipt = job.receipt
+        if not receipt and job.match_state == "linking":
+            receipt = await asyncio.to_thread(
+                link_plan, db, vault, job.identifier, clock()
+            )
+        if not receipt:
+            receipt = await asyncio.to_thread(find_match, db, vault, job.identifier)
+        if not receipt and job.scope == "forward":
+            receipt = await process_forward(bot, db, vault, job.identifier, clock())
         if not receipt:
             if not job.content:
-                article, reason = await download(db, vault, job)
+                redirects: list[str] = []
+                article, reason = await download(db, vault, job, redirects=redirects)
                 job = await asyncio.to_thread(
-                    prepare, db, vault, job, clock(), article, reason
+                    prepare,
+                    db,
+                    vault,
+                    job,
+                    clock(),
+                    article,
+                    reason,
+                    redirects[-1] if redirects else job.url,
                 )
             receipt = await asyncio.to_thread(publish, db, vault, job, clock())
-        markup = await asyncio.to_thread(controls, db, job.identifier)
-        result = (
-            Receipt(receipt, markup)
-            if job.previous
-            else await asyncio.to_thread(
-                confirmation, db, vault, job.identifier, receipt, clock(), markup
+        grouped_job = await asyncio.to_thread(grouped, db, job.identifier)
+        if (
+            not grouped_job
+            and job.collection_id
+            and not job.previous
+            and job.match_state not in ("copy", "linking", "matched")
+        ):
+            result = await asyncio.to_thread(
+                collection_result, db, vault, job.collection_id, job.identifier, clock()
             )
-        )
+        elif match := await asyncio.to_thread(match_receipt, db, vault, job.identifier):
+            result = (
+                await asyncio.to_thread(
+                    confirmation,
+                    db,
+                    vault,
+                    job.identifier,
+                    match.text,
+                    clock(),
+                    match.markup,
+                )
+                if job.match_state == "linking"
+                else match
+            )
+        else:
+            markup = await asyncio.to_thread(
+                forward_controls if job.scope == "forward" else controls,
+                db,
+                job.identifier,
+            )
+            result = (
+                Receipt(receipt, markup)
+                if job.previous
+                else await asyncio.to_thread(
+                    confirmation, db, vault, job.identifier, receipt, clock(), markup
+                )
+            )
+            if not await asyncio.to_thread(visible_receipt, db, vault, job.identifier):
+                result = Receipt(
+                    "🔒 Условия доступа изменились. Проверьте материал в хранилище."
+                )
         try:
-            await result.send(bot, owner_id, database)
+            if result:
+                if (
+                    grouped_job
+                    and not job.previous
+                    and await asyncio.to_thread(routine_success, db, job.identifier)
+                ):
+                    result = result._replace(text="")
+                await result.send(bot, owner_id, database)
         except (TelegramAPIError, OSError) as exc:
             await asyncio.to_thread(
                 db.execute,
@@ -189,7 +300,7 @@ async def process_article(
             raise
         await asyncio.to_thread(
             db.execute,
-            "UPDATE article_jobs SET notified=true,notify_after=NULL,notify_error=NULL WHERE note_id=%s",
+            "UPDATE article_jobs SET notified=true,notify_after=NULL,notify_error=NULL WHERE note_id=%s AND receipt IS NOT NULL",
             (job.identifier,),
         )
         return True
@@ -201,6 +312,20 @@ async def process_article(
             with suppress(psycopg.Error, OSError):
                 await closing
             raise
+
+
+def visible_receipt(db: Connection, vault: Path, identifier: UUID) -> bool:
+    row = db.execute(
+        """SELECT path,partial,private FROM article_jobs JOIN telegram_captures USING(note_id)
+        WHERE note_id=%s""",
+        (identifier,),
+    ).fetchone()
+    if not row:
+        return False
+    path, partial, private = row
+    return bool(
+        private or allowed(db, vault, identifier, bookmark=bool(path and not partial))
+    )
 
 
 def authorized(
@@ -224,7 +349,9 @@ def authorized(
     )
 
 
-async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | None, str]:
+async def download(
+    db: Connection, vault: Path, job: Job, *, redirects: list[str] | None = None
+) -> tuple[Article | None, str]:
     if job.scope == "bookmark":
         return None, "Вы выбрали сохранение ссылки без загрузки."
 
@@ -246,13 +373,33 @@ async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | Non
         "UPDATE article_jobs SET started=true WHERE note_id=%s",
         (job.identifier,),
     )
+    return await retrieve(
+        job.url,
+        job.source_kind,
+        job.scope,
+        job.identifier,
+        permitted,
+        redirects,
+        not job.previous,
+    )
+
+
+async def retrieve(
+    url: str,
+    kind: str,
+    scope: str,
+    identifier: UUID,
+    permitted: Callable[[], bool],
+    redirects: list[str] | None = None,
+    keep_partial: bool = False,
+) -> tuple[Article | None, str]:
     try:
         article = None
         async with asyncio.timeout(30):
-            page = await fetch(job.url, permitted)
-            article = await asyncio.to_thread(extract, page)
-            if job.scope != "text":
-                await collect(article, job.identifier, permitted)
+            page = await fetch(request_url(url, kind), permitted, redirects=redirects)
+            article = await asyncio.to_thread(extract_source, page, kind, url)
+            if scope != "text":
+                await collect(article, identifier, permitted)
             return article, ""
     except TimeoutError:
         if article:
@@ -260,7 +407,7 @@ async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | Non
             return article, ""
         return None, "Время ожидания сайта истекло."
     except Unavailable as error:
-        if article and str(error) == PRIVATE and not job.previous:
+        if article and str(error) == PRIVATE and keep_partial:
             article.fields["reason"] = (
                 "Изменились условия доступа. Загрузка изображений остановлена. "
                 "Оставьте полученную копию или отправьте /save_private, затем ссылку "
@@ -270,31 +417,6 @@ async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | Non
         return None, str(error)
 
 
-def material_name(vault: Path, identifier: UUID, title: str, fallback: str) -> str:
-    title = unicodedata.normalize("NFC", title)
-    title = re.sub(r'[<>:"/\\|?*#^\[\]\x00-\x1f]', " ", title)
-    title = " ".join(title.split())[:55].strip(" .")
-    if not title or re.fullmatch(
-        r"(?i)(con|aux|prn|nul|com[0-9¹²³]|lpt[0-9¹²³])", title.split(".")[0].strip()
-    ):
-        title = f"{fallback} {identifier.hex[:8]}"
-    try:
-        with publication_directory(vault, ARTICLES) as directory:
-            taken = {
-                unicodedata.normalize("NFC", entry).casefold()
-                for entry in os.listdir(directory)
-            }
-    except OSError:
-        taken = set()
-    name = f"{title}.md"
-    counter = 0
-    while name.casefold() in taken:
-        counter += 1
-        suffix = identifier.hex[:8] + (f"-{counter}" if counter > 1 else "")
-        name = f"{title} — {suffix}.md"
-    return name
-
-
 def prepare(
     db: Connection,
     vault: Path,
@@ -302,6 +424,7 @@ def prepare(
     now: datetime,
     article: Article | None,
     reason: str,
+    final_url: str | None = None,
 ) -> Job:
     private = (not job.previous and reason == PRIVATE) or not allowed(
         db, vault, job.identifier
@@ -309,6 +432,9 @@ def prepare(
     fields: dict[str, object] = {
         "id": str(job.identifier),
         "url": job.url,
+        "source_kind": job.source_kind,
+        "final_url": final_url or job.url,
+        "completeness": "Только ссылка",
         "type": "bookmark",
         "source": "telegram",
         "created": job.created.isoformat(),
@@ -318,7 +444,15 @@ def prepare(
     title = ""
     if article:
         summary = f"[[05 Конспекты/{job.identifier}-v1]]"
+        fields["completeness"] = (
+            "Текст" if job.scope == "text" else "Текст и доступные изображения"
+        )
         fields.update(article.fields)
+        fields.update(article.fingerprints())
+        fields["source_files"] = {
+            str(IMAGES / job.identifier.hex / Path(name).name): sha256(data).hexdigest()
+            for name, data in article.images.values()
+        }
         fields.update(
             type="article",
             version=1,
@@ -335,13 +469,15 @@ def prepare(
     else:
         body = with_comment(db, job.identifier, body)
     content = task_markdown(fields, body)
+    folder = source_folder(job.source_kind)
     path = job.path or str(
-        ARTICLES
+        folder
         / material_name(
             vault,
             job.identifier,
             "" if private else title,
             "Статья" if article else "Закладка",
+            folder,
         )
     )
     with db.transaction():
@@ -362,35 +498,6 @@ def prepare(
     return job._replace(content=content, path=path)
 
 
-def restrict_prepared(
-    progress: Progress, path: Path, fields: dict[str, object], body: str
-) -> tuple[Path, bytes]:
-    """Close a staged document only while it is still unpublished."""
-    if str(path) in progress.verified:
-        raise OSError("Access changed after publication")
-    try:
-        read_document(progress.vault, path)
-    except FileNotFoundError:
-        pass
-    else:
-        raise OSError("Cannot replace a published document")
-    fields["private"] = True
-    content = task_markdown(fields, body)
-    label = "Статья" if fields["type"] == "article" else "Закладка"
-    path = ARTICLES / material_name(progress.vault, progress.identifier, "", label)
-    check_identity(progress.vault, path, progress.identifier)
-    with progress.db.transaction():
-        progress.db.execute(
-            "UPDATE article_jobs SET path=%s, content=%s WHERE note_id=%s",
-            (str(path), content, progress.identifier),
-        )
-        progress.db.execute(
-            "UPDATE telegram_captures SET private=true WHERE note_id=%s",
-            (progress.identifier,),
-        )
-    return path, content.encode()
-
-
 def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
     assert job.content and job.path
     raw = job.content.encode()
@@ -400,6 +507,8 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
     marker = str(IMAGES / job.identifier.hex / ".private")
     choice = None
     try:
+        if not job.previous and (match := find_match(db, vault, job.identifier)):
+            return match
         check_identity(vault, path, job.identifier)
         if job.previous:
             current = read_document(vault, path)
@@ -460,9 +569,18 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
                 (job.identifier,),
             )
             db.execute(
-                "UPDATE article_jobs SET receipt=%s,choice=%s,previous=NULL,verified='{}' WHERE note_id=%s",
-                (receipt, choice, job.identifier),
+                "UPDATE article_jobs SET receipt=%s,choice=%s,previous=NULL,verified='{}',warning=%s,bookmark=%s WHERE note_id=%s",
+                (
+                    receipt,
+                    choice,
+                    "reason" in fields and job.scope != "bookmark",
+                    fields["type"] == "bookmark",
+                    job.identifier,
+                ),
             )
+            from second_brain.summaries import enqueue_after_save
+
+            receipt = enqueue_after_save(db, vault, job.identifier, receipt)
     except (OSError, InvalidTask):
         receipt = "\n".join(
             [

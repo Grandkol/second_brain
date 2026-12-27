@@ -1,3 +1,5 @@
+import re
+
 """Publish the confirmed results after verifying the source document."""
 
 import asyncio
@@ -15,7 +17,7 @@ from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 from ruamel.yaml.error import YAMLError
 
 from second_brain.article_access import allowed
-from second_brain.article_paths import NOTES, TASKS
+from second_brain.article_paths import ARTICLES, NOTES, TASKS
 from second_brain.event_choices import event_notices
 from second_brain.notes import note_buttons
 from second_brain.reminders import reconcile
@@ -31,6 +33,33 @@ from second_brain.vault import (
     task_markdown,
     walk_active,
 )
+
+
+def material_name(
+    vault: Path, identifier: UUID, title: str, fallback: str, folder: Path = ARTICLES
+) -> str:
+    title = unicodedata.normalize("NFC", title)
+    title = re.sub(r'[<>:"/\\|?*#^\[\]\x00-\x1f]', " ", title)
+    title = " ".join(title.split())[:55].strip(" .")
+    if not title or re.fullmatch(
+        r"(?i)(con|aux|prn|nul|com[0-9¹²³]|lpt[0-9¹²³])", title.split(".")[0].strip()
+    ):
+        title = f"{fallback} {identifier.hex[:8]}"
+    try:
+        with publication_directory(vault, folder) as directory:
+            taken = {
+                unicodedata.normalize("NFC", entry).casefold()
+                for entry in os.listdir(directory)
+            }
+    except OSError:
+        taken = set()
+    name = f"{title}.md"
+    counter = 0
+    while name.casefold() in taken:
+        counter += 1
+        suffix = identifier.hex[:8] + (f"-{counter}" if counter > 1 else "")
+        name = f"{title} — {suffix}.md"
+    return name
 
 
 def canonical(name: str) -> str:
@@ -122,10 +151,45 @@ class Progress:
             )
 
 
+def restrict_prepared(
+    progress: Progress, path: Path, fields: dict[str, object], body: str
+) -> tuple[Path, bytes]:
+    """Close a staged document only while it is still unpublished."""
+    if str(path) in progress.verified:
+        raise OSError("Access changed after publication")
+    try:
+        read_document(progress.vault, path)
+    except FileNotFoundError:
+        pass
+    else:
+        raise OSError("Cannot replace a published document")
+    fields["private"] = True
+    content = task_markdown(fields, body)
+    label = {"article": "Статья", "forward": "Пересылка"}.get(
+        str(fields["type"]), "Закладка"
+    )
+    path = path.parent / material_name(
+        progress.vault, progress.identifier, "", label, path.parent
+    )
+    check_identity(progress.vault, path, progress.identifier)
+    with progress.db.transaction():
+        progress.db.execute(
+            "UPDATE article_jobs SET path=%s, content=%s WHERE note_id=%s",
+            (str(path), content, progress.identifier),
+        )
+        progress.db.execute(
+            "UPDATE telegram_captures SET private=true WHERE note_id=%s",
+            (progress.identifier,),
+        )
+    return path, content.encode()
+
+
 def publish_results(
     progress: Progress,
     path: Path | None,
     expected: bytes | None = None,
+    *,
+    source_id: UUID | None = None,
 ) -> None:
     db, vault, identifier = progress.db, progress.vault, progress.identifier
     row = db.execute(
@@ -136,7 +200,10 @@ def publish_results(
         return
     bot_id, owner_id, created, private, plan = row
     source = (
-        {"source_id": str(identifier), "source_link": source_link(vault, path)}
+        {
+            "source_id": str(source_id or identifier),
+            "source_link": source_link(vault, path),
+        }
         if path
         else {}
     )
@@ -191,9 +258,13 @@ class Receipt(NamedTuple):
 
     async def send(self, bot: Bot, owner_id: int, database: str) -> None:
         disabled = LinkPreviewOptions(is_disabled=True)
-        await bot.send_message(
-            owner_id, self.text, reply_markup=self.markup, link_preview_options=disabled
-        )
+        if self.text:
+            await bot.send_message(
+                owner_id,
+                self.text,
+                reply_markup=self.markup,
+                link_preview_options=disabled,
+            )
         if self.event:
             vault, task_id, now = self.event
             session = TaskSession(database, vault, bot.id, owner_id)

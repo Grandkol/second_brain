@@ -8,6 +8,7 @@ from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from aiogram.types import Chat, InlineKeyboardMarkup, Message, Update
 from ruamel.yaml import YAML
 
+from second_brain.ai import Provider
 from second_brain.bot import create_dispatcher
 from second_brain.recognition import Fast
 from second_brain.voice import Speech
@@ -31,9 +32,11 @@ class Scenario:
         vault: Path,
         zone: str = "Europe/Moscow",
         *,
+        provider: Provider | None = None,
         fast: Fast | None = None,
         speech: Speech | None = None,
     ) -> None:
+        self.provider = provider
         self.fast = fast
         self.speech = speech
         self.zone = zone
@@ -54,6 +57,7 @@ class Scenario:
             clock=lambda: self.now,
             zone=self.zone,
             fast=self.fast,
+            provider=self.provider,
             speech=self.speech,
         )
         with patch.object(self.bot.session, "make_request", side_effect=self.exchange):

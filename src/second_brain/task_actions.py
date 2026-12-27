@@ -170,9 +170,18 @@ def card_buttons(
             ]
         if source := task.properties.get("source_id"):
             article = db.execute(
-                "SELECT 1 FROM article_jobs WHERE note_id::text=%s", (str(source),)
+                "SELECT scope FROM article_jobs WHERE note_id::text=%s", (str(source),)
             ).fetchone()
-            actions.append(("source", "Читать статью" if article else "Читать заметку"))
+            actions.append(
+                (
+                    "source",
+                    "Читать материал"
+                    if article and article[0] == "forward"
+                    else "Читать статью"
+                    if article
+                    else "Читать заметку",
+                )
+            )
         actions.append(("confirm_cancel", "Отменить задачу"))
         return action_buttons(db, bot_id, owner_id, task, actions, signal_id)
 

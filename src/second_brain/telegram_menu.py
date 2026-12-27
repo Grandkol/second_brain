@@ -9,6 +9,7 @@ from aiogram.types import (
     Message,
 )
 
+from second_brain.article_documents import Receipt
 from second_brain.task_lists import VIEWS
 from second_brain.vault import DocumentKind
 
@@ -20,6 +21,8 @@ PROMPTS: dict[DocumentKind, str] = {
 
 async def register_commands(bot: Bot, owner_id: int) -> None:
     commands = {
+        "/ai": "Управление AI",
+        "/budget": "Расходы AI",
         "/menu": "Открыть меню",
         "/today": VIEWS["/today"],
         "/task": "Новая задача",
@@ -36,7 +39,7 @@ async def register_commands(bot: Bot, owner_id: int) -> None:
     )
 
 
-async def menu(bot: Bot, owner_id: int) -> None:
+async def menu(bot: Bot, owner_id: int, capture: Receipt) -> None:
     name = (await bot.me()).username
     rows = (
         [
@@ -64,9 +67,12 @@ async def menu(bot: Bot, owner_id: int) -> None:
                 for cmd in pair
             ]
         )
+    rows.append([InlineKeyboardButton(text="AI", callback_data="ai:home")])
+    if capture.markup:
+        rows.extend(capture.markup.inline_keyboard)
     await bot.send_message(
         owner_id,
-        "Second Brain\n\nВыберите список или добавьте запись.",
+        "Second Brain\n\nВыберите список или добавьте запись.\n\n" + capture.text,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 

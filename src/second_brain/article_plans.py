@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -20,16 +20,31 @@ from psycopg.types.json import Jsonb
 from second_brain.article_access import allowed, grant
 from second_brain.article_documents import Receipt, standalone
 from second_brain.articles import ACCEPTED, accept
+from second_brain.bulk import assign, grouped
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
+from second_brain.link_collections import (
+    LinkRow,
+    Links,
+    choices,
+    edit,
+    enqueue,
+    extract_links,
+    new_rows,
+    review,
+)
 from second_brain.notifications import heading
 from second_brain.preferences import read_preferences, reminder_preferences
 from second_brain.privacy import privacy_mode
 from second_brain.series import series_hint
+from second_brain.source_matches import match_receipt
+from second_brain.sources import FORMATS, METADATA_ONLY, identify
 from second_brain.task_batches import Planning, instructions
 from second_brain.task_planning import TaskTiming
-from second_brain.task_versions import Connection
+from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import schedule
+
+RESTRICTED = "🔒 Условия доступа изменились. Проверьте материал в хранилище."
 
 SCOPES = {
     "bookmark": "Только ссылка",
@@ -55,10 +70,18 @@ class Plan:
     warning: str = ""
     known: str | None = None
     screen: str = "review"
+    source_kind: str = "article"
+    rows: list[LinkRow] = field(default_factory=list)
+    comment_row: int = 0
+    task_row: int = 0
+    page: int = 0
+    access: str = ""
 
     @property
     def material(self) -> str:
-        return "закладку" if self.scope == "bookmark" else "статью"
+        if self.scope == "bookmark":
+            return "закладку"
+        return FORMATS[self.source_kind][1]
 
     @property
     def task_only(self) -> bool:
@@ -76,14 +99,28 @@ class Plan:
         return self.comment
 
     def buttons(self) -> dict[str, str]:
+        if self.rows:
+            return choices(self)
         buttons: dict[str, str] = {}
         scopes = {
             mode: label
             for mode, label in SCOPES.items()
             if mode != self.scope and not (self.scope == "auto" and mode == "images")
         }
+        if self.source_kind in METADATA_ONLY:
+            scopes.pop("images", None)
+            if self.scope == "auto":
+                scopes.pop("text", None)
         if not self.url:
             buttons["note"] = "Сохранить заметку"
+        elif self.editing == "format":
+            kind = identify(self.url)
+            buttons.update(
+                special=FORMATS[kind][0],
+                ordinary="Обычная статья",
+                bookmark="Оставить ссылку",
+                back="Назад",
+            )
         elif self.editing:
             if self.editing == "edit":
                 if not self.task_only:
@@ -133,6 +170,8 @@ class Plan:
                         "В комментарий" if self.separate else "Отдельная заметка"
                     )
                 buttons.update(scopes)
+            if not self.task_only and identify(self.url) != "article":
+                buttons["format"] = "Изменить способ"
             buttons["edit"] = "Изменить план"
             if self.screen != "review":
                 buttons["back"] = "Назад"
@@ -140,11 +179,15 @@ class Plan:
         return buttons
 
     def preview(self) -> str:
+        if self.rows:
+            return review(self)
         if not self.url:
             return (
                 ("🔒 " if self.private else "")
                 + "Не могу выделить один адрес и одно поручение. Сохраните весь текст как заметку или пришлите материал отдельно."
             )
+        if self.editing == "format":
+            return "Как сохранить материал?"
         if self.editing == "edit":
             return "Что изменить в плане?"
         if self.editing:
@@ -172,7 +215,13 @@ class Plan:
                 "Только задача со ссылкой. Без загрузки, статьи и комментария."
             )
         else:
-            lines.append(scope)
+            if identify(self.url) != "article":
+                lines.append(FORMATS[self.source_kind][0])
+            lines.append(
+                scope
+                if self.scope == "bookmark"
+                else METADATA_ONLY.get(self.source_kind, scope)
+            )
             if self.private and self.scope != "bookmark":
                 lines.append("Разрешение обратиться к сайту действует один раз.")
         if self.article_only:
@@ -213,8 +262,11 @@ class ReviewInput:
     text: str = ""
 
 
-def article_input(message: Message) -> SingleLink | ReviewInput | None:
+def article_input(message: Message) -> SingleLink | ReviewInput | Links | None:
     text = message.text or ""
+    links = extract_links(text, message.entities)
+    if len(links.urls) > 1:
+        return links
     if any(e.type == "text_link" for e in message.entities or ()) or re.search(
         r"\]\(https?://", text, re.IGNORECASE
     ):
@@ -261,7 +313,11 @@ def article_input(message: Message) -> SingleLink | ReviewInput | None:
     if not tail.strip().strip(".,;:!?…"):
         tail = ""
     extra = (head + tail).strip()
-    return ReviewInput(url, extra) if extra else SingleLink(url)
+    return (
+        ReviewInput(url, extra)
+        if extra or identify(url) != "article"
+        else SingleLink(url)
+    )
 
 
 def planner(
@@ -288,11 +344,23 @@ def store_plan(db: Connection, vault: Path, identifier: UUID, plan: Plan) -> Pla
     if not plan.private and not allowed(db, vault, identifier):
         plan.private = True
         plan.scope = "bookmark"
+        for row in plan.rows:
+            row["scope"] = "bookmark"
+    if plan.rows:
+        plan.access = str(grant(db, vault, identifier) or "")
+    if plan.private or plan.rows:
         db.execute(
-            "UPDATE telegram_captures SET article_plan=%s,private=true WHERE note_id=%s",
-            (Jsonb(asdict(plan)), identifier),
+            "UPDATE telegram_captures SET article_plan=%s,private=%s WHERE note_id=%s",
+            (Jsonb(asdict(plan)), plan.private, identifier),
         )
     return plan
+
+
+def restricted(db: Connection, vault: Path, identifier: UUID, plan: Plan) -> bool:
+    return bool(plan.rows) and (
+        (not plan.private and not allowed(db, vault, identifier))
+        or plan.access != str(grant(db, vault, identifier) or "")
+    )
 
 
 def multiple_tasks(text: str) -> bool:
@@ -310,9 +378,9 @@ def start_plan(
     vault: Path,
     key: MessageKey,
     payload: Capture,
-    parts: ReviewInput,
+    parts: ReviewInput | Links,
     now: datetime,
-) -> Plan | UUID | str:
+) -> Plan | UUID | str | Receipt:
     with psycopg.connect(database) as db:
         resume = register_capture(db, key, payload)
         identifier, stored, private = (
@@ -326,7 +394,14 @@ def start_plan(
             if not stored:
                 return "Ввод уже принят."
             if stored.get("token"):
-                return Plan(**stored)
+                current_plan = Plan(**stored)
+                if restricted(db, vault, identifier, current_plan):
+                    return RESTRICTED
+                if not current_plan.private and not allowed(db, vault, identifier):
+                    return store_plan(db, vault, identifier, current_plan)
+                return current_plan
+            if grouped(db, identifier) or stored.get("grouped"):
+                return Receipt("")
             if stored.get("receipt"):
                 return str(stored["receipt"])
             job = db.execute(
@@ -334,10 +409,19 @@ def start_plan(
             ).fetchone()
             if job:
                 assert isinstance(identifier, UUID)
+                if match := match_receipt(db, vault, identifier):
+                    return match
+                if (
+                    job[0]
+                    and not private
+                    and not allowed(db, vault, identifier, bookmark=True)
+                ):
+                    return RESTRICTED
                 return str(job[0]) if job[0] else identifier
             return "Проверьте результат записи задачи."
         planning = planner(db, key, payload, now)
-        url, text = parts.url, parts.text
+        rows = new_rows(parts.urls, private) if isinstance(parts, Links) else []
+        url, text = ("" if isinstance(parts, Links) else parts.url), parts.text
         comments = []
         task = ""
         uncertain = False
@@ -347,12 +431,13 @@ def start_plan(
                 uncertain = intent is None
                 if task or multiple_tasks(line):
                     url = ""
+                    rows = []
                     break
                 task = line
             else:
                 comments.append(line)
         entry = planning.parse(task, None)
-        if re.fullmatch(
+        if not rows and re.fullmatch(
             r"прочитать(?: (?:завтра|сегодня)(?: вечером| в \d{1,2}(?::\d{2})?)?)?",
             task,
             re.IGNORECASE,
@@ -368,11 +453,72 @@ def start_plan(
             str(uuid4()),
             scope="bookmark" if private else "auto",
             uncertain=uncertain,
+            source_kind=identify(url),
             warning=entry.warning,
             known=entry.known,
-            screen="choose" if task and comments else "review",
+            rows=rows,
+            screen="choose" if task and comments and not rows else "review",
         )
         return store_plan(db, vault, identifier, plan)
+
+
+def forward_plan(session: TaskSession, source: UUID) -> Plan | str:
+    """Open one independent review without reinterpreting a quote as an instruction."""
+    with psycopg.connect(session.database) as db:
+        owner = session.bot_id, session.owner_id
+        post = db.execute(
+            """SELECT message_id,created,private FROM telegram_captures JOIN article_jobs USING(note_id)
+               WHERE bot_id=%s AND chat_id=%s AND note_id=%s AND scope='forward'
+               AND path IS NOT NULL AND answered AND NOT partial FOR UPDATE""",
+            (*owner, source),
+        ).fetchone()
+        if not post:
+            return RESTRICTED
+        message_id, created, private = post
+        enabled, _ = privacy_mode(db, *owner)
+        if not enabled and not allowed(db, session.vault, source, bookmark=True):
+            return RESTRICTED
+        draft = db.execute(
+            """SELECT note_id,article_plan FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
+               AND reply_to=%s AND message_id < -1 AND collection_id IS NULL ORDER BY message_id DESC LIMIT 1""",
+            (*owner, message_id),
+        ).fetchone()
+        if draft and draft[1]:
+            if draft[1].get("token"):
+                plan = Plan(**draft[1])
+                return (
+                    RESTRICTED
+                    if restricted(db, session.vault, draft[0], plan)
+                    else plan
+                )
+            if draft[1].get("decision", "").endswith(":save"):
+                return str(draft[1]["receipt"])
+        parts = db.execute(
+            "SELECT post->>'links', post->>'markdown' FROM forward_parts WHERE note_id=%s ORDER BY message_id",
+            (source,),
+        ).fetchall()
+        urls = [url for links, _ in parts if links for url in links.splitlines()]
+        if not urls:
+            return "В публикации нет ссылок."
+        identifier = uuid4()
+        private = enabled or private
+        db.execute(
+            """INSERT INTO telegram_captures
+            (bot_id,chat_id,message_id,note_id,created,private,reply_to,pending_text)
+            VALUES(%s,%s,nextval('collection_messages'),%s,%s,%s,%s,%s)""",
+            (
+                *owner,
+                identifier,
+                created,
+                private,
+                message_id,
+                "\n\n".join(text for _, text in parts),
+            ),
+        )
+        plan = Plan(
+            "", "", private, "", "", {}, str(uuid4()), rows=new_rows(urls, private)
+        )
+        return store_plan(db, session.vault, identifier, plan)
 
 
 def answer_plan(
@@ -391,10 +537,14 @@ def answer_plan(
         if not current or not stored.get("token"):
             return "Ответьте на актуальный вопрос."
         plan = Plan(**stored)
+        if restricted(db, vault, identifier, plan):
+            return RESTRICTED
         enabled, once = privacy_mode(db, key.bot_id, key.chat_id)
         if enabled or once:
             plan.private = True
             plan.scope = "bookmark"
+            for link in plan.rows:
+                link["scope"] = "bookmark"
         if once:
             db.execute(
                 "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s AND last_command<%s",
@@ -449,7 +599,7 @@ def choose_plan(
         ).fetchone()
         if not row:
             previous = db.execute(
-                """SELECT COALESCE(receipt, article_plan->>'receipt')
+                """SELECT COALESCE(receipt, article_plan->>'receipt'),note_id,private,article_jobs.receipt IS NOT NULL
                    FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
                    WHERE bot_id=%s AND chat_id=%s AND article_plan->>'decision'=%s""",
                 (bot_id, owner_id, data),
@@ -457,6 +607,14 @@ def choose_plan(
             if not previous:
                 return None
             if previous[0]:
+                if match := match_receipt(db, vault, previous[1]):
+                    return PlanStatus(match.text[:200])
+                if (
+                    previous[3]
+                    and not previous[2]
+                    and not allowed(db, vault, previous[1], bookmark=True)
+                ):
+                    return PlanStatus(RESTRICTED)
                 return PlanStatus(str(previous[0])[:200])
             return PlanStatus(
                 "Задача принята. Проверьте результат записи."
@@ -467,6 +625,13 @@ def choose_plan(
         plan = Plan(**stored)
         if action not in plan.buttons():
             return None
+        if action != "cancel" and restricted(db, vault, identifier, plan):
+            return RESTRICTED
+        if plan.rows and action not in ("note", "cancel"):
+            if action == "save":
+                return enqueue(db, vault, identifier, plan, data, now)
+            edit(plan, action)
+            return store_plan(db, vault, identifier, plan)
         if action in ("inline", "split", "standalone"):
             plan.screen = "standalone" if action == "standalone" else "linked"
             plan.separate = str(uuid4()) if action == "split" else ""
@@ -479,6 +644,12 @@ def choose_plan(
             return store_plan(db, vault, identifier, plan)
         if action == "drop":
             plan.screen = "article"
+            return store_plan(db, vault, identifier, plan)
+        if action in ("special", "ordinary"):
+            plan.source_kind = identify(plan.url) if action == "special" else "article"
+            plan.editing = ""
+            if not plan.private and plan.scope == "bookmark":
+                plan.scope = "auto"
             return store_plan(db, vault, identifier, plan)
         if action in SCOPES:
             plan.editing = ""
@@ -533,19 +704,22 @@ def choose_plan(
                     "UPDATE article_jobs SET grant_token=%s WHERE note_id=%s",
                     (grant(db, vault, identifier), identifier),
                 )
-            return identifier
+            return None if assign(db, identifier, now) else identifier
     return standalone(database, vault, identifier, now)
 
 
-def pending_previews(database: str, bot_id: int, owner_id: int) -> list[Plan]:
+def pending_previews(
+    database: str, bot_id: int, owner_id: int, vault: Path
+) -> list[Plan]:
     with psycopg.connect(database) as db:
         return [
-            Plan(**plan)
-            for (plan,) in db.execute(
-                """SELECT article_plan FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
+            plan
+            for identifier, stored in db.execute(
+                """SELECT note_id,article_plan FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
                 AND article_preview_pending AND article_plan->>'token'<>'' ORDER BY message_id""",
                 (bot_id, owner_id),
             )
+            if not restricted(db, vault, identifier, plan := Plan(**stored))
         ]
 
 

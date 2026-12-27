@@ -16,6 +16,9 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
+from second_brain import note_analysis
+from second_brain.ai import AI
+from second_brain.material_actions import forward_actions
 from second_brain.note_reminders import (
     answer_time,
     initialize_reminders,
@@ -30,6 +33,7 @@ from second_brain.notes import (
     note_buttons,
     private_reply,
     read_note,
+    read_subject,
     valid_reply,
 )
 from second_brain.privacy import privacy_mode
@@ -59,7 +63,13 @@ def navigate(session: TaskSession, data: str, now: datetime, zone: str) -> View:
             return source_view(db, session, identifier, int(action[4:] or 0))
         if action in ("save", "cancel"):
             return decide(db, session, identifier, cancel=action == "cancel")
-        note = read_note(db, session, identifier)
+        note = (
+            read_note(db, session, identifier)
+            if action == "edit"
+            else read_subject(db, session, identifier)
+        )
+        if action.startswith("open"):
+            return page(db, note, int(action[4:] or 0), article=note.article)
     if action == "edit":
         if not note.editable:
             return View(note.lock + OBSIDIAN)
@@ -76,7 +86,7 @@ def navigate(session: TaskSession, data: str, now: datetime, zone: str) -> View:
                 inline_keyboard=[[button("Назад", f"open{index}", identifier)]]
             ),
         )
-    return page(note, index)
+    return View(STALE)
 
 
 def source_view(db: Connection, session: TaskSession, token: UUID, index: int) -> View:
@@ -111,7 +121,7 @@ def source_view(db: Connection, session: TaskSession, token: UUID, index: int) -
             "Источник недоступен или задача изменилась. Проверьте файл в Obsidian.",
             InlineKeyboardMarkup(inline_keyboard=[[back_to_task(token)]]),
         )
-    return page(note, index, token, article)
+    return page(db, note, index, token, article and not note.forwarded)
 
 
 def back_to_task(token: UUID) -> InlineKeyboardButton:
@@ -119,7 +129,11 @@ def back_to_task(token: UUID) -> InlineKeyboardButton:
 
 
 def page(
-    note: Note, index: int, task_token: UUID | None = None, article: bool = False
+    db: Connection,
+    note: Note,
+    index: int,
+    task_token: UUID | None = None,
+    article: bool = False,
 ) -> View:
     identifier = note.identifier
     action = "read" if task_token else "open"
@@ -141,15 +155,33 @@ def page(
                 button("Далее", f"{action}{index + 1}", task_token or identifier)
             )
         rows.append(pages)
+    if article or note.forwarded:
+        from second_brain.source_revisions import buttons, controls, summary_button
+
+        versions = (
+            controls(identifier)
+            if article
+            else buttons(identifier, history="История версий")
+        )
+        rows.extend(versions.inline_keyboard)
+        if note.forwarded:
+            rows.append([summary_button(identifier)])
+    if note.forwarded:
+        rows.extend(forward_actions(db, identifier))
     if not article:
         rows.append([button("🔔 Напомнить", "remind", identifier)])
     if task_token:
         rows.append([back_to_task(task_token)])
     else:
-        rows.append([button("Исправить текст", "edit", identifier)])
+        if not note.forwarded and not article:
+            rows.append([button("Исправить текст", "edit", identifier)])
+            if actions := note_analysis.controls(db, note):
+                rows.append(actions)
         rows.append([button("Сведения о файле", f"info{index}", identifier)])
         rows.append([button("Назад", "back", identifier)])
-    title = "📄 Статья" if article else "📝 Заметка"
+    title = (
+        "📄 Пересылка" if note.forwarded else "📄 Статья" if article else "📝 Заметка"
+    )
     return View(
         f"{note.lock}{title}{position}\n\n{chunks[index]}",
         InlineKeyboardMarkup(inline_keyboard=rows),
@@ -158,6 +190,7 @@ def page(
 
 def initialize_edits(db: Connection) -> None:
     initialize_reminders(db)
+    note_analysis.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS note_edits (
         bot_id bigint NOT NULL, owner_id bigint NOT NULL, prompt_id bigint NOT NULL,
         note_id uuid NOT NULL, token uuid UNIQUE, version text, replacement text,
@@ -288,11 +321,18 @@ async def show_note(
     zone: str,
     *,
     back: str = "",
+    ai: AI | None = None,
 ) -> bool:
     view: View | None
     try:
         if isinstance(event, str):
-            view = await asyncio.to_thread(navigate, session, event, now, zone)
+            _, action, token = event.split(":")
+            if ai and action in ("structure", "develop", "apply", "discard"):
+                view = await asyncio.to_thread(
+                    note_analysis.analyze, ai, action, UUID(hex=token)
+                )
+            else:
+                view = await asyncio.to_thread(navigate, session, event, now, zone)
         else:
             view = await asyncio.to_thread(propose, session, event, now, zone)
         if not view:
@@ -300,6 +340,7 @@ async def show_note(
     except (
         ValueError,
         TypeError,
+        KeyError,
         YAMLError,
         RecursionError,
         OverflowError,

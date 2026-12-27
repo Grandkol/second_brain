@@ -14,6 +14,7 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
+from second_brain.article_access import allowed
 from second_brain.privacy import open_folder, open_sources, privacy_mode
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter
@@ -26,6 +27,8 @@ class Note(NamedTuple):
     raw: bytes
     body: str
     private: bool
+    forwarded: bool = False
+    article: bool = False
 
     @property
     def version(self) -> str:
@@ -33,7 +36,11 @@ class Note(NamedTuple):
 
     @property
     def text(self) -> str:
-        return re.split(r"\n\n(?=!\[\[|## Связи(?:\n|$))", self.body, maxsplit=1)[0]
+        return re.split(
+            r"\n\n(?=!\[\[|## (?:Связи|Структура AI|Дополнения AI)(?:\n|$))",
+            self.body,
+            maxsplit=1,
+        )[0]
 
     @property
     def editable(self) -> bool:
@@ -68,19 +75,26 @@ class Note(NamedTuple):
 
 
 def read_note(
-    db: Connection, session: TaskSession, identifier: UUID, *, article: bool = False
+    db: Connection,
+    session: TaskSession,
+    identifier: UUID,
+    *,
+    article: bool = False,
+    match_private: bool | None = None,
 ) -> Note:
     capture = db.execute(
-        """SELECT private FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
-        AND pending_text IS NULL AND (
+        """SELECT private,EXISTS(SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id AND scope='forward')
+        FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
+        AND ((batch IS NOT NULL AND plan->>'note'=%s AND (plan->>'saved')::int>0) OR (pending_text IS NULL AND (
           (article_plan IS NULL AND ((kind='note' AND note_id=%s) OR source_id=%s)
-           AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id))
+           AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id AND scope<>'forward'))
           OR article_plan->>'separate'=%s OR (%s AND note_id=%s
             AND EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id))
-        )""",
+        )))""",
         (
             session.bot_id,
             session.owner_id,
+            str(identifier),
             identifier,
             identifier,
             str(identifier),
@@ -90,6 +104,7 @@ def read_note(
     ).fetchone()
     if not capture:
         raise ValueError("Unknown note")
+    forwarded = bool(capture[1])
     found = None
     for folder, dirs, names in walk_active(session.vault):
         if folder == session.vault and ".trash" in dirs:
@@ -108,7 +123,13 @@ def read_note(
                 found
                 or ".sync-conflict-" in name.lower()
                 or fields.get("type", "note")
-                not in (("article", "bookmark") if article else ("note",))
+                not in (
+                    ("forward",)
+                    if forwarded
+                    else ("article", "bookmark")
+                    if article
+                    else ("note",)
+                )
                 or fields.get("source") != "telegram"
                 or not isinstance(fields.get("private", False), bool)
             ):
@@ -136,12 +157,48 @@ def read_note(
                     OverflowError,
                 ):
                     private = True
-            if article:
+            # Background matching uses the incoming material's privacy class.
+            # Interactive reads must still check the current chat mode.
+            if match_private is not None:
+                if bool(private) != match_private or (
+                    not private
+                    and not allowed(
+                        db, session.vault, identifier, bookmark=True, report=True
+                    )
+                ):
+                    raise ValueError("Different privacy class")
+            elif (
+                (article or forwarded)
+                and not privacy_mode(db, session.bot_id, session.owner_id)[0]
+                and (
+                    private or not allowed(db, session.vault, identifier, bookmark=True)
+                )
+            ):
+                raise ValueError("Private material requires private mode")
+            if article and not forwarded:
                 body = f"{fields.get('url', '')}\n\n{body}"
-            found = Note(identifier, path, raw, body, bool(private))
+            found = Note(
+                identifier,
+                path,
+                raw,
+                body,
+                bool(private),
+                forwarded,
+                article and not forwarded,
+            )
     if not found:
         raise ValueError("Missing note")
     return found
+
+
+def read_subject(db: Connection, session: TaskSession, identifier: UUID) -> Note:
+    article = (
+        db.execute(
+            "SELECT FROM article_jobs WHERE note_id=%s", (identifier,)
+        ).fetchone()
+        is not None
+    )
+    return read_note(db, session, identifier, article=article)
 
 
 def button(label: str, action: str, identifier: UUID) -> InlineKeyboardButton:
