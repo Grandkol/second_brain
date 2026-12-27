@@ -103,8 +103,7 @@ def test_site_grant_never_opens_ai_access(tmp_path: Path) -> None:
     assert not analyze(app) and not model.inputs
     assert "Резерв $0,00 · Остаток $15,00" in app.message("/budget", 3).text
     article(app)
-    assert analyze(app)
-    assert len(model.inputs) == 1 and "ClosedMarker" not in model.inputs[0]
+    assert not analyze(app) and not model.inputs
 
 
 def test_revoked_parent_blocks_provider_retry(tmp_path: Path) -> None:

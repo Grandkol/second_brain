@@ -240,7 +240,12 @@ class Task:
         return sha256(self.raw).hexdigest()
 
     def card(
-        self, at: datetime | None = None, *, zone: str | None = None, feedback: str = ""
+        self,
+        at: datetime | None = None,
+        *,
+        zone: str | None = None,
+        feedback: str = "",
+        source_url: str = "",
     ) -> str:
         state = {
             "active": "активна",
@@ -253,6 +258,10 @@ class Task:
             at, active=self.status == "active", display_zone=zone
         )
         details += series_hint(self.properties, self.schedule.due)
+        if source_url and source_url not in self.text:
+            link = f"\n\n🔗 {source_url}"
+            if len((details + link).encode("utf-16-le")) <= 7000:
+                details += link
         private = "\n🔒 Приватная задача" if self.properties.get("private") else ""
         prefix = feedback + "\n\n" if feedback else ""
         if self.status == "active":

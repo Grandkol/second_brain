@@ -20,6 +20,7 @@ from tests.test_capture import incoming
 pytestmark = pytest.mark.usefixtures("database")
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_grant_tracks_article_image_directory(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     app.message("/save_private", 1)
@@ -71,7 +72,7 @@ def test_invalid_privacy_blocks_even_explicit_choice(tmp_path: Path) -> None:
     source.write_text(source.read_text().replace("---\n", "---\nprivate: null\n", 1))
     reply_with_link(app)
     assert not download(app, illustrated)
-    app.click(app.messages[-1], "Текст и изображения")
+    app.click(app.messages[-1], "Только текст")
     assert not download(app, illustrated)
 
 
@@ -134,6 +135,7 @@ def test_optional_login_does_not_hide_public_article(tmp_path: Path) -> None:
     assert "Открытый текст" in str(app.read()["body"])
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_access_change_stops_first_download_with_private_partial_copy(
     tmp_path: Path,
 ) -> None:

@@ -83,7 +83,7 @@ def test_public_article_is_readable_without_remote_resources(tmp_path: Path) -> 
         and props["site"] == "Журнал"
         and props["published"] == "2025-01-01"
     )
-    assert str(props["id"]) in str(props["summary_link"]) and "saved_at" in props
+    assert "summary_link" not in props and "saved_at" in props
     body = str(props["body"])
     blocks = [
         "Первый.",

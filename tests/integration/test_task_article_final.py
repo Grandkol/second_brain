@@ -214,8 +214,7 @@ def test_only_versioned_summary_embed_in_article(tmp_path: Path) -> None:
     download(app, lambda _: response("<article>Текст ![[Другой документ]]</article>"))
     article = app.read()
     body = str(article["body"])
-    assert body.count("![[") == 1
-    assert f"![[05 Конспекты/{article['id']}-v1]]" in body.splitlines()
+    assert "![[" not in body and "summary_link" not in article
 
 
 def test_alias_disambiguates_task_and_note_links(tmp_path: Path) -> None:

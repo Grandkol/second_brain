@@ -2,14 +2,17 @@
 
 import os
 import re
+from collections import Counter
 from datetime import datetime
 from difflib import unified_diff
 from hashlib import sha256
 from itertools import zip_longest
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote, unquote
 from uuid import UUID, uuid5
 
+from second_brain import material_policy
 from second_brain.article_content import Article, escape
 from second_brain.article_paths import IMAGES, TELEGRAM_FILES
 from second_brain.material_actions import projects
@@ -64,9 +67,14 @@ def render(
         id=str(identifier),
         version=version,
         saved_at=now.isoformat(),
-        summary_link=summary,
     )
-    return task_markdown(fields, body + f"\n\n!{summary}")
+    fields.pop("source_length", None)
+    if material_policy.SOURCE_SUMMARIES:
+        fields["summary_link"] = summary
+        body += f"\n\n!{summary}"
+    else:
+        fields.pop("summary_link", None)
+    return task_markdown(fields, body)
 
 
 def web_version(note: Note, article: Article, scope: str, now: datetime) -> str:
@@ -75,7 +83,9 @@ def web_version(note: Note, article: Article, scope: str, now: datetime) -> str:
     fields.update(
         source_kind=saved.get("source_kind", "article"),
         type="article",
-        completeness="Текст" if scope == "text" else "Текст и доступные изображения",
+        completeness="Текст"
+        if material_policy.text_only(scope)
+        else "Текст и доступные изображения",
     )
     manifest = {}
     for url, (name, data) in article.images.items():
@@ -100,7 +110,7 @@ def archive(vault: Path, note: Note, base: str) -> dict[Path, bytes]:
     files: dict[Path, bytes] = {}
     fields["source_keys"] = list(frontmatter(base.encode())[0])
     summary = summary_file(vault, note.identifier, version, note.private)
-    if summary is not None:
+    if summary is not None and "summary_link" in fields:
         target = path.with_name(f"summary-v{version}.md")
         files[target] = summary
         body = body.replace(
@@ -122,6 +132,13 @@ def archive(vault: Path, note: Note, base: str) -> dict[Path, bytes]:
 def original_body(fields: dict[str, object], body: str) -> str:
     if fields["type"] == "bookmark":
         return str(fields.get("reason", ""))
+    if "summary_link" not in fields:
+        length = fields.get("source_length")
+        if length is None:
+            return body.rstrip()
+        if type(length) is not int or not 0 <= length <= len(body):
+            raise ValueError("Invalid source length")
+        return body[:length]
     marker = "!" + str(fields["summary_link"])
     head, sep, _ = body.rpartition(marker)
     if not sep:
@@ -214,9 +231,80 @@ def manual_content(fields: dict[str, object], body: str) -> str:
     return task_markdown({k: v for k, v in fields.items() if k not in relations}, body)
 
 
+def attachment_changes(
+    old: dict[str, object], new: dict[str, object]
+) -> dict[int, str]:
+    left = old.get("attachment_digests", [])
+    right = new.get("attachment_digests", [])
+    if not isinstance(left, list) or not isinstance(right, list):
+        raise TypeError("Invalid attachments")
+    changes = {}
+    for index, (previous, current) in enumerate(zip_longest(left, right), 1):
+        if index > len(right):
+            if previous:
+                changes[index] = "удалено"
+        elif not current:
+            changes[index] = "пропущено"
+        elif current != previous:
+            changes[index] = "заменено" if previous else "добавлено"
+    return changes
+
+
+def without_file_paths(text: str) -> str:
+    return re.sub(r"\((?:\.\./)*08%20[^()\s]+\)", "(вложение)", text)
+
+
+def article_changes(base: str, candidate: str, scope: str) -> str:
+    """Summarize web article changes without exposing source values or file names."""
+    if scope not in {"auto", "text", "images"}:
+        return ""
+    new, after = frontmatter(candidate.encode())
+    if new.get("source_kind") != "article":
+        return ""
+    old, before = frontmatter(base.encode())
+    changes = []
+    if old["type"] == "bookmark":
+        changes.append("текст статьи вместо закладки")
+    else:
+        first, second = original_body(old, before), original_body(new, after)
+        if "source_digest" in old:
+            changed = old["source_digest"] != new.get("source_digest")
+        else:
+            changed = without_file_paths(first) != without_file_paths(second)
+        if changed:
+            changes.append("текст")
+        links = re.compile(r"\]\((https?://[^)]+)\)")
+        if links.findall(first) != links.findall(second):
+            changes.append("ссылки")
+        for key in ("title", "author", "published", "site", "final_url"):
+            if old.get(key) != new.get(key):
+                changes.append(METADATA[key].lower())
+        if old.get("completeness") and old["completeness"] != new.get("completeness"):
+            changes.append(
+                "только текст"
+                if material_policy.text_only(scope)
+                else "текст и изображения"
+            )
+
+    lines = []
+    if changes:
+        lines.append("Изменения · " + ", ".join(changes))
+    if old.get("attachment_digests", []) != new.get("attachment_digests", []):
+        counts = Counter(attachment_changes(old, new).values())
+        if counts:
+            totals = [f"{label} {count}" for label, count in counts.items()]
+            lines.append("Изображения · " + ", ".join(totals))
+    return "\n".join(lines) or "Изменились сведения о статье"
+
+
+class Comparison(NamedTuple):
+    details: str
+    manual: bool
+
+
 def compare(
     db: Connection, session: TaskSession, note: Note, base: str, candidate: str
-) -> str:
+) -> Comparison:
     vault = session.vault
     old, before = frontmatter(base.encode())
     new, after = frontmatter(candidate.encode())
@@ -231,6 +319,7 @@ def compare(
             "private",
             "source_kind",
             "summary_link",
+            "source_length",
             "source_digest",
             "attachment_digests",
             "source_files",
@@ -239,38 +328,23 @@ def compare(
         raise ValueError("Unknown source edition")
     first = original_body(old, before)
 
-    def plain(text: str) -> str:
-        return re.sub(r"\((?:\.\./)*08%20[^()\s]+\)", "(вложение)", text)
-
-    text = delta(plain(first), plain(original_body(new, after)))
+    text = delta(
+        without_file_paths(first), without_file_paths(original_body(new, after))
+    )
     a, b = metadata(old), metadata(new)
     changes = [
         f"{METADATA[k]} · {a.get(k, '—')} → {b.get(k, '—')}"
         for k in sorted(a.keys() | b.keys())
         if a.get(k) != b.get(k)
     ]
-    files = []
-    left_files, right_files = (
-        old.get("attachment_digests", []),
-        new.get("attachment_digests", []),
-    )
-    if not isinstance(left_files, list) or not isinstance(right_files, list):
-        raise TypeError("Invalid attachments")
-    for i, (left, right) in enumerate(
-        zip_longest(left_files, right_files),
-        1,
-    ):
-        if not right:
-            files.append(f"№{i} пропущено")
-        elif left != right:
-            files.append(f"№{i} " + ("заменено" if left else "добавлено"))
+    files = [f"№{i} {status}" for i, status in attachment_changes(old, new).items()]
     if (
         not text
         and not changes
         and old.get("attachment_digests", []) == new.get("attachment_digests", [])
         and old.get("source_digest") == new.get("source_digest")
     ):
-        return ""
+        return Comparison("", False)
     manual = delta(manual_content(old, before), manual_content(current, current_body))
     links = linked(db, session, note)
     removed = blocks(first).keys() - blocks(original_body(new, after)).keys()
@@ -282,7 +356,7 @@ def compare(
         and summary_file(vault, note.identifier, number(old), note.private) is not None
     ):
         quotes += "\nКонспект останется у прежней версии."
-    return "\n".join(
+    details = "\n".join(
         [
             f"{note.lock}Версия {number(old)} → {number(new)}",
             "Текст\n" + (text or "Без изменений"),
@@ -293,6 +367,7 @@ def compare(
             "Ручные правки\n" + (manual or "нет"),
         ]
     )
+    return Comparison(details, bool(manual))
 
 
 def combine(note: Note, base: str, candidate: str) -> bytes:
@@ -300,12 +375,14 @@ def combine(note: Note, base: str, candidate: str) -> bytes:
     current, body = frontmatter(note.raw)
     fields, new = frontmatter(candidate.encode())
     for key, value in current.items():
+        if key in {"summary_link", "source_length"}:
+            continue
         if key not in old or (key not in fields and key not in METADATA):
             fields[key] = value
         elif old[key] != value and fields.get(key) != value:
             new += f"\n\nМоя правка · {key} — {value}"
     marker = original_body(old, before)
-    if old["type"] != "bookmark":
+    if old["type"] != "bookmark" and "summary_link" in old:
         marker = (
             before[: before.rindex("!" + str(old["summary_link"]))]
             + "!"

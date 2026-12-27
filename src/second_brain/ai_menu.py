@@ -9,6 +9,7 @@ import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from psycopg.types.json import Jsonb
 
+from second_brain import material_policy
 from second_brain.ai import AI, KINDS, STATES, BudgetWarning, dollars, revoke_ai
 from second_brain.comparison import comparison, stop_examples
 
@@ -94,6 +95,8 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
         if action == "models":
             labels = []
             for kind, (label, level) in KINDS.items():
+                if ai.retired(kind):
+                    continue
                 model = ai.model(state, kind)
                 labels.append(
                     f"{label} · {model.level} · {model.name}"
@@ -104,7 +107,11 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
             button("Сравнить на примерах", "compare")
             button("AI", "home")
             return page("\n".join(labels))
-        if action.startswith("pick:") and action[5:] in KINDS:
+        if (
+            action.startswith("pick:")
+            and action[5:] in KINDS
+            and not ai.retired(action[5:])
+        ):
             for token, m in choices.items():
                 button(
                     f"{m.level} · {m.name}",
@@ -120,7 +127,11 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
                 button("AI", "home")
                 return page("Настройки изменились. Откройте меню заново.")
             if choice == "set":
-                if update[3] not in KINDS or update[4] not in choices:
+                if (
+                    update[3] not in KINDS
+                    or ai.retired(update[3])
+                    or update[4] not in choices
+                ):
                     return AIPage("Модель недоступна.")
                 state.selected[update[3]] = choices[update[4]].name
             db.execute(
@@ -181,9 +192,10 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
                 ORDER BY (state IN ('review','approval','waiting','approved')) DESC,position DESC LIMIT 16 OFFSET %s""",
                 (*ai.owner, offset),
             ).fetchall()
-            buttons.append(
-                [InlineKeyboardButton(text="Конспекты", callback_data="sm:queue")]
-            )
+            if material_policy.SOURCE_SUMMARIES:
+                buttons.append(
+                    [InlineKeyboardButton(text="Конспекты", callback_data="sm:queue")]
+                )
             pending = db.execute(
                 """SELECT prompt FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
                 AND progress_id=0 AND prompt IS NOT NULL AND plan IS NULL ORDER BY message_id LIMIT 1""",
@@ -239,7 +251,7 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
             "SELECT preview FROM summary_settings WHERE bot_id=%s AND owner_id=%s",
             ai.owner[:2],
         ).fetchone()
-        if setting:
+        if setting and material_policy.SOURCE_SUMMARIES:
             buttons.append(
                 [
                     InlineKeyboardButton(

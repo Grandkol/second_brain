@@ -36,11 +36,7 @@ def test_post_plan_and_offline_copies(tmp_path: Path) -> None:
     requests = download(
         app, lambda r: picture(PNG) if "/image " in r else response(PAGE)
     )
-    assert (
-        len(requests) == 2
-        and "/fieldnotes/42?" in requests[0]
-        and "/image " in requests[1]
-    )
+    assert len(requests) == 1 and "/fieldnotes/42?" in requests[0]
     result = app.read()
     assert result["source_kind"] == "telegram" and result["url"] == POST
     assert result["published"] == "2026-10-04" and result["author"] == "Полевой журнал"
@@ -48,8 +44,7 @@ def test_post_plan_and_offline_copies(tmp_path: Path) -> None:
     copy = shutil.copytree(vault, tmp_path / "copy")
     for root in vault, copy:
         (file,) = root.rglob("*.md")
-        (image,) = root.rglob("*.png")
-        assert image.read_bytes() == PNG and image.name in file.read_text()
+        assert not list(root.rglob("*.png"))
         assert "Берёзы" in file.read_text() and "Сосед" not in file.read_text()
         assert "![[Подмена" not in file.read_text()
 

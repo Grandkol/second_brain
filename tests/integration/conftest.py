@@ -54,3 +54,19 @@ def offline_ai(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
     # Application code may have handled the transport failure.
     assert not unexpected, "Unexpected network access in AI scenario"
+
+
+@pytest.fixture
+def legacy_web_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build historical illustrated materials on the simulated site."""
+    from second_brain import material_policy
+
+    monkeypatch.setattr(material_policy, "WEB_IMAGES", True)
+
+
+@pytest.fixture
+def legacy_summaries(monkeypatch: pytest.MonkeyPatch, offline_ai: None) -> None:
+    """Exercise archived summary workflows exclusively with a fake provider."""
+    from second_brain import material_policy
+
+    monkeypatch.setattr(material_policy, "SOURCE_SUMMARIES", True)

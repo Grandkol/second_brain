@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
+from second_brain import material_policy
 from second_brain.ai_provider import Model, Object, Provider, Reply
 from second_brain.preferences import read_preferences
 from second_brain.task_versions import Connection, TaskSession
@@ -273,8 +274,13 @@ class AI:
                 or sum(self.totals(db, self.today(db))) * 10 >= state.monthly * 9
             )
 
+    def retired(self, kind: str) -> bool:
+        return kind in material_policy.RETIRED_AI and not (
+            material_policy.SOURCE_SUMMARIES and self.provider and self.provider.test
+        )
+
     def model(self, state: Account, kind: str) -> Model | None:
-        if not self.provider:
+        if not self.provider or self.retired(kind):
             return None
         name = state.selected.get(kind)
         return next(
@@ -497,6 +503,8 @@ class AI:
         max_output: int = 1024,
     ) -> bool:
         """Register a source reference only. The worker must re-read and validate it."""
+        if self.retired(kind):
+            return False
         with psycopg.connect(self.session.database) as db:
             state = self.lock(db)
             if not self.connected(state) or not self._allowed(db, allowed):
@@ -600,6 +608,8 @@ class AI:
         validate: Callable[[Object], bool] | None = None,
         max_output: int = 1024,
     ) -> Result:
+        if self.retired(kind):
+            return Result("disabled")
         timeout = (
             (self.expires - self.clock()).total_seconds()
             if self.expires

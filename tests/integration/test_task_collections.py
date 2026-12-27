@@ -39,9 +39,7 @@ def test_review_marked_and_visible_links_without_side_effects(tmp_path: Path) ->
         assert (
             initial.text.count("Обычный") == 3 and "Репозиторий GitHub" in initial.text
         )
-        assert (
-            "Обычная статья" in initial.text and "Текст и изображения" in initial.text
-        )
+        assert "Обычная статья" in initial.text and "Только текст" in initial.text
         app.click(initial, SAVE, sender=OWNER + 1)
         app.click(initial, SAVE, group=True)
         app.click(initial, "Исключить 1")

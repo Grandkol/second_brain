@@ -11,6 +11,7 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from second_brain import material_policy
 from second_brain.article_access import grant
 from second_brain.article_documents import Receipt, check_name
 from second_brain.article_paths import IMAGES
@@ -20,6 +21,7 @@ from second_brain.source_matches import CLOSED, INVALID, finish_match, match_rec
 from second_brain.source_versions import (
     HISTORY,
     archive,
+    article_changes,
     blocks,
     check_files,
     combine,
@@ -115,7 +117,10 @@ def request_check(
     )
     if private:
         options = {"text": "Только текст"}
-        if fields.get("source_kind") not in METADATA_ONLY:
+        if (
+            material_policy.WEB_IMAGES
+            and fields.get("source_kind") not in METADATA_ONLY
+        ):
             options["images"] = "Текст и изображения"
         options["cancel"] = "Отмена"
         return Receipt(
@@ -135,7 +140,8 @@ def controls(identifier: UUID) -> InlineKeyboardMarkup:
     options = buttons(
         identifier, check="Проверить обновление", history="История версий"
     )
-    options.inline_keyboard.append([summary_button(identifier)])
+    if material_policy.SOURCE_SUMMARIES:
+        options.inline_keyboard.append([summary_button(identifier)])
     return options
 
 
@@ -208,15 +214,25 @@ def review(
     candidate: str,
     matched: UUID | None,
 ) -> Receipt:
-    text = compare(db, session, note, original(db, note), candidate)
+    base = original(db, note)
+    text, manual = compare(db, session, note, base, candidate)
     if not text:
         return finish(
             db, token, matched, note.lock + "Нет изменений. Текущая версия сохранена."
         )
-    db.execute(
-        "UPDATE source_revisions SET state='review',candidate=%s,evidence=%s,snapshot=%s,source_path=%s WHERE token=%s",
+    row = db.execute(
+        "UPDATE source_revisions SET state='review',candidate=%s,evidence=%s,snapshot=%s,source_path=%s WHERE token=%s RETURNING scope",
         (candidate, text, snapshot(db, session, note, token), str(note.path), token),
-    )
+    ).fetchone()
+    if row and (changes := article_changes(base, candidate, row[0])):
+        if manual:
+            changes += "\nЕсть ваши правки. Проверьте их в разделе «Подробнее»."
+        return Receipt(
+            f"{note.lock}Обновить статью?\n\n{changes}",
+            buttons(
+                token, save="Подтвердить обновление", page0="Подробнее", cancel="Отмена"
+            ),
+        )
     return review_page(db, token, text, 0)
 
 
@@ -406,7 +422,11 @@ def choose_revision(
                     or current != permission
                     or (
                         action == "images"
-                        and frontmatter(note.raw)[0].get("source_kind") in METADATA_ONLY
+                        and (
+                            not material_policy.WEB_IMAGES
+                            or frontmatter(note.raw)[0].get("source_kind")
+                            in METADATA_ONLY
+                        )
                     )
                 ):
                     return CLOSED
@@ -441,7 +461,7 @@ def choose_revision(
                 or current != permission
                 or str(note.path) != path
                 or previous != snapshot(db, session, note, token)
-                or compare(db, session, note, base, candidate) != evidence
+                or compare(db, session, note, base, candidate).details != evidence
             ):
                 db.execute(
                     "UPDATE source_revisions SET state='stale' WHERE token=%s", (token,)
@@ -833,7 +853,7 @@ def install(session: TaskSession, token: UUID) -> Receipt:
             pending = note.raw != raw
             if pending and (
                 grant(db, vault, identifier, bookmark=True) != permission
-                or compare(db, session, note, base, candidate) != evidence
+                or compare(db, session, note, base, candidate).details != evidence
             ):
                 raise ValueError("Stale authorization")
             files: dict[Path, bytes] = {}
@@ -867,7 +887,12 @@ def install(session: TaskSession, token: UUID) -> Receipt:
                 replace_document(vault, note.path, before.raw, raw)
             if read_document(vault, note.path) != raw:
                 raise OSError("Unverified revision")
-            receipt = f"{note.lock}Сохранена версия {number(frontmatter(raw)[0])}."
+            changes = article_changes(base, candidate, scope)
+            receipt = (
+                f"{note.lock}Статья обновлена\n\n{changes}"
+                if changes
+                else f"{note.lock}Сохранена версия {number(frontmatter(raw)[0])}."
+            )
             db.execute(
                 "UPDATE article_jobs SET content=%s,path=%s,choice=NULL,receipt=%s,warning=%s,bookmark=false WHERE note_id=%s",
                 (
@@ -883,7 +908,7 @@ def install(session: TaskSession, token: UUID) -> Receipt:
                     "UPDATE article_jobs SET warning=%s,bookmark=false WHERE note_id=%s",
                     ("reason" in frontmatter(raw)[0], matched),
                 )
-            if not scope.startswith("restore"):
+            if material_policy.SOURCE_SUMMARIES and not scope.startswith("restore"):
                 from second_brain.summaries import enqueue
 
                 receipt += enqueue(db, vault, identifier, matched)

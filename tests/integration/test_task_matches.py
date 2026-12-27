@@ -84,6 +84,7 @@ def test_explicit_copy_is_once_and_next_input_selects_the_target(
 
 
 @pytest.mark.parametrize("difference", ["order", "replacement", "missing"])
+@pytest.mark.usefixtures("legacy_web_images")
 def test_same_text_different_addresses_and_image_order_are_reviewed_separately(
     tmp_path: Path,
     difference: str,

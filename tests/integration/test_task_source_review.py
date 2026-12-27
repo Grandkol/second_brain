@@ -96,6 +96,7 @@ def test_renamed_match_requires_fresh_task_confirmation(tmp_path: Path) -> None:
     assert read(saved)["due"] == "2026-10-06T15:00"
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_repeated_comparison_after_move_relinks_images(tmp_path: Path) -> None:
     import re
     from urllib.parse import unquote

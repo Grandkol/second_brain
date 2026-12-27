@@ -3,9 +3,10 @@
 import asyncio
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram import Bot
@@ -17,6 +18,7 @@ from aiogram.types import (
 )
 from psycopg.types.json import Jsonb
 
+from second_brain import material_policy
 from second_brain.article_access import allowed, grant
 from second_brain.article_documents import Receipt, standalone
 from second_brain.articles import ACCEPTED, accept
@@ -107,7 +109,7 @@ class Plan:
             for mode, label in SCOPES.items()
             if mode != self.scope and not (self.scope == "auto" and mode == "images")
         }
-        if self.source_kind in METADATA_ONLY:
+        if not material_policy.WEB_IMAGES or self.source_kind in METADATA_ONLY:
             scopes.pop("images", None)
             if self.scope == "auto":
                 scopes.pop("text", None)
@@ -207,7 +209,9 @@ class Plan:
         scope = (
             "Только ссылка без загрузки"
             if self.scope == "bookmark"
-            else SCOPES.get(self.scope, SCOPES["images"])
+            else SCOPES["text"]
+            if material_policy.text_only(self.scope)
+            else SCOPES["images"]
         )
         lines = [f"Проверьте план · {mode}", self.url]
         if self.task_only:
@@ -373,6 +377,24 @@ def multiple_tasks(text: str) -> bool:
     )
 
 
+def reading_instruction(text: str, planning: Planning) -> str:
+    """Resolve the owner's weekend rule only for a task sent with a source."""
+    today = planning.timing.created.astimezone(ZoneInfo(planning.timing.zone)).date()
+    weekend = today + timedelta(days=max(0, 5 - today.weekday()))
+    text = re.sub(
+        r"\b(?:на выходных|в выходные)\b",
+        weekend.isoformat(),
+        text,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(
+        r"\bэто\s+(?=(?:почитать|прочитать|разобрать|изучить|посмотреть)\b)",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
 def start_plan(
     database: str,
     vault: Path,
@@ -430,7 +452,7 @@ def start_plan(
         task = ""
         uncertain = False
         for line in text.splitlines():
-            intent = local_intent(line)
+            intent = local_intent(reading_instruction(line, planning))
             if intent != "note":
                 uncertain = intent is None
                 if task or multiple_tasks(line):
@@ -440,7 +462,7 @@ def start_plan(
                 task = line
             else:
                 comments.append(line)
-        entry = planning.parse(task, None)
+        entry = planning.parse(reading_instruction(task, planning), None)
         if not rows and re.fullmatch(
             r"прочитать(?: (?:завтра|сегодня)(?: вечером| в \d{1,2}(?::\d{2})?)?)?",
             task,
@@ -601,7 +623,7 @@ def answer_plan(
                     return store_plan(db, vault, identifier, plan)
                 plan.task = payload.text
                 plan.uncertain = False
-                entry = planning.parse(plan.task, None)
+                entry = planning.parse(reading_instruction(plan.task, planning), None)
             else:
                 due = re.sub(
                     r"https?://[^\s<>]+", " ", payload.text, flags=re.IGNORECASE
@@ -609,7 +631,9 @@ def answer_plan(
                 if not due:
                     plan.editing = "due"
                     return store_plan(db, vault, identifier, plan)
-                entry = planning.parse(plan.task, plan.known, due)
+                entry = planning.parse(
+                    plan.task, plan.known, reading_instruction(due, planning)
+                )
             if plan.editing != "wording" and not entry.warning and not entry.plan:
                 entry.warning = "Уточните дату или время задачи"
             plan.timing, plan.known, plan.warning = (

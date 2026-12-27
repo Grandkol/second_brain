@@ -16,7 +16,7 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
-from second_brain import note_analysis
+from second_brain import material_policy, note_analysis
 from second_brain.ai import AI
 from second_brain.material_actions import forward_actions
 from second_brain.note_reminders import (
@@ -164,7 +164,7 @@ def page(
             else buttons(identifier, history="История версий")
         )
         rows.extend(versions.inline_keyboard)
-        if note.forwarded:
+        if note.forwarded and material_policy.SOURCE_SUMMARIES:
             rows.append([summary_button(identifier)])
     if note.forwarded:
         rows.extend(forward_actions(db, identifier))

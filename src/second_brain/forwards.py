@@ -12,6 +12,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from psycopg.types.json import Jsonb
 from ruamel.yaml.error import YAMLError
 
+from second_brain import material_policy
 from second_brain.article_access import allowed
 from second_brain.article_content import escape
 from second_brain.article_documents import (
@@ -310,11 +311,11 @@ def publish_forward(
             TELEGRAM,
         )
         path = str(TELEGRAM / name)
-        summary = f"[[05 Конспекты/{identifier}-v1]]"
-        fields["summary_link"] = summary
-        content = task_markdown(
-            fields, forward_body(db, identifier) + "\n\n!" + summary
-        )
+        body = forward_body(db, identifier)
+        if material_policy.SOURCE_SUMMARIES:
+            fields["summary_link"] = f"[[05 Конспекты/{identifier}-v1]]"
+            body += f"\n\n!{fields['summary_link']}"
+        content = task_markdown(fields, body)
         with db.transaction():
             db.execute(
                 "UPDATE article_jobs SET path=%s, content=%s WHERE note_id=%s",
@@ -354,9 +355,10 @@ def publish_forward(
                 "UPDATE article_jobs SET receipt=%s,choice=%s WHERE note_id=%s",
                 (receipt, choice, identifier),
             )
-            from second_brain.summaries import enqueue_after_save
+            if material_policy.SOURCE_SUMMARIES:
+                from second_brain.summaries import enqueue_after_save
 
-            receipt = enqueue_after_save(db, vault, identifier, receipt)
+                receipt = enqueue_after_save(db, vault, identifier, receipt)
     except OSError:
         receipt = (
             "Запись пересылки не подтверждена. Проверьте файлы и перезапустите бота."
@@ -389,7 +391,8 @@ def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup |
         from second_brain.source_revisions import summary_button
 
         rows.extend(buttons(identifier, history="История версий").inline_keyboard)
-        rows.append([summary_button(identifier)])
+        if material_policy.SOURCE_SUMMARIES:
+            rows.append([summary_button(identifier)])
         rows.append(
             [
                 button("Открыть материал", "open", identifier),
