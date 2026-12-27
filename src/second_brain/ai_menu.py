@@ -1,13 +1,14 @@
 import re
 from datetime import date
 from decimal import Decimal
+from hashlib import sha256
 from uuid import UUID
 
 import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from psycopg.types.json import Jsonb
 
-from second_brain.ai import AI, KINDS, STATES, dollars
+from second_brain.ai import AI, KINDS, STATES, dollars, revoke_ai
 from second_brain.article_documents import Receipt
 
 
@@ -21,6 +22,7 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
         return Receipt(text, InlineKeyboardMarkup(inline_keyboard=buttons))
 
     models = ai.provider.models if ai.provider else ()
+    choices = {sha256(m.name.encode()).hexdigest()[:16]: m for m in models}
     action = command.removeprefix("ai:")
     if settle := re.fullmatch(
         r"/ai сверка ([0-9a-f]{32}) (\d{1,5}(?:[.,]\d{1,12})?)", action
@@ -70,24 +72,24 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
             button("AI", "home")
             return page("\n".join(labels))
         if action.startswith("pick:") and action[5:] in KINDS:
-            for index, m in enumerate(models):
+            for token, m in choices.items():
                 button(
                     f"{m.level} · {m.name}",
-                    f"set:{state.revision}:{action[5:]}:{index}",
+                    f"set:{state.revision}:{action[5:]}:{token}",
                 )
             button("Назад", "models")
             return page("Выберите модель" if models else "Нет разрешённых моделей.")
         if update := re.fullmatch(
-            r"(pause|resume|off|on|set):(\d+)(?::([a-z]+):(\d+))?", action
+            r"(pause|resume|off|on|set):(\d+)(?::([a-z]+):([0-9a-f]{16}))?", action
         ):
             choice = update[1]
             if int(update[2]) != state.revision:
                 button("AI", "home")
                 return page("Настройки изменились. Откройте меню заново.")
             if choice == "set":
-                if update[3] not in KINDS or int(update[4]) >= len(models):
+                if update[3] not in KINDS or update[4] not in choices:
                     return Receipt("Модель недоступна.")
-                state.selected[update[3]] = models[int(update[4])].name
+                state.selected[update[3]] = choices[update[4]].name
             db.execute(
                 """UPDATE ai_accounts SET revision=revision+1,enabled=%s,paused=%s,selected=%s,
                 failure=CASE WHEN %s AND failure='key' THEN '' ELSE failure END
@@ -100,6 +102,8 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
                     *ai.owner,
                 ),
             )
+            if choice == "off":
+                revoke_ai(db, *ai.owner)
             state = ai.lock(db)
         if grant := re.fullmatch(r"approve:([0-9a-f]{32}):(\d+)", action):
             if state.revision != int(grant[2]) or not ai.connected(state):
@@ -116,7 +120,7 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
             )
         if cancel := re.fullmatch(r"cancel:([0-9a-f]{32})", action):
             stopped = db.execute(
-                """UPDATE ai_jobs SET state='cancelled' WHERE bot_id=%s AND owner_id=%s AND test=%s
+                """UPDATE ai_jobs SET state='cancelled',blocked=NULL WHERE bot_id=%s AND owner_id=%s AND test=%s
                 AND job=%s AND state IN ('waiting','approval','approved')""",
                 (*ai.owner, UUID(cancel[1])),
             ).rowcount
@@ -138,8 +142,9 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
             )
         if browse := re.fullmatch(r"queue(?::(\d{1,8}))?", action):
             offset = int(browse[1] or "0")
+            ai.ready_job(db, state, sum(ai.totals(db, ai.today(db)), Decimal(0)))
             jobs = db.execute(
-                """SELECT kind,state,job,quote,revision,priority,resumes FROM ai_jobs WHERE bot_id=%s AND owner_id=%s AND test=%s
+                """SELECT kind,state,job,quote,revision,priority,resumes,blocked FROM ai_jobs WHERE bot_id=%s AND owner_id=%s AND test=%s
                 ORDER BY (state IN ('review','approval','waiting','approved')) DESC,position DESC LIMIT 16 OFFSET %s""",
                 (*ai.owner, offset),
             ).fetchall()
@@ -148,7 +153,7 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
             if len(jobs) > 15:
                 button("Далее", f"queue:{offset + 15}")
                 jobs = jobs[:15]
-            for _, status, job, quote, revision, priority, resumes in jobs:
+            for _, status, job, quote, revision, priority, resumes, _ in jobs:
                 if (
                     priority >= 2
                     and status in ("temporary", "key")
@@ -159,7 +164,7 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
                     button(f"Отменить · {job.hex[:8]}", f"cancel:{job.hex}")
                 if status == "approval":
                     button(
-                        f"Доплатить до {dollars(quote)}",
+                        f"Доплатить до {dollars(quote, exact=True)}",
                         f"approve:{job.hex}:{revision}",
                     )
             button("AI", "home")
@@ -168,9 +173,9 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
                     [
                         "Очередь AI",
                         *(
-                            f"{job.hex[:8]} · {KINDS[k][0]} · {STATES[s]}"
+                            f"{job.hex[:8]} · {KINDS[k][0]} · {STATES[blocked or s]}"
                             + (f"\n/ai сверка {job.hex} СУММА" if s == "review" else "")
-                            for k, s, job, _, _, _, _ in jobs
+                            for k, s, job, _, _, _, _, blocked in jobs
                         ),
                     ]
                 )
@@ -191,5 +196,5 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
         if state.failure:
             status += f" · {STATES[state.failure]}"
         return page(
-            f"AI {status} · {'тестовый режим' if ai.owner[2] else 'OpenAI'}\nФон {'приостановлен' if state.paused else 'доступен'}\nПорог доплаты {dollars(state.threshold)} · /ai порог 0,05"
+            f"AI {status} · {'тестовый режим' if ai.owner[2] else 'OpenAI'}\nФон {'приостановлен' if state.paused else 'доступен'}\nПорог доплаты {dollars(state.threshold, exact=True)} · /ai порог 0,05"
         )

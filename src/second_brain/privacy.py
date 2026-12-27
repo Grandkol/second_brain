@@ -6,6 +6,7 @@ from uuid import UUID
 import psycopg
 from ruamel.yaml.error import YAMLError
 
+from second_brain.ai import revoke_ai
 from second_brain.task_versions import head
 from second_brain.tasks import frontmatter
 from second_brain.vault import (
@@ -51,7 +52,7 @@ def privacy_command(
 ) -> str:
     with psycopg.connect(database) as db:
         enabled, once = privacy_mode(db, bot_id, owner_id)
-        db.execute(
+        changed = db.execute(
             """UPDATE capture_privacy SET last_command=%s,enabled=%s,once=%s
                WHERE bot_id=%s AND owner_id=%s AND last_command < %s""",
             (
@@ -62,7 +63,9 @@ def privacy_command(
                 owner_id,
                 message_id,
             ),
-        )
+        ).rowcount
+        if changed and command == "/private_on":
+            revoke_ai(db, bot_id, owner_id)
         enabled, once = privacy_mode(db, bot_id, owner_id)
     status = (
         "🔒 Приватный режим включён. Для выхода отправьте /private_off."
