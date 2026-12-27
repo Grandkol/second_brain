@@ -16,6 +16,7 @@ from aiogram.types import (
 from ruamel.yaml.error import YAMLError
 
 from second_brain.article_access import allowed
+from second_brain.article_content import escape, link
 from second_brain.article_http import Unavailable, check_url
 from second_brain.privacy import open_folder, open_sources, privacy_mode
 from second_brain.task_versions import Connection, TaskSession
@@ -213,6 +214,23 @@ def task_source_url(session: TaskSession, task: Task) -> str:
                 return ""
             fields, _ = frontmatter(note.raw)
             url = fields.get("url")
+            if note.forwarded and not url:
+                # A hidden sender has no public post address. Only show a single
+                # supplied link if it is still present in the accessible copy.
+                urls = {
+                    u
+                    for (links,) in db.execute(
+                        "SELECT post->>'links' FROM forward_parts WHERE note_id=%s",
+                        (identifier,),
+                    )
+                    for u in (links or "").splitlines()
+                    if u
+                }
+                if len(urls) != 1:
+                    return ""
+                url = urls.pop()
+                if escape(url) not in note.body and f"]({link(url)})" not in note.body:
+                    return ""
             if not isinstance(url, str) or re.search(r"[\s\x00-\x1f]", url):
                 return ""
             check_url(url)

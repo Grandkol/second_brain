@@ -168,3 +168,96 @@ def test_read_tomorrow_without_time(tmp_path: Path) -> None:
     assert read(task)["due"] == "2026-10-06"
     assert URL in app.open_task(app.message("/tasks", 6)).text
     assert_local(app, model)
+
+
+def test_reading_comment_and_resent_link(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.message(URL, 2)
+    download(app, lambda _: PAGE)
+    (article,) = tmp_path.rglob("*.md")
+    app.sent = app.now = datetime.fromisoformat("2026-10-06T18:00:00+03:00")
+    app.message("Прочитать завтра", 10)
+    (task,) = (tmp_path / "Inbox").glob("*.md")
+    app.message(URL, 11)
+    assert asyncio.run(process(app))
+    app.click(app.messages[-1], "Проверить обновление")
+    download(app, lambda _: response("<article>Изменённая статья</article>"))
+    app.click(app.messages[-1], "Подтвердить обновление")
+    app.restart()
+    card = app.open_task(app.message("/tasks", 15))
+    assert URL in card.text and "Читать статью" in visible(card)
+    assert read(task)["source_id"] == read(article)["id"]
+    assert read(task)["due"] == "2026-10-07"
+    assert read(task)["body"] == "Прочитать завтра"
+    assert read(article)["version"] == 2
+    assert len(list((tmp_path / "Inbox").glob("*.md"))) == 1
+    assert not list((tmp_path / "04 Задачи").glob("*.md"))
+
+
+@pytest.mark.parametrize("kind", ["page", "bookmark", "forward", "hidden"])
+def test_forward_comment_reminder(tmp_path: Path, kind: str) -> None:
+    model = Analyst()
+    app = Scenario(tmp_path, provider=model.provider)
+    app.sent = app.now = datetime.fromisoformat("2026-10-05T18:00+03:00")
+    app.message("Прочитать завтра в 11", 20)
+    expected = URL
+    if kind in {"forward", "hidden"}:
+        app.feed(
+            incoming(
+                text=URL,
+                message_id=21,
+                date=app.sent,
+                forward_origin=CHANNEL if kind == "forward" else HIDDEN,
+            )
+        )
+        assert asyncio.run(process(app))
+        if kind == "forward":
+            expected = "https://t.me/cosmos/345"
+    else:
+        app.message(URL, 21)
+        download(app, lambda _: response(status=503) if kind == "bookmark" else PAGE)
+    app.tick("2026-10-05T18:00:02+03:00")
+    (task,) = (tmp_path / "Inbox").glob("*.md")
+    (source,) = (tmp_path / "02 Материалы").rglob("*.md")
+    assert read(task)["source_id"] == read(source)["id"]
+    assert source.stem in str(read(task)["source_link"])
+    raw = task.read_bytes()
+    app.restart()
+    (alarm,) = app.tick("2026-10-06T11:00+03:00")
+    app.click(alarm, "Открыть задачу")
+    assert expected in app.messages[-1].text
+    assert task.read_bytes() == raw
+    assert_local(app, model)
+
+
+@pytest.mark.parametrize(
+    "reason", ["later", "gap", "command", "other", "edited", "private", "several"]
+)
+def test_unrelated_task_stays_unlinked(tmp_path: Path, reason: str) -> None:
+    from datetime import timedelta
+
+    app = Scenario(tmp_path)
+    app.sent = app.now = datetime.fromisoformat("2026-10-05T18:00+03:00")
+    app.message(
+        {"command": "/task Прочитать завтра", "other": "Прочитать завтра книгу"}.get(
+            reason, "Прочитать завтра"
+        ),
+        10,
+    )
+    (task,) = (tmp_path / "Inbox").glob("*.md")
+    if reason == "edited":
+        task.write_text(task.read_text() + "\nМоя правка")
+    before = task.read_bytes()
+    if reason == "later":
+        app.sent += timedelta(seconds=1)
+    app.message(URL, 12 if reason == "gap" else 11)
+    if reason == "several":
+        app.message("http://example.test/other", 12)
+    download(app, lambda _: PAGE)
+    if reason == "private":
+        (article,) = (tmp_path / "02 Материалы").rglob("*.md")
+        (article.parent / ".private").touch()
+    app.restart()
+    app.tick("2026-10-05T18:00:05+03:00")
+    assert task.read_bytes() == before
+    assert "source_id" not in read(task)

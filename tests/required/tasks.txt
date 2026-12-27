@@ -1337,3 +1337,15 @@ tests/integration/test_task_source_capture.py::test_weekend_without_time[10-10]
 tests/integration/test_task_source_capture.py::test_weekend_without_time[11-11]
 tests/integration/test_task_source_capture.py::test_upgrade_retires_pending_summaries
 tests/integration/test_task_source_capture.py::test_read_tomorrow_without_time
+tests/integration/test_task_source_capture.py::test_reading_comment_and_resent_link
+tests/integration/test_task_source_capture.py::test_forward_comment_reminder[page]
+tests/integration/test_task_source_capture.py::test_forward_comment_reminder[bookmark]
+tests/integration/test_task_source_capture.py::test_forward_comment_reminder[forward]
+tests/integration/test_task_source_capture.py::test_forward_comment_reminder[hidden]
+tests/integration/test_task_source_capture.py::test_unrelated_task_stays_unlinked[later]
+tests/integration/test_task_source_capture.py::test_unrelated_task_stays_unlinked[gap]
+tests/integration/test_task_source_capture.py::test_unrelated_task_stays_unlinked[command]
+tests/integration/test_task_source_capture.py::test_unrelated_task_stays_unlinked[other]
+tests/integration/test_task_source_capture.py::test_unrelated_task_stays_unlinked[edited]
+tests/integration/test_task_source_capture.py::test_unrelated_task_stays_unlinked[private]
+tests/integration/test_task_source_capture.py::test_unrelated_task_stays_unlinked[several]
