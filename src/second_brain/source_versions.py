@@ -451,3 +451,39 @@ def restored(vault: Path, note: Note, raw: bytes, now: datetime) -> str:
         number(active) + 1,
         now,
     )
+
+
+def references(vault: Path, identifier: UUID, raw: bytes) -> dict[str, str]:
+    """Recover the claim index from Markdown without consulting the AI queue."""
+    fields, body = frontmatter(raw)
+    version = number(fields)
+    if fields.get("private", False) is not False:
+        raise ValueError("Restricted edition")
+    check_files(vault, fields, body, identifier, False)
+    active = summary_file(vault, identifier, version, False)
+    if fields["type"] == "source_version" and "summary_digest" in fields:
+        path = HISTORY / identifier.hex / f"summary-v{version}.md"
+        if not open_folder(vault, path.parent):
+            raise ValueError("Restricted archive")
+        active = read_document(vault, path)
+    if not active:
+        return {}
+    header, _ = frontmatter(active)
+    if (
+        header["source_id"] != str(identifier)
+        or header["version"] != version
+        or header.get("private", False) is not False
+        or header["type"] != "summary"
+    ):
+        raise ValueError("Unknown summary")
+    items = header["evidence"]
+    earlier = header.get("earlier_evidence", [])
+    if not isinstance(items, list) or not isinstance(earlier, list):
+        raise TypeError("Invalid evidence")
+    return {
+        item["block"]: item["text"]
+        for item in items + earlier
+        if isinstance(item, dict)
+        and isinstance(item.get("text"), str)
+        and re.fullmatch("[0-9a-f]{12}", item["block"])
+    }

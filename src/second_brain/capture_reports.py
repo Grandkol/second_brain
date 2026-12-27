@@ -27,7 +27,8 @@ from second_brain.notes import button
 from second_brain.preferences import read_preferences
 from second_brain.privacy import privacy_mode
 from second_brain.source_matches import INVALID
-from second_brain.summaries import control, costs
+from second_brain.summaries import costs
+from second_brain.summary_review import control
 from second_brain.summary_source import source
 from second_brain.task_versions import Connection, TaskSession
 
