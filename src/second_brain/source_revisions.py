@@ -28,6 +28,7 @@ from second_brain.source_versions import (
     history,
     number,
     original_body,
+    references,
     relocate,
     restored,
     web_version,
@@ -360,7 +361,7 @@ def choose_revision(
         with psycopg.connect(session.database) as db:
             if action in ("late", "decline"):
                 return late_decision(db, session, token, action, query_id)
-            if action.startswith(("history", "read", "cite", "restore")):
+            if action.startswith(("history", "read", "cite", "ref", "restore")):
                 return browse(
                     db,
                     session,
@@ -501,7 +502,7 @@ def browse(
         if not versions:
             return Receipt("Здесь пока только закладка.")
         return Receipt("\n".join(lines), buttons(identifier, **options))
-    match = re.fullmatch(r"(read|cite|restore)(\d+)(?:-([0-9a-f]+))?", action)
+    match = re.fullmatch(r"(read|cite|ref|restore)(\d+)(?:-([0-9a-f]+))?", action)
     if not match:
         return CLOSED
     version = int(match[2])
@@ -530,6 +531,33 @@ def browse(
             + (text[:2000] if text else "Точный блок утрачен или неоднозначен."),
             buttons(identifier, **options),
         )
+    from second_brain.article_access import allowed
+
+    claims: dict[str, str] = {}
+    if (
+        not private
+        and not note.private
+        and allowed(db, session.vault, identifier, bookmark=True)
+    ):
+        try:
+            claims = references(session.vault, identifier, raw)
+        except INVALID:
+            pass
+    if match[1] == "ref":
+        block = match[3]
+        if block not in claims:
+            return CLOSED
+        paragraph = passages.get(block, "")
+        offset = max(0, paragraph.find(claims[block]) - 500)
+        return Receipt(
+            f"Версия {version} · {block}\n\n"
+            + (
+                paragraph[offset : offset + 1800]
+                if paragraph
+                else "Точный блок утрачен или неоднозначен."
+            ),
+            buttons(identifier, **{f"read{version}": "Открыть версию"}),
+        )
     start = int(match[3] or 0)
     options = {
         f"cite{version}-{key}": f"Цитата {i}"
@@ -537,7 +565,14 @@ def browse(
             list(passages)[start * 10 : start * 10 + 10], start * 10 + 1
         )
     }
-    if len(body) > (start + 1) * 1800 or len(passages) > (start + 1) * 10:
+    for i, block in enumerate(
+        list(claims)[start * 10 : start * 10 + 10], start * 10 + 1
+    ):
+        options[f"ref{version}-{block}"] = f"Из конспекта {i}"
+    if (
+        len(body) > (start + 1) * 1800
+        or max(len(passages), len(claims)) > (start + 1) * 10
+    ):
         options[f"read{version}-{start + 1}"] = "Далее"
     if version < active:
         options[f"restore{version}"] = "Восстановить"

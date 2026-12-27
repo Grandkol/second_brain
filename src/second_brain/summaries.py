@@ -19,6 +19,13 @@ from second_brain.notes import button
 from second_brain.source_matches import INVALID
 from second_brain.summary_evidence import INSTRUCTIONS, checked, problems, render
 from second_brain.summary_quality import alternative, current, quality_button
+from second_brain.summary_review import (
+    compare,
+    control,
+    linked,
+    regenerate,
+    review,
+)
 from second_brain.summary_source import Source, chunks, source
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter
@@ -36,8 +43,7 @@ def initialize_summaries(db: Connection) -> None:
             source_id uuid NOT NULL,origin uuid NOT NULL, version int NOT NULL,digest text NOT NULL,
             state text NOT NULL DEFAULT 'waiting', base text,jobs uuid[] NOT NULL,
             access_epoch bigint NOT NULL, parts jsonb NOT NULL DEFAULT '[]', model text,direct boolean NOT NULL DEFAULT false,
-            position bigint GENERATED ALWAYS AS IDENTITY,
-            UNIQUE(bot_id,owner_id,test,source_id,version)
+            position bigint GENERATED ALWAYS AS IDENTITY
         );
         CREATE TABLE IF NOT EXISTS summary_feedback (
             summary uuid PRIMARY KEY REFERENCES source_summaries,
@@ -48,7 +54,18 @@ def initialize_summaries(db: Connection) -> None:
             summary uuid REFERENCES source_summaries, ordinal int,
             job uuid UNIQUE NOT NULL, model text NOT NULL, price numeric NOT NULL,
             accepted boolean NOT NULL DEFAULT false, PRIMARY KEY(summary,ordinal)
-        )
+        );
+        ALTER TABLE source_summaries
+            DROP CONSTRAINT IF EXISTS source_summaries_bot_id_owner_id_test_source_id_version_key,
+            ADD COLUMN IF NOT EXISTS parent uuid,
+            ADD COLUMN IF NOT EXISTS file_id uuid,
+            ADD COLUMN IF NOT EXISTS quote_revision bigint,
+            ADD COLUMN IF NOT EXISTS review text,
+            ADD COLUMN IF NOT EXISTS snapshot text,
+            ADD COLUMN IF NOT EXISTS previous text,
+            ADD COLUMN IF NOT EXISTS writing text;
+        CREATE UNIQUE INDEX IF NOT EXISTS first_summary
+            ON source_summaries(bot_id,owner_id,test,source_id,version) WHERE parent IS NULL
     """)
 
 
@@ -109,11 +126,14 @@ def write(db: Connection, ai: AI, key: UUID, material: Source, base: str) -> str
     vault = ai.session.vault
     try:
         check_identity(vault, material.path, key)
+        base = linked(vault, material, base)
         publish_file(vault, material.path, base.encode())
         state = "ready"
     except OSError:
         state = "disk"
-    db.execute("UPDATE source_summaries SET state=%s WHERE id=%s", (state, key))
+    db.execute(
+        "UPDATE source_summaries SET state=%s,base=%s WHERE id=%s", (state, base, key)
+    )
     return state
 
 
@@ -136,13 +156,26 @@ def run(ai: AI) -> Receipt | None:
         if not locked or not locked[0]:
             return None
         row = db.execute(
-            """SELECT source_id,digest,jobs,base,parts,model,direct,state,origin
-            FROM source_summaries WHERE id=%s AND state IN ('waiting','running','publishing','paused')""",
+            """SELECT source_id,digest,jobs,base,parts,model,direct,state,origin,
+            parent,file_id,quote_revision FROM source_summaries WHERE id=%s AND state IN ('waiting','running','publishing','paused')""",
             (key,),
         ).fetchone()
         if not row:
             return None
-        identifier, digest, jobs, base, parts, model, direct, state, origin = row
+        (
+            identifier,
+            digest,
+            jobs,
+            base,
+            parts,
+            model,
+            direct,
+            state,
+            origin,
+            parent,
+            file_id,
+            quote_revision,
+        ) = row
         if not direct and not base and ai.paused():
             db.execute("UPDATE source_summaries SET state='paused' WHERE id=%s", (key,))
             return None
@@ -153,7 +186,8 @@ def run(ai: AI) -> Receipt | None:
                 and (origin == identifier or allowed(conn, ai.session.vault, origin))
                 and conn.execute(
                     """SELECT 1 FROM source_summaries s JOIN ai_accounts a USING(bot_id,owner_id,test)
-                    WHERE id=%s AND state <> 'cancelled' AND s.access_epoch=a.access_epoch""",
+                    WHERE id=%s AND state <> 'cancelled' AND s.access_epoch=a.access_epoch
+                    AND (quote_revision IS NULL OR quote_revision=a.revision)""",
                     (key,),
                 ).fetchone()
                 is not None
@@ -165,8 +199,13 @@ def run(ai: AI) -> Receipt | None:
                 raise ValueError("Changed source")
             if not base:
                 with db.transaction():
-                    choice = ai.model(ai.lock(db), "summary")
-                if model and (not choice or model != choice.name):
+                    account = ai.lock(db)
+                    choice = ai.model(account, "summary")
+                if (
+                    (quote_revision is not None and quote_revision != account.revision)
+                    or model
+                    and (not choice or model != choice.name)
+                ):
                     db.execute(
                         "UPDATE source_summaries SET state='stale' WHERE id=%s", (key,)
                     )
@@ -218,18 +257,25 @@ def run(ai: AI) -> Receipt | None:
                     )
                     return summary_menu(ai, f"sm:card:{key.hex}")
                 # Assembly is local and free. Persist exact proposed bytes before disk I/O.
-                base = render(ai, key, material, parts, model)
+                base = render(ai, file_id or key, material, parts, model)
                 db.execute(
                     "UPDATE source_summaries SET state='publishing',base=%s,parts='[]',model=%s WHERE id=%s",
                     (base, model, key),
                 )
             if not permitted(db) or not ai.current(jobs[-1]):
                 raise ValueError("Changed source")
+            material = source(db, ai.session, identifier)
+            if material.digest != digest:
+                raise ValueError("Changed source")
             setting = db.execute(
                 "SELECT preview FROM summary_settings WHERE bot_id=%s AND owner_id=%s",
                 ai.owner[:2],
             ).fetchone()
-            if setting and setting[0]:
+            if (
+                (setting and setting[0])
+                or parent
+                or compare(db, ai, material, base, parent)
+            ):
                 db.execute(
                     "UPDATE source_summaries SET state='preview' WHERE id=%s", (key,)
                 )
@@ -254,14 +300,11 @@ async def process_summary(bot: Bot, ai: AI) -> bool:
     return True
 
 
-def control(label: str, action: str, key: UUID) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=label, callback_data=f"sm:{action}:{key.hex}")
-
-
 STATUS = {
     **STATES,
     "disk": "Ошибка записи · проверьте свободное место и имя файла",
     "preview": "Предпросмотр",
+    "replaced": "Заменён",
     "publishing": "Запись",
     "invalid": "Нужна проверка",
     "ready": "Конспект готов",
@@ -326,7 +369,7 @@ def summary_menu(ai: AI, data: str) -> Receipt:
         if browse := re.fullmatch(r"sm:queue(?::(\d{1,8}))?", data):
             return queue(db, ai, int(browse[1] or "0"))
         match = re.fullmatch(
-            r"sm:(card|read|cite|issue|save|resume|cancel|open|start)([a-f0-9]{0,16}):([a-f0-9]{32})",
+            r"sm:(card|read|cite|issue|compare|merge|accept|both|dismiss|finish|page|again|pay|save|resume|cancel|open|start)([a-f0-9]{0,20}):([a-f0-9]{32})",
             data,
         )
         if not match or (
@@ -343,7 +386,7 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                 return CLOSED
             previous = db.execute(
                 """SELECT id FROM source_summaries WHERE bot_id=%s AND owner_id=%s AND test=%s
-               AND source_id=%s AND version=%s""",
+               AND source_id=%s AND version=%s ORDER BY (state='ready') DESC, position DESC LIMIT 1""",
                 (*ai.owner, key, subject.version),
             ).fetchone()
             if previous:
@@ -373,13 +416,26 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                 enqueue(db, ai.session.vault, key, direct=True)
                 return Receipt("Конспект в очереди.")
         row = db.execute(
-            """SELECT source_id,digest,jobs,base,state,parts,origin FROM source_summaries
+            """SELECT source_id,digest,jobs,base,state,parts,origin,parent,review,snapshot,previous,writing FROM source_summaries
            WHERE bot_id=%s AND owner_id=%s AND test=%s AND id=%s FOR UPDATE""",
             (*ai.owner, key),
         ).fetchone()
         if not row:
             return CLOSED
-        identifier, digest, jobs, base, state, parts, origin = row
+        (
+            identifier,
+            digest,
+            jobs,
+            base,
+            state,
+            parts,
+            origin,
+            parent,
+            token,
+            snapshot,
+            previous,
+            writing,
+        ) = row
         count = len(parts)
         try:
             material = source(db, ai.session, identifier)
@@ -442,6 +498,40 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                 )
             if state in ("preview", "disk") and not ai.current(jobs[-1]):
                 return CLOSED
+            if state == "ready" and action in ("again", "pay"):
+                return regenerate(db, ai, key, material, origin, action, match[2])
+            comparison = (
+                compare(db, ai, material, base, parent, previous if writing else None)
+                if state == "preview"
+                else None
+            )
+            if comparison and action in (
+                "compare",
+                "page",
+                "merge",
+                "accept",
+                "both",
+                "dismiss",
+                "save",
+                "finish",
+            ):
+                response = review(
+                    db,
+                    ai.session.vault,
+                    key,
+                    material,
+                    comparison,
+                    action,
+                    match[2],
+                    token,
+                    snapshot,
+                    writing,
+                    parent,
+                )
+                if response:
+                    return response
+                db.commit()
+                return summary_menu(ai, f"sm:finish{token}:{key.hex}")
             if action == "save" and state in ("preview", "disk"):
                 if match[2] != material.note.version[:16]:
                     return Receipt("Источник изменился. Откройте предпросмотр заново.")
@@ -456,6 +546,8 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                 jobs,
                 action,
                 int(match[2] or 0) if action in ("read", "cite", "issue") else 0,
+                bool(comparison),
+                token if writing else None,
             )
         except INVALID:
             return CLOSED
@@ -509,6 +601,8 @@ def card(
     jobs: list[UUID],
     action: str,
     index: int,
+    comparison: bool,
+    retry: str | None,
 ) -> Receipt:
     fields, body = frontmatter(base.encode())
     evidence = fields["evidence"]
@@ -521,6 +615,16 @@ def card(
         state in ("ready", "preview")
         and alternative(ai, ai.lock(db), str(fields["model"])) is not None
     )
+
+    def citation(label: str, i: int) -> InlineKeyboardButton:
+        if state != "ready":
+            return control(label, f"cite{i}", key)
+        block = evidence[i]["block"]
+        return InlineKeyboardButton(
+            text=label,
+            callback_data=f"ver:{material.note.identifier.hex}:ref{material.version}-{block}",
+        )
+
     claim = evidence[0]
     rows = [[control("К карточке", "card", key)]]
     if action == "cite":
@@ -544,7 +648,7 @@ def card(
             rows.append([control("Далее", f"read{index + 1}", key)])
         for i, item in enumerate(evidence):
             if item["block"] in pages[index]:
-                rows.append([control(f"Фрагмент {i + 1}", f"cite{i}", key)])
+                rows.append([citation(f"Фрагмент {i + 1}", i)])
                 if can_verify:
                     rows[-1].append(
                         quality_button(f"Проверить {i + 1}", f"check{i}", key)
@@ -559,7 +663,7 @@ def card(
         text = f"{material.title} · {STATUS[state]}\n\n{lead}\n\nОграничение — {fields['limitation']}\nВерсия {material.version} · {material.scope} · {dollars(cost, exact=True)}\n{fields['verification']}"
         rows = [
             [control("Читать конспект", "read", key)],
-            [control("Показать фрагмент", "cite", key)],
+            [citation("Показать фрагмент", 0)],
             [button("Оригинал", "open", material.note.identifier)],
         ]
         if state in ("ready", "preview"):
@@ -569,7 +673,13 @@ def card(
         text += reasons(issues)
         if any(i["block"] for i in issues):
             rows.append([control("Спорные фрагменты", "issue", key)])
-        if state in ("preview", "disk"):
+        if state == "ready":
+            rows.append([control("Создать заново", "again", key)])
+        if retry:
+            rows.append([control("Завершить запись", "finish" + retry, key)])
+        elif comparison:
+            rows.append([control("Сравнить", "compare", key)])
+        elif state in ("preview", "disk"):
             rows.append(
                 [
                     control(
