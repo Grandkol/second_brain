@@ -20,7 +20,7 @@ from tests.integration.test_task_privacy import reply
 from tests.integration.test_task_voice import AUDIO, speak
 from tests.integration.test_task_voice_replies import respond
 
-pytestmark = pytest.mark.usefixtures("database")
+pytestmark = pytest.mark.usefixtures("database", "offline_ai")
 
 IDEA = "Идея для проекта — добавить поиск по фразе."
 MIXED = IDEA + " Завтра проверить примеры, в понедельник обсудить результаты"

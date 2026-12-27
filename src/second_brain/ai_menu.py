@@ -2,25 +2,31 @@ import re
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
+from typing import NamedTuple
 from uuid import UUID
 
 import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from psycopg.types.json import Jsonb
 
-from second_brain.ai import AI, KINDS, STATES, dollars, revoke_ai
-from second_brain.article_documents import Receipt
+from second_brain.ai import AI, KINDS, STATES, BudgetWarning, dollars, revoke_ai
 from second_brain.comparison import comparison, stop_examples
 
 
-def ai_menu(ai: AI, command: str, message: int) -> Receipt:
+class AIPage(NamedTuple):
+    text: str
+    markup: InlineKeyboardMarkup | None = None
+    warning: BudgetWarning | None = None
+
+
+def ai_menu(ai: AI, command: str, message: int) -> AIPage:
     buttons: list[list[InlineKeyboardButton]] = []
 
     def button(label: str, data: str) -> None:
         buttons.append([InlineKeyboardButton(text=label, callback_data=f"ai:{data}")])
 
-    def page(text: str) -> Receipt:
-        return Receipt(text, InlineKeyboardMarkup(inline_keyboard=buttons))
+    def page(text: str, warning: BudgetWarning | None = None) -> AIPage:
+        return AIPage(text, InlineKeyboardMarkup(inline_keyboard=buttons), warning)
 
     models = ai.provider.models if ai.provider else ()
     choices = {sha256(m.name.encode()).hexdigest()[:16]: m for m in models}
@@ -41,10 +47,11 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
         r"/ai сверка ([0-9a-f]{32}) (\d{1,5}(?:[.,]\d{1,12})?)", action
     ):
         if ai.reconcile(UUID(settle[1]), Decimal(settle[2].replace(",", "."))):
-            return Receipt("Расход сверён.")
-        return Receipt("Нет открытого списания для сверки.")
+            return AIPage("Расход сверён.")
+        return AIPage("Нет открытого списания для сверки.")
     if period := re.fullmatch(r"/budget ([1-9]\d{3}-(?:0[1-9]|1[0-2]))", action):
-        return Receipt(ai.budget(date.fromisoformat(period[1] + "-01")))
+        report, warning = ai.budget(date.fromisoformat(period[1] + "-01"))
+        return AIPage(report, warning=warning)
     with psycopg.connect(ai.session.database) as db:
         state = ai.lock(db)
         if change := re.fullmatch(
@@ -71,7 +78,8 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
         if action in ("budget", "/budget"):
             db.commit()
             button("AI", "home")
-            return page(ai.budget() + "\nИзменить лимит · /budget 15")
+            report, warning = ai.budget()
+            return page(report + "\nИзменить лимит · /budget 15", warning)
         if action == "models":
             labels = []
             for kind, (label, level) in KINDS.items():
@@ -102,7 +110,7 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
                 return page("Настройки изменились. Откройте меню заново.")
             if choice == "set":
                 if update[3] not in KINDS or update[4] not in choices:
-                    return Receipt("Модель недоступна.")
+                    return AIPage("Модель недоступна.")
                 state.selected[update[3]] = choices[update[4]].name
             db.execute(
                 """UPDATE ai_accounts SET revision=revision+1,enabled=%s,paused=%s,selected=%s,
@@ -121,13 +129,13 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
             state = ai.lock(db)
         if grant := re.fullmatch(r"approve:([0-9a-f]{32}):(\d+)", action):
             if state.revision != int(grant[2]) or not ai.connected(state):
-                return Receipt("Настройки изменились. Нужна новая оценка.")
+                return AIPage("Настройки изменились. Нужна новая оценка.")
             accepted = db.execute(
                 """UPDATE ai_jobs SET state='approved' WHERE bot_id=%s AND owner_id=%s AND test=%s
                 AND job=%s AND state='approval' AND revision=%s""",
                 (*ai.owner, UUID(grant[1]), state.revision),
             ).rowcount
-            return Receipt(
+            return AIPage(
                 "Доплата разрешена. Продолжите исходное задание."
                 if accepted
                 else "Оценка устарела."
@@ -138,7 +146,7 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
                 AND job=%s AND state IN ('waiting','approval','approved')""",
                 (*ai.owner, UUID(cancel[1])),
             ).rowcount
-            return Receipt("Задание отменено." if stopped else "Действие устарело.")
+            return AIPage("Задание отменено." if stopped else "Действие устарело.")
         if retry := re.fullmatch(r"retry:([0-9a-f]{32}):(\d{1,9})", action):
             resumed = (
                 ai.connected(state)
@@ -149,7 +157,7 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
                     (*ai.owner, UUID(retry[1]), int(retry[2])),
                 ).rowcount
             )
-            return Receipt(
+            return AIPage(
                 "Задание снова в очереди."
                 if resumed
                 else "Проверьте доступ и состояние задания."
