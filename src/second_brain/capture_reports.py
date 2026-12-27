@@ -171,7 +171,22 @@ def totals_for_summaries(
             keys[origin] = key
             if state == "ready":
                 ready += 1
-            elif state not in ("denied", "cancelled", "stale", "invalid"):
+            elif state in (
+                "waiting",
+                "running",
+                "publishing",
+                "paused",
+                "preview",
+                "disk",
+                "budget",
+                "approval",
+                "approved",
+                "temporary",
+                "key",
+                "disabled",
+                "unavailable",
+                "review",
+            ):
                 pending += 1
     paid, reserved = costs(db, attempts)
     title = "Конспекты" if active else "Конспекты отключены"

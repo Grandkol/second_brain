@@ -533,7 +533,7 @@ def browse(
         )
     from second_brain.article_access import allowed
 
-    claims: dict[str, str] = {}
+    claims: dict[str, tuple[str, str]] = {}
     if (
         not private
         and not note.private
@@ -544,16 +544,23 @@ def browse(
         except INVALID:
             pass
     if match[1] == "ref":
-        block = match[3]
-        if block not in claims:
+        from second_brain.summary_source import clean
+
+        address = match[3]
+        claim = claims.get(address)
+        if claim is None:
+            # Previously sent buttons only identified the paragraph.
+            claim = next((c for c in claims.values() if c[0] == address), None)
+        if not claim:
             return CLOSED
-        paragraph = passages.get(block, "")
-        offset = max(0, paragraph.find(claims[block]) - 500)
+        block, quote = claim
+        paragraph = clean(passages.get(block, ""))
+        offset = max(0, paragraph.find(quote) - 500)
         return Receipt(
             f"Версия {version} · {block}\n\n"
             + (
                 paragraph[offset : offset + 1800]
-                if paragraph
+                if quote in paragraph
                 else "Точный блок утрачен или неоднозначен."
             ),
             buttons(identifier, **{f"read{version}": "Открыть версию"}),

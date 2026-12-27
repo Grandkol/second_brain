@@ -453,7 +453,12 @@ def restored(vault: Path, note: Note, raw: bytes, now: datetime) -> str:
     )
 
 
-def references(vault: Path, identifier: UUID, raw: bytes) -> dict[str, str]:
+def claim_id(block: str, text: str) -> str:
+    # One more hex digit than a legacy block reference. Fits a Telegram button.
+    return sha256(f"{block}:{text}".encode()).hexdigest()[:13]
+
+
+def references(vault: Path, identifier: UUID, raw: bytes) -> dict[str, tuple[str, str]]:
     """Recover the claim index from Markdown without consulting the AI queue."""
     fields, body = frontmatter(raw)
     version = number(fields)
@@ -481,9 +486,10 @@ def references(vault: Path, identifier: UUID, raw: bytes) -> dict[str, str]:
     if not isinstance(items, list) or not isinstance(earlier, list):
         raise TypeError("Invalid evidence")
     return {
-        item["block"]: item["text"]
+        claim_id(item["block"], item["text"]): (item["block"], item["text"])
         for item in items + earlier
         if isinstance(item, dict)
         and isinstance(item.get("text"), str)
+        and isinstance(item.get("block"), str)
         and re.fullmatch("[0-9a-f]{12}", item["block"])
     }

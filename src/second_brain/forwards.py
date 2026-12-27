@@ -345,14 +345,9 @@ def publish_forward(
                 "UPDATE article_jobs SET receipt=%s,choice=%s WHERE note_id=%s",
                 (receipt, choice, identifier),
             )
-            from second_brain.summaries import enqueue
+            from second_brain.summaries import enqueue_after_save
 
-            if reason := enqueue(db, vault, identifier):
-                receipt += reason
-                db.execute(
-                    "UPDATE article_jobs SET receipt=%s WHERE note_id=%s",
-                    (receipt, identifier),
-                )
+            receipt = enqueue_after_save(db, vault, identifier, receipt)
     except OSError:
         receipt = (
             "Запись пересылки не подтверждена. Проверьте файлы и перезапустите бота."

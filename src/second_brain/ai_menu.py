@@ -44,9 +44,20 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
         button("Назад", "models")
         return page(comparison())
     if settle := re.fullmatch(
-        r"/ai сверка ([0-9a-f]{32}) (\d{1,5}(?:[.,]\d{1,12})?)", action
+        r"/ai (сверка|перерасход) ([0-9a-f]{32}) (\d{1,15}(?:[.,]\d{1,15})?)", action
     ):
-        if ai.reconcile(UUID(settle[1]), Decimal(settle[2].replace(",", "."))):
+        status = ai.reconcile(
+            UUID(settle[2]),
+            Decimal(settle[3].replace(",", ".")),
+            confirm=settle[1] == "перерасход",
+        )
+        if status == "overrun":
+            return AIPage(
+                f"Сумма превышает оценку. Платные запросы остановлены. Сверьте расход и подтвердите отдельной командой\n/ai перерасход {settle[2]} {settle[3]}"
+            )
+        if status == "mismatch":
+            return AIPage("Проверьте сумму и команду в очереди. Списание не сверено.")
+        if status == "settled":
             return AIPage("Расход сверён.")
         return AIPage("Нет открытого списания для сверки.")
     if period := re.fullmatch(r"/budget ([1-9]\d{3}-(?:0[1-9]|1[0-2]))", action):
@@ -199,7 +210,11 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
                         "Очередь AI",
                         *(
                             f"{job.hex[:8]} · {KINDS[k][0]} · {STATES[blocked or s]}"
-                            + (f"\n/ai сверка {job.hex} СУММА" if s == "review" else "")
+                            + (
+                                f"\n/ai {'перерасход' if blocked == 'overrun' else 'сверка'} {job.hex} СУММА"
+                                if s == "review"
+                                else ""
+                            )
                             for k, s, job, _, _, _, _, blocked in jobs
                         ),
                     ]
