@@ -54,7 +54,7 @@ def allowed(
     db: Connection, vault: Path, identifier: UUID, *, bookmark: bool = False
 ) -> bool:
     row = db.execute(
-        """SELECT bot_id,chat_id,reply_to FROM telegram_captures
+        """SELECT bot_id,chat_id,reply_to,media_group_id FROM telegram_captures
                     WHERE note_id=%s AND NOT private""",
         (identifier,),
     ).fetchone()
@@ -62,7 +62,17 @@ def allowed(
         return bool(
             row
             and all(permissions(db, vault, identifier))
-            and shareable(db, vault, *row)
+            and shareable(db, vault, *row[:3])
+            and (
+                not row[3]
+                or all(
+                    shareable(db, vault, row[0], row[1], reply)
+                    for (reply,) in db.execute(
+                        "SELECT DISTINCT reply_to FROM forward_parts WHERE note_id=%s AND reply_to IS NOT NULL",
+                        (identifier,),
+                    )
+                )
+            )
             and (
                 not bookmark or open_sources(vault, {identifier}, db, (row[0], row[1]))
             )

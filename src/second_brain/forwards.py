@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -16,6 +16,7 @@ from second_brain.article_access import allowed
 from second_brain.article_content import escape
 from second_brain.article_documents import (
     Progress,
+    Receipt,
     check_identity,
     material_name,
     restrict_prepared,
@@ -26,14 +27,16 @@ from second_brain.forward_content import forwarded_post
 from second_brain.forward_files import UNAVAILABLE, attachment, publish_files, receive
 from second_brain.material_actions import action_button
 from second_brain.notes import button
-from second_brain.privacy import privacy_mode
+from second_brain.privacy import privacy_mode, shareable
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.task_write import replace_document
 from second_brain.tasks import frontmatter
 from second_brain.vault import read_document, task_markdown
 
 
-def register_forward(session: TaskSession, message: Message, zone: str) -> str:
+def register_forward(
+    session: TaskSession, message: Message, zone: str, now: datetime
+) -> str | None:
     post = forwarded_post(message)
     key = MessageKey(session.bot_id, session.owner_id, message.message_id)
     reply = (
@@ -44,28 +47,84 @@ def register_forward(session: TaskSession, message: Message, zone: str) -> str:
         else None
     )
     with psycopg.connect(session.database) as db:
-        repeat = register_capture(
-            db, key, Capture(message.date, post["text"], "note", zone, reply_to=reply)
-        )
-        row = db.execute(
-            "SELECT note_id,receipt,path,partial FROM telegram_captures LEFT JOIN article_jobs USING(note_id) WHERE bot_id=%s AND chat_id=%s AND message_id=%s",
-            key,
-        ).fetchone()
-        assert row
-        identifier, receipt, path, partial = row
+        group = message.media_group_id
+        deadline = now + timedelta(seconds=3) if group else None
+        media = Jsonb(file) if (file := attachment(message)) else None
+        # Serialize first deliveries and the one-shot private flag for this chat.
+        privacy_mode(db, key.bot_id, key.chat_id)
+        if db.execute(
+            """SELECT 1 FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
+            AND media_group_id IS NOT NULL AND note_id IN (
+                SELECT note_id FROM forward_parts WHERE message_id=%s
+                UNION ALL SELECT note_id FROM forward_additions WHERE message_id=%s
+            )""",
+            (*key, key.message_id),
+        ).fetchone():
+            return None
+        album = None
+        if group:
+            album = db.execute(
+                """SELECT note_id,collect_until,path FROM telegram_captures JOIN article_jobs USING(note_id)
+                WHERE bot_id=%s AND chat_id=%s AND media_group_id=%s FOR UPDATE OF article_jobs""",
+                (key.bot_id, key.chat_id, group),
+            ).fetchone()
+        part = (key.message_id, Jsonb(post), media, reply)
+        if album:
+            identifier, collecting, path = album
+            if collecting is None or now >= collecting:
+                private = not allowed(
+                    db, session.vault, identifier, bookmark=bool(path)
+                ) or (
+                    reply is not None
+                    and not shareable(db, session.vault, key.bot_id, key.chat_id, reply)
+                )
+                db.execute(
+                    """INSERT INTO forward_additions(note_id,message_id,post,attachment,reply_to,private)
+                    VALUES(%s,%s,%s,%s,%s,%s)""",
+                    (identifier, *part, private),
+                )
+                return (
+                    ("🔒 " if private else "")
+                    + "Дополнение к альбому принято отдельно. Исходная публикация не изменена."
+                )
+            repeat, receipt, partial = False, None, False
+        else:
+            repeat = register_capture(
+                db,
+                key,
+                Capture(message.date, post["text"], "note", zone, reply_to=reply),
+            )
+            row = db.execute(
+                """SELECT note_id,receipt,path,partial FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
+                WHERE bot_id=%s AND chat_id=%s AND message_id=%s""",
+                key,
+            ).fetchone()
+            assert row
+            identifier, receipt, path, partial = row
+            if not repeat:
+                db.execute(
+                    """INSERT INTO article_jobs(note_id,url,scope,accepted,collect_until)
+                    VALUES(%s,%s,'forward',true,%s)""",
+                    (identifier, post["url"], deadline),
+                )
+                if group:
+                    db.execute(
+                        "UPDATE telegram_captures SET media_group_id=%s WHERE note_id=%s",
+                        (group, identifier),
+                    )
         if not repeat:
             db.execute(
-                "INSERT INTO article_jobs(note_id,url,scope,accepted) VALUES(%s,%s,'forward',true)",
-                (identifier, post["url"]),
+                """INSERT INTO forward_parts(note_id,message_id,post,attachment,reply_to)
+                VALUES(%s,%s,%s,%s,%s)""",
+                (identifier, *part),
             )
+        if album:
+            # The source URL follows Telegram message order, just like the Markdown.
             db.execute(
-                "INSERT INTO forward_parts(note_id,message_id,post,attachment) VALUES(%s,%s,%s,%s)",
-                (
-                    identifier,
-                    key.message_id,
-                    Jsonb(post),
-                    Jsonb(media) if (media := attachment(message)) else None,
-                ),
+                """UPDATE article_jobs SET collect_until=GREATEST(collect_until,%s),
+                url=(SELECT post->>'url' FROM forward_parts WHERE note_id=%s ORDER BY message_id LIMIT 1)
+                WHERE note_id=%s""",
+                (deadline, identifier, identifier),
             )
         private = not allowed(db, session.vault, identifier, bookmark=bool(receipt))
         if private and not repeat:
@@ -73,6 +132,8 @@ def register_forward(session: TaskSession, message: Message, zone: str) -> str:
                 "UPDATE telegram_captures SET private=true WHERE note_id=%s",
                 (identifier,),
             )
+        if album:
+            return None
         if private:
             if receipt and path and not partial:
                 return "🔒 Приватная пересылка сохранена."
@@ -302,7 +363,7 @@ def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup |
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
-def choose_attachment(session: TaskSession, data: str) -> str:
+def choose_attachment(session: TaskSession, data: str) -> Receipt:
     _, action, token = data.split(":")
     try:
         with psycopg.connect(session.database) as db:
@@ -312,13 +373,13 @@ def choose_attachment(session: TaskSession, data: str) -> str:
                 (session.bot_id, session.owner_id, UUID(token)),
             ).fetchone()
             if not row or bool(row[2]) != (action != "retry"):
-                return "Выбор закрыт."
+                return Receipt("Выбор закрыт.")
             identifier, path, previous, private = row
             if (
                 private
                 or not allowed(db, session.vault, identifier, bookmark=bool(path))
             ) and not privacy_mode(db, session.bot_id, session.owner_id)[0]:
-                return "🔒 Проверьте доступ и включите приватный режим."
+                return Receipt("🔒 Проверьте доступ и включите приватный режим.")
             current = None
             if path:
                 check_identity(session.vault, Path(path), identifier)
@@ -338,7 +399,7 @@ def choose_attachment(session: TaskSession, data: str) -> str:
                     "UPDATE article_jobs SET previous=%s,choice=NULL,notified=false,receipt=NULL WHERE note_id=%s",
                     (current, identifier),
                 )
-                return "Повторю получение пропущенных вложений."
+                return Receipt("Повторю получение пропущенных вложений.")
             if action == "no":
                 db.execute(
                     """UPDATE forward_parts SET path=NULL,embed=NULL,size=NULL,digest=NULL,reason=%s
@@ -377,10 +438,20 @@ def choose_attachment(session: TaskSession, data: str) -> str:
                 )
                 result = "Вложения добавлены."
             db.execute("DELETE FROM article_images WHERE note_id=%s", (identifier,))
+            missing = db.execute(
+                "SELECT 1 FROM forward_parts WHERE note_id=%s AND reason IS NOT NULL LIMIT 1",
+                (identifier,),
+            ).fetchone()
+            if missing:
+                result += " Остались пропущенные вложения."
             db.execute(
-                "UPDATE article_jobs SET choice=NULL,previous=NULL,receipt=%s WHERE note_id=%s",
-                (result, identifier),
+                "UPDATE article_jobs SET choice=%s,previous=NULL,receipt=%s WHERE note_id=%s",
+                (uuid4() if missing else None, result, identifier),
             )
-            return result
+            return Receipt(
+                result, forward_controls(db, identifier) if missing else None
+            )
     except (ValueError, OSError, TypeError, YAMLError, OverflowError, RecursionError):
-        return "Не удалось подтвердить дополнение. Проверьте файлы и версию материала."
+        return Receipt(
+            "Не удалось подтвердить дополнение. Проверьте файлы и версию материала."
+        )
