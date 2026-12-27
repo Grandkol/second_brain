@@ -358,7 +358,7 @@ def choose_match(
             elif action == "thought":
                 view = thought_options(note)
             else:
-                view = page(note, 0, article=not note.forwarded)
+                view = page(db, note, 0, article=not note.forwarded)
             return Receipt(
                 view.text,
                 view.markup if isinstance(view.markup, InlineKeyboardMarkup) else None,

@@ -42,6 +42,23 @@ def action_button(label: str, action: str, token: UUID) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=label, callback_data=f"mat:{action}:{token.hex}")
 
 
+def forward_actions(
+    db: Connection, identifier: UUID
+) -> list[list[InlineKeyboardButton]]:
+    rows = [
+        [
+            action_button("Добавить мысль", "thought", identifier),
+            action_button("Связать с проектом", "projects0", identifier),
+        ]
+    ]
+    if db.execute(
+        "SELECT 1 FROM forward_parts WHERE note_id=%s AND post->>'links'<>'' LIMIT 1",
+        (identifier,),
+    ).fetchone():
+        rows.append([action_button("Выбрать ссылки", "links", identifier)])
+    return rows
+
+
 def projects(db: Connection, session: TaskSession, note: Note) -> list[Note]:
     vault = session.vault
     options = []
