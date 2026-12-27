@@ -1,0 +1,195 @@
+import re
+from datetime import date
+from decimal import Decimal
+from uuid import UUID
+
+import psycopg
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from psycopg.types.json import Jsonb
+
+from second_brain.ai import AI, KINDS, STATES, dollars
+from second_brain.article_documents import Receipt
+
+
+def ai_menu(ai: AI, command: str, message: int) -> Receipt:
+    buttons: list[list[InlineKeyboardButton]] = []
+
+    def button(label: str, data: str) -> None:
+        buttons.append([InlineKeyboardButton(text=label, callback_data=f"ai:{data}")])
+
+    def page(text: str) -> Receipt:
+        return Receipt(text, InlineKeyboardMarkup(inline_keyboard=buttons))
+
+    models = ai.provider.models if ai.provider else ()
+    action = command.removeprefix("ai:")
+    if settle := re.fullmatch(
+        r"/ai сверка ([0-9a-f]{32}) (\d{1,5}(?:[.,]\d{1,12})?)", action
+    ):
+        if ai.reconcile(UUID(settle[1]), Decimal(settle[2].replace(",", "."))):
+            return Receipt("Расход сверён.")
+        return Receipt("Нет открытого списания для сверки.")
+    if period := re.fullmatch(r"/budget ([1-9]\d{3}-(?:0[1-9]|1[0-2]))", action):
+        return Receipt(ai.budget(date.fromisoformat(period[1] + "-01")))
+    with psycopg.connect(ai.session.database) as db:
+        state = ai.lock(db)
+        if change := re.fullmatch(
+            r"/(budget|ai порог) (\d{1,5}(?:[.,]\d{1,6})?)", action
+        ):
+            amount = Decimal(change[2].replace(",", "."))
+            db.execute(
+                """UPDATE ai_accounts SET last_command=%s,monthly=%s,threshold=%s,revision=revision+1
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND last_command<%s""",
+                (
+                    message,
+                    amount if change[1] == "budget" else state.monthly,
+                    amount if change[1] != "budget" else state.threshold,
+                    *ai.owner,
+                    message,
+                ),
+            )
+            db.execute(
+                """UPDATE ai_months SET monthly=%s WHERE bot_id=%s AND owner_id=%s AND test=%s AND period=%s""",
+                (ai.lock(db).monthly, *ai.owner, ai.today(db).replace(day=1)),
+            )
+            action = "/budget" if change[1] == "budget" else "home"
+            state = ai.lock(db)
+        if action in ("budget", "/budget"):
+            db.commit()
+            button("AI", "home")
+            return page(ai.budget() + "\nИзменить лимит · /budget 15")
+        if action == "models":
+            labels = []
+            for kind, (label, level) in KINDS.items():
+                model = ai.model(state, kind)
+                labels.append(
+                    f"{label} · {model.level} · {model.name}"
+                    if model
+                    else f"{label} · {level} · недоступно"
+                )
+                button(label, f"pick:{kind}")
+            button("AI", "home")
+            return page("\n".join(labels))
+        if action.startswith("pick:") and action[5:] in KINDS:
+            for index, m in enumerate(models):
+                button(
+                    f"{m.level} · {m.name}",
+                    f"set:{state.revision}:{action[5:]}:{index}",
+                )
+            button("Назад", "models")
+            return page("Выберите модель" if models else "Нет разрешённых моделей.")
+        if update := re.fullmatch(
+            r"(pause|resume|off|on|set):(\d+)(?::([a-z]+):(\d+))?", action
+        ):
+            choice = update[1]
+            if int(update[2]) != state.revision:
+                button("AI", "home")
+                return page("Настройки изменились. Откройте меню заново.")
+            if choice == "set":
+                if update[3] not in KINDS or int(update[4]) >= len(models):
+                    return Receipt("Модель недоступна.")
+                state.selected[update[3]] = models[int(update[4])].name
+            db.execute(
+                """UPDATE ai_accounts SET revision=revision+1,enabled=%s,paused=%s,selected=%s,
+                failure=CASE WHEN %s AND failure='key' THEN '' ELSE failure END
+                WHERE bot_id=%s AND owner_id=%s AND test=%s""",
+                (
+                    choice == "on" or (state.enabled and choice != "off"),
+                    choice == "pause" or (state.paused and choice != "resume"),
+                    Jsonb(state.selected),
+                    choice == "on" and not state.enabled,
+                    *ai.owner,
+                ),
+            )
+            state = ai.lock(db)
+        if grant := re.fullmatch(r"approve:([0-9a-f]{32}):(\d+)", action):
+            if state.revision != int(grant[2]) or not ai.connected(state):
+                return Receipt("Настройки изменились. Нужна новая оценка.")
+            accepted = db.execute(
+                """UPDATE ai_jobs SET state='approved' WHERE bot_id=%s AND owner_id=%s AND test=%s
+                AND job=%s AND state='approval' AND revision=%s""",
+                (*ai.owner, UUID(grant[1]), state.revision),
+            ).rowcount
+            return Receipt(
+                "Доплата разрешена. Продолжите исходное задание."
+                if accepted
+                else "Оценка устарела."
+            )
+        if cancel := re.fullmatch(r"cancel:([0-9a-f]{32})", action):
+            stopped = db.execute(
+                """UPDATE ai_jobs SET state='cancelled' WHERE bot_id=%s AND owner_id=%s AND test=%s
+                AND job=%s AND state IN ('waiting','approval','approved')""",
+                (*ai.owner, UUID(cancel[1])),
+            ).rowcount
+            return Receipt("Задание отменено." if stopped else "Действие устарело.")
+        if retry := re.fullmatch(r"retry:([0-9a-f]{32}):(\d{1,9})", action):
+            resumed = (
+                ai.connected(state)
+                and db.execute(
+                    """UPDATE ai_jobs SET state='waiting',resumes=resumes+1,fingerprint=''
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s AND resumes=%s
+                AND priority>=2 AND state IN ('temporary','key')""",
+                    (*ai.owner, UUID(retry[1]), int(retry[2])),
+                ).rowcount
+            )
+            return Receipt(
+                "Задание снова в очереди."
+                if resumed
+                else "Проверьте доступ и состояние задания."
+            )
+        if browse := re.fullmatch(r"queue(?::(\d{1,8}))?", action):
+            offset = int(browse[1] or "0")
+            jobs = db.execute(
+                """SELECT kind,state,job,quote,revision,priority,resumes FROM ai_jobs WHERE bot_id=%s AND owner_id=%s AND test=%s
+                ORDER BY (state IN ('review','approval','waiting','approved')) DESC,position DESC LIMIT 16 OFFSET %s""",
+                (*ai.owner, offset),
+            ).fetchall()
+            if offset:
+                button("Назад", f"queue:{max(0, offset - 15)}")
+            if len(jobs) > 15:
+                button("Далее", f"queue:{offset + 15}")
+                jobs = jobs[:15]
+            for _, status, job, quote, revision, priority, resumes in jobs:
+                if (
+                    priority >= 2
+                    and status in ("temporary", "key")
+                    and ai.connected(state)
+                ):
+                    button(f"Возобновить · {job.hex[:8]}", f"retry:{job.hex}:{resumes}")
+                if status in ("waiting", "approval", "approved"):
+                    button(f"Отменить · {job.hex[:8]}", f"cancel:{job.hex}")
+                if status == "approval":
+                    button(
+                        f"Доплатить до {dollars(quote)}",
+                        f"approve:{job.hex}:{revision}",
+                    )
+            button("AI", "home")
+            return page(
+                "\n".join(
+                    [
+                        "Очередь AI",
+                        *(
+                            f"{job.hex[:8]} · {KINDS[k][0]} · {STATES[s]}"
+                            + (f"\n/ai сверка {job.hex} СУММА" if s == "review" else "")
+                            for k, s, job, _, _, _, _ in jobs
+                        ),
+                    ]
+                )
+            )
+        button("Очередь", "queue")
+        button("Модели", "models")
+        button("Расходы", "budget")
+        button(
+            "Возобновить фон" if state.paused else "Пауза фоновой обработки",
+            f"{'resume' if state.paused else 'pause'}:{state.revision}",
+        )
+        if models:
+            button(
+                "Отключить AI" if state.enabled else "Включить AI",
+                f"{'off' if state.enabled else 'on'}:{state.revision}",
+            )
+        status = "подключён" if ai.connected(state) else "отключён"
+        if state.failure:
+            status += f" · {STATES[state.failure]}"
+        return page(
+            f"AI {status} · {'тестовый режим' if ai.owner[2] else 'OpenAI'}\nФон {'приостановлен' if state.paused else 'доступен'}\nПорог доплаты {dollars(state.threshold)} · /ai порог 0,05"
+        )
