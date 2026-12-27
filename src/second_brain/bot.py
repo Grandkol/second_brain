@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -20,8 +21,12 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    Update,
 )
 
+from second_brain.ai import AI, Provider
+from second_brain.ai_menu import ai_menu
+from second_brain.ai_provider import configured_provider
 from second_brain.article_documents import Receipt, pending_standalone, standalone
 from second_brain.article_plans import (
     PlanStatus,
@@ -161,6 +166,7 @@ def create_dispatcher(
     clock: Clock = utc_now,
     zone: str = DEFAULT_ZONE,
     fast: Fast | None = None,
+    provider: Provider | None = None,
     speech: Speech | None = None,
 ) -> Dispatcher:
     if database is not None:
@@ -170,7 +176,9 @@ def create_dispatcher(
     dispatcher = Dispatcher(disable_fsm=True)
 
     @dispatcher.message()
-    async def capture(message: Message, bot: Bot) -> None:
+    async def capture(
+        message: Message, bot: Bot, after_registration: Callable[[], None] | None = None
+    ) -> None:
         if (
             message.chat.type != "private"
             or message.chat.id != owner_id
@@ -251,6 +259,17 @@ def create_dispatcher(
             return
         text = message.text
         if text is None:
+            return
+        if database and re.match(r"/(?:ai|budget)(?:\s|$)", text):
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            page = await asyncio.to_thread(
+                ai_menu, ai, text.strip(), message.message_id
+            )
+            await send_pages(
+                bot, page.text, page.markup.inline_keyboard if page.markup else None
+            )
             return
         if database and text.rstrip() in (
             "/private_on",
@@ -458,8 +477,11 @@ def create_dispatcher(
                 command is None and prompted is None,
                 message.reply_to_message.message_id
                 if message.reply_to_message
+                else -1
+                if message.external_reply
                 else None,
             ),
+            after_registration=after_registration,
         )
 
     async def handle_context(
@@ -683,6 +705,17 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if data.startswith("ai:"):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            page = await asyncio.to_thread(ai_menu, ai, data, message.message_id)
+            await send_pages(
+                bot, page.text, page.markup.inline_keyboard if page.markup else None
+            )
+            return
         if re.fullmatch(r"ver:[0-9a-f]{32}:[a-z0-9-]{1,26}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1117,6 +1150,7 @@ def create_dispatcher(
         choice: str | None = None,
         transcript: str | None = None,
         voice_reply: UUID | None = None,
+        after_registration: Callable[[], None] | None = None,
     ) -> None:
         try:
             if database is None:
@@ -1150,6 +1184,15 @@ def create_dispatcher(
                     transcript,
                     speech.directory if speech else None,
                     voice_reply,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    )
+                    if provider
+                    else None,
+                    after_registration,
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
@@ -1329,11 +1372,18 @@ def _safe_diagnostic(record: logging.LogRecord) -> bool:
 
 
 async def run_bot(
-    bot: Bot, owner_id: int, vault: Path, database: str, *, clock: Clock = utc_now
+    bot: Bot,
+    owner_id: int,
+    vault: Path,
+    database: str,
+    *,
+    clock: Clock = utc_now,
+    provider: Provider | None = None,
 ) -> None:
     speech = configured_speech()
+    provider = provider or configured_provider()
     dispatcher = create_dispatcher(
-        owner_id, vault, database, clock=clock, speech=speech
+        owner_id, vault, database, clock=clock, speech=speech, provider=provider
     )
 
     schedules_ready = asyncio.Event()
@@ -1369,6 +1419,12 @@ async def run_bot(
         while True:
             with suppress(psycopg.OperationalError, TelegramAPIError, OSError):
                 await send_reports(bot, session, clock())
+                if provider:
+                    warning = await asyncio.to_thread(
+                        AI(session, provider, clock).warning
+                    )
+                    if warning:
+                        await bot.send_message(owner_id, warning)
             await asyncio.sleep(1)
 
     async def articles() -> None:
@@ -1393,7 +1449,29 @@ async def run_bot(
                 with suppress(TelegramAPIError, OSError):
                     await bot.send_message(owner_id, warning)
 
+    async def register_update(pending: asyncio.TaskGroup, update: Update) -> None:
+        # Keep registration ordered; only release polling after the input
+        # and its privacy decision are committed.
+        loop = asyncio.get_running_loop()
+        ready = asyncio.Event()
+        task = pending.create_task(
+            dispatcher.feed_update(
+                bot,
+                update,
+                after_registration=lambda: loop.call_soon_threadsafe(ready.set),
+            )
+        )
+        task.add_done_callback(lambda _: ready.set())
+        await ready.wait()
+
     async def poll() -> None:
+        if not provider:
+            await receive(None)
+            return
+        async with asyncio.TaskGroup() as pending:
+            await receive(pending)
+
+    async def receive(pending: asyncio.TaskGroup | None) -> None:
         await dispatcher.emit_startup(bot=bot, schedules_ready=schedules_ready)
         offset = None
         while True:
@@ -1404,7 +1482,9 @@ async def run_bot(
                     allowed_updates=["message", "callback_query"],
                 )
                 for update in updates:
-                    if update.message or update.callback_query:
+                    if pending and update.message:
+                        await register_update(pending, update)
+                    elif update.message or update.callback_query:
                         await dispatcher.feed_update(bot, update)
                     # Only the next getUpdates request acknowledges this update.
                     offset = update.update_id + 1

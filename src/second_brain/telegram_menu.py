@@ -21,6 +21,8 @@ PROMPTS: dict[DocumentKind, str] = {
 
 async def register_commands(bot: Bot, owner_id: int) -> None:
     commands = {
+        "/ai": "Управление AI",
+        "/budget": "Расходы AI",
         "/menu": "Открыть меню",
         "/today": VIEWS["/today"],
         "/task": "Новая задача",
@@ -65,6 +67,7 @@ async def menu(bot: Bot, owner_id: int, capture: Receipt) -> None:
                 for cmd in pair
             ]
         )
+    rows.append([InlineKeyboardButton(text="AI", callback_data="ai:home")])
     if capture.markup:
         rows.extend(capture.markup.inline_keyboard)
     await bot.send_message(

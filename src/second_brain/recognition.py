@@ -157,18 +157,25 @@ def recognize(
             except ConnectionError:
                 if retry:
                     return None, notice
+        return checked(raw, timing), notice
+    except Exception:  # noqa: BLE001 - response and provider errors are confidential
+        return None, notice
+
+
+def checked(raw: object, timing: TaskTiming) -> Proposal | None:
+    try:
         proposal = Proposal.model_validate(raw)
         if proposal.policy and proposal.kind != "task":
-            return None, notice
+            return None
         if proposal.when == "unclear" and proposal.kind != "task":
-            return None, notice
+            return None
         if proposal.when not in (None, "unclear"):
             if proposal.kind != "task" or not re.fullmatch(
                 rf"(?:{NATURAL_DAY})(?: (?:в )?{CLOCK})?|{CLOCK}|{INTERVAL}",
                 normalized(proposal.when),
             ):
-                return None, notice
+                return None
             timing.when(proposal.when)
-        return proposal, notice
-    except Exception:  # noqa: BLE001 - response and provider errors are confidential
-        return None, notice
+        return proposal
+    except Exception:  # noqa: BLE001 - untrusted response data is confidential
+        return None
