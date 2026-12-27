@@ -17,7 +17,8 @@ from second_brain.article_documents import Receipt, check_identity
 from second_brain.bulk import grouped
 from second_brain.notes import button
 from second_brain.source_matches import INVALID
-from second_brain.summary_evidence import INSTRUCTIONS, checked, render
+from second_brain.summary_evidence import INSTRUCTIONS, checked, problems, render
+from second_brain.summary_quality import alternative, current, quality_button
 from second_brain.summary_source import Source, chunks, source
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter
@@ -37,6 +38,16 @@ def initialize_summaries(db: Connection) -> None:
             access_epoch bigint NOT NULL, parts jsonb NOT NULL DEFAULT '[]', model text,direct boolean NOT NULL DEFAULT false,
             position bigint GENERATED ALWAYS AS IDENTITY,
             UNIQUE(bot_id,owner_id,test,source_id,version)
+        );
+        CREATE TABLE IF NOT EXISTS summary_feedback (
+            summary uuid PRIMARY KEY REFERENCES source_summaries,
+            revision int NOT NULL DEFAULT 0, useful boolean, prompt uuid UNIQUE,
+            detail text, message_id bigint NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS summary_opinions (
+            summary uuid REFERENCES source_summaries, ordinal int,
+            job uuid UNIQUE NOT NULL, model text NOT NULL, price numeric NOT NULL,
+            accepted boolean NOT NULL DEFAULT false, PRIMARY KEY(summary,ordinal)
         )
     """)
 
@@ -191,7 +202,9 @@ def run(ai: AI) -> Receipt | None:
                 if model and model != attempt[0] or not permitted(db):
                     raise ValueError("Changed policy")
                 model = attempt[0]
-                parts.append(checked(result.value, part, material.blocks))
+                parts.append(
+                    checked(result.value, part, material.blocks, material.kind)
+                )
                 if len(parts) < len(jobs):
                     db.execute(
                         "UPDATE source_summaries SET state='waiting',parts=%s,model=%s WHERE id=%s",
@@ -200,8 +213,8 @@ def run(ai: AI) -> Receipt | None:
                     return Receipt("")
                 if not any(p["claims"] for p in parts):
                     db.execute(
-                        "UPDATE source_summaries SET state='invalid' WHERE id=%s",
-                        (key,),
+                        "UPDATE source_summaries SET state='invalid',parts=%s,model=%s WHERE id=%s",
+                        (Jsonb(parts), model, key),
                     )
                     return summary_menu(ai, f"sm:card:{key.hex}")
                 # Assembly is local and free. Persist exact proposed bytes before disk I/O.
@@ -313,11 +326,13 @@ def summary_menu(ai: AI, data: str) -> Receipt:
         if browse := re.fullmatch(r"sm:queue(?::(\d{1,8}))?", data):
             return queue(db, ai, int(browse[1] or "0"))
         match = re.fullmatch(
-            r"sm:(card|read|cite|save|resume|cancel|open|start)([a-f0-9]{0,16}):([a-f0-9]{32})",
+            r"sm:(card|read|cite|issue|save|resume|cancel|open|start)([a-f0-9]{0,16}):([a-f0-9]{32})",
             data,
         )
         if not match or (
-            match[1] in ("read", "cite") and match[2] and not match[2].isdigit()
+            match[1] in ("read", "cite", "issue")
+            and match[2]
+            and not match[2].isdigit()
         ):
             return CLOSED
         action, key = match[1], UUID(match[3])
@@ -358,13 +373,14 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                 enqueue(db, ai.session.vault, key, direct=True)
                 return Receipt("Конспект в очереди.")
         row = db.execute(
-            """SELECT source_id,digest,jobs,base,state,jsonb_array_length(parts),origin FROM source_summaries
+            """SELECT source_id,digest,jobs,base,state,parts,origin FROM source_summaries
            WHERE bot_id=%s AND owner_id=%s AND test=%s AND id=%s FOR UPDATE""",
             (*ai.owner, key),
         ).fetchone()
         if not row:
             return CLOSED
-        identifier, digest, jobs, base, state, count, origin = row
+        identifier, digest, jobs, base, state, parts, origin = row
+        count = len(parts)
         try:
             material = source(db, ai.session, identifier)
             if material.digest != digest or (
@@ -372,12 +388,17 @@ def summary_menu(ai: AI, data: str) -> Receipt:
             ):
                 return CLOSED
             if state == "invalid":
+                issues = problems(parts)
+                if action == "issue":
+                    return issue_page(db, ai, key, material, issues, int(match[2] or 0))
                 spent, _ = costs(db, jobs)
+                rows = [[button("Оригинал", "open", identifier)]]
+                if any(i["block"] for i in issues):
+                    rows.append([control("Показать фрагмент", "issue", key)])
                 return Receipt(
-                    f"Нужна проверка · нет подтверждённых утверждений. Версия {material.version} · {dollars(spent, exact=True)}",
-                    InlineKeyboardMarkup(
-                        inline_keyboard=[[button("Оригинал", "open", identifier)]]
-                    ),
+                    f"Нужна проверка · нет подтверждённых утверждений. Версия {material.version} · {material.scope} · {dollars(spent, exact=True)}"
+                    + reasons(issues),
+                    InlineKeyboardMarkup(inline_keyboard=rows),
                 )
             if state not in ("ready", "preview", "disk"):
                 options = []
@@ -426,6 +447,7 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                     return Receipt("Источник изменился. Откройте предпросмотр заново.")
                 state = write(db, ai, key, material, base)
             return card(
+                ai,
                 db,
                 key,
                 material,
@@ -433,7 +455,7 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                 state,
                 jobs,
                 action,
-                int(match[2] or 0) if action in ("read", "cite") else 0,
+                int(match[2] or 0) if action in ("read", "cite", "issue") else 0,
             )
         except INVALID:
             return CLOSED
@@ -449,7 +471,36 @@ def costs(db: Connection, jobs: list[UUID]) -> tuple[Decimal, Decimal]:
     return Decimal(totals[0]), Decimal(totals[1])
 
 
+def reasons(issues: list[dict[str, str]]) -> str:
+    return "".join(
+        "\n" + reason for reason in dict.fromkeys(i["reason"] for i in issues)
+    )
+
+
+def issue_page(
+    db: Connection,
+    ai: AI,
+    key: UUID,
+    material: Source,
+    issues: list[dict[str, str]],
+    index: int,
+) -> Receipt:
+    linked = [i for i in issues if i["block"]]
+    if index >= len(linked):
+        return CLOSED
+    issue = linked[index]
+    block = issue["block"]
+    rows = [[control("К карточке", "card", key)]]
+    if alternative(ai, ai.lock(db), current(db, ai, key).model):
+        rows.append([quality_button("Проверить ещё раз", f"dispute{index}", key)])
+    if index + 1 < len(linked):
+        rows.append([control("Далее", f"issue{index + 1}", key)])
+    text = f"Версия {material.version} · {block} · {issue['reason']}\n{material.blocks[block][:1800]}"
+    return Receipt(text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
 def card(
+    ai: AI,
     db: Connection,
     key: UUID,
     material: Source,
@@ -462,6 +513,14 @@ def card(
     fields, body = frontmatter(base.encode())
     evidence = fields["evidence"]
     assert isinstance(evidence, list)
+    issues = fields.get("issues", [])
+    assert isinstance(issues, list)
+    if action == "issue":
+        return issue_page(db, ai, key, material, issues, index)
+    can_verify = (
+        state in ("ready", "preview")
+        and alternative(ai, ai.lock(db), str(fields["model"])) is not None
+    )
     claim = evidence[0]
     rows = [[control("К карточке", "card", key)]]
     if action == "cite":
@@ -486,14 +545,30 @@ def card(
         for i, item in enumerate(evidence):
             if item["block"] in pages[index]:
                 rows.append([control(f"Фрагмент {i + 1}", f"cite{i}", key)])
+                if can_verify:
+                    rows[-1].append(
+                        quality_button(f"Проверить {i + 1}", f"check{i}", key)
+                    )
     else:
         cost = costs(db, jobs)[0]
-        text = f"{material.title} · {STATUS[state]}\n\n{claim['text']}\n\nОграничение — {fields['limitation']}\nВерсия {material.version} · {material.scope} · {dollars(cost, exact=True)}\n{fields['verification']}"
+        lead = (
+            f"Перевод AI · {claim['translation']}"
+            if "translation" in claim
+            else claim["text"]
+        )
+        text = f"{material.title} · {STATUS[state]}\n\n{lead}\n\nОграничение — {fields['limitation']}\nВерсия {material.version} · {material.scope} · {dollars(cost, exact=True)}\n{fields['verification']}"
         rows = [
             [control("Читать конспект", "read", key)],
             [control("Показать фрагмент", "cite", key)],
             [button("Оригинал", "open", material.note.identifier)],
         ]
+        if state in ("ready", "preview"):
+            if can_verify:
+                rows.append([quality_button("Проверить ещё раз", "check", key)])
+            rows.append([quality_button("Оценить", "rate", key)])
+        text += reasons(issues)
+        if any(i["block"] for i in issues):
+            rows.append([control("Спорные фрагменты", "issue", key)])
         if state in ("preview", "disk"):
             rows.append(
                 [
