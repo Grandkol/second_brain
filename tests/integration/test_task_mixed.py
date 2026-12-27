@@ -148,7 +148,9 @@ def test_model_can_only_reference_local_actions(tmp_path: Path, valid: bool) -> 
     app = Scenario(tmp_path, provider=wire.provider("Fast"))
     phrase = "Проверка поиска провалилась. Завтра проверить 3 примера, в пятницу обсудить итоги"
     draft = app.message(phrase)
-    assert len(wire.bodies) == 1 and "3 примера" in wire.bodies[0]["input"]
+    assert (
+        len(wire.bodies) == 1 and "3 примера" in wire.bodies[0]["input"][1]["content"]
+    )
     assert ("Предложение AI" if valid else "Неверный формат") in draft.text
     assert "Убрать" not in draft.text and "16:00" not in draft.text
     assert "06.10.2026" in draft.text and not documents(tmp_path)
@@ -211,7 +213,7 @@ def test_speech_compares_negation_and_protects_private_reply(
     (audio,) = vault.rglob("*.ogg")
     assert audio.read_bytes() == AUDIO
     (request,) = wire.bodies
-    assert original in request["input"] and correction not in str(request)
+    assert original in request["input"][1]["content"] and correction not in str(request)
     assert AUDIO.decode() not in str(request) and "voice-file" not in str(request)
 
 
@@ -248,7 +250,7 @@ def test_explicit_note_actions_keep_owner_text_and_check_version(
     app.click(developed, "Сохранить правку")
     assert path.read_text() == revised and "Сравните" not in app.messages[-1].text
     assert [r["model"] for r in wire.bodies] == ["Standard", "Advanced"]
-    assert "Вопросы" not in wire.bodies[1]["input"]
+    assert "Вопросы" not in wire.bodies[1]["input"][1]["content"]
 
 
 def test_private_mode_invalidates_saved_ai_action_even_after_exit(
@@ -277,7 +279,7 @@ def test_reply_rechecks_each_published_plan_item(tmp_path: Path) -> None:
     draft = app.message(IDEA + " Завтра проверить документы")
     app.click(draft, "Создать всё")
     reply(app, "Выборка мала. Завтра проверить 5 примеров", 3, 2)
-    assert len(wire.bodies) == 1 and "Выборка" in wire.bodies[0]["input"]
+    assert len(wire.bodies) == 1 and "Выборка" in wire.bodies[0]["input"][1]["content"]
     task = next(
         path for path in tmp_path.rglob("*.md") if "type: task" in path.read_text()
     )
@@ -456,7 +458,10 @@ def test_misspelled_date_stays_with_action_across_sentence_break(
     assert "06.10.2026" in prompt.text and "Только задачи" not in visible(prompt)
     assert not documents(tmp_path)
     (request,) = wire.bodies
-    assert "Завтрраа" in request["input"] and "Позвонить" in request["input"]
+    assert (
+        "Завтрраа" in request["input"][1]["content"]
+        and "Позвонить" in request["input"][1]["content"]
+    )
     app.click(prompt, "Без срока")
     assert app.read()["body"] == phrase and app.read()["type"] == "task"
 

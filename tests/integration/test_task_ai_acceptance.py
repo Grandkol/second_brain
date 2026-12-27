@@ -115,7 +115,7 @@ def test_revoked_parent_blocks_provider_retry(tmp_path: Path) -> None:
     def exchange(
         url: str, headers: dict[str, str], body: dict[str, Any], timeout: float
     ) -> tuple[int, dict[str, Any]]:
-        calls.append(body["input"])
+        calls.append(body["input"][1]["content"])
         if len(calls) == 1:
             source.rename(closed / source.name)
         return 429, {"error": {"code": "rate_limit_exceeded"}}
