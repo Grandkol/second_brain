@@ -32,9 +32,9 @@ def local_intent(text: str) -> DocumentKind | None:
     ):
         return "task"
     if re.search(WHEN, words):
-        return (
-            "task"
-            if re.search(ACTION, words) or re.search(r"\bнапомни\b", words)
-            else None
-        )
+        if re.search(ACTION, words) or re.search(r"\bнапомни\b", words):
+            return "task"
+        # A past-tense observation can mention a date without setting a due date.
+        if not re.search(r"\b[а-яё]{3,}л[аио]?(?:сь|ся)?\b", words):
+            return None
     return "note"

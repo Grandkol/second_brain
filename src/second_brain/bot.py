@@ -76,7 +76,7 @@ from second_brain.link_collections import Links, page_result
 from second_brain.material_actions import material_action
 from second_brain.note_chat import SAVED, show_note
 from second_brain.note_reminders import pending_reminders
-from second_brain.notes import note_buttons
+from second_brain.notes import button, note_buttons
 from second_brain.notifications import heading
 from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
@@ -122,6 +122,7 @@ from second_brain.tasks import (
     utc_now,
 )
 from second_brain.telegram_menu import PROMPTS, menu, prompted_kind, register_commands
+from second_brain.undo import expire_trash, pending_undo, undo
 from second_brain.vault import AmbiguousNote, DocumentKind, WriteFailure, save_document
 from second_brain.voice import (
     Speech,
@@ -729,6 +730,17 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if match := re.fullmatch(r"(undo|restore):([0-9a-f]{32})", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            session = TaskSession(database, vault, bot.id, owner_id)
+            response = await asyncio.to_thread(
+                undo, session, UUID(match[2]), clock(), restore=match[1] == "restore"
+            )
+            await bot.send_message(
+                owner_id, response.text, reply_markup=response.markup
+            )
+            return
         if data.startswith(("sm:", "qc:")):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1123,6 +1135,12 @@ def create_dispatcher(
                 with suppress(TelegramAPIError, OSError):
                     await send_plan(bot, owner_id, database, result)
             session = TaskSession(database, vault, bot.id, owner_id)
+            for item in await asyncio.to_thread(pending_undo, session, clock()):
+                response = await asyncio.to_thread(undo, session, item, clock())
+                with suppress(TelegramAPIError, OSError):
+                    await bot.send_message(
+                        owner_id, response.text, reply_markup=response.markup
+                    )
             await send_reports(bot, session, clock())
             for identifier in await asyncio.to_thread(pending_reminders, session):
                 with suppress(TelegramAPIError, OSError):
@@ -1209,7 +1227,7 @@ def create_dispatcher(
         try:
             if database is None:
                 assert payload is not None
-                name = save_document(
+                name, _ = save_document(
                     vault, payload.created, payload.text, kind=payload.kind
                 )
                 await bot.send_message(
@@ -1393,6 +1411,23 @@ def create_dispatcher(
                 markup = note_buttons(document_id)
             elif source_id:
                 markup = note_buttons(source_id, markup)
+            if not source_id and markup:
+                edit = (
+                    button("Изменить", "edit", document_id)
+                    if kind == "note"
+                    else InlineKeyboardButton(
+                        text="Изменить", callback_data=open_command(task)
+                    )
+                )
+                markup.inline_keyboard.insert(
+                    0,
+                    [
+                        edit,
+                        InlineKeyboardButton(
+                            text="Отменить", callback_data=f"undo:{document_id.hex}"
+                        ),
+                    ],
+                )
             answer = lock + notice + answer
             await bot.send_message(
                 owner_id, answer, entities=heading(answer), reply_markup=markup
@@ -1524,6 +1559,11 @@ async def run_bot(
         while True:
             await asyncio.sleep(60)
             try:
+                await asyncio.to_thread(
+                    expire_trash,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    clock(),
+                )
                 warning = await asyncio.to_thread(
                     refresh_digest_file, database, bot.id, owner_id, vault, clock()
                 )

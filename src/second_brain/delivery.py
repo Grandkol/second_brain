@@ -1,5 +1,8 @@
+import re
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
@@ -10,10 +13,10 @@ from psycopg.types.json import Jsonb
 
 from second_brain.ai import AI, STATES, initialize_ai
 from second_brain.bulk import initialize_bulk
-from second_brain.dates import Clarify, with_known_part
-from second_brain.intent import local_intent
+from second_brain.dates import NATURAL_DAY, Clarify, with_known_part
+from second_brain.intent import WHEN, local_intent
 from second_brain.note_chat import initialize_edits
-from second_brain.personal_time import PersonalClock
+from second_brain.personal_time import MONTHS, PersonalClock, normalized
 from second_brain.preferences import (
     initialize_preferences,
     read_preferences,
@@ -51,6 +54,7 @@ from second_brain.task_context import initialize_context
 from second_brain.task_planning import TaskTiming
 from second_brain.task_versions import Connection, TaskSession, remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
+from second_brain.undo import initialize_undo, record_creation
 from second_brain.vault import (
     AmbiguousNote,
     DocumentKind,
@@ -103,6 +107,7 @@ def initialize(database: str) -> None:
                 CHECK (NOT answered OR pending_text IS NULL)
             )
         """)
+        initialize_undo(db)
         db.execute("""
             CREATE TABLE IF NOT EXISTS article_jobs (
                 note_id uuid PRIMARY KEY REFERENCES telegram_captures(note_id),
@@ -266,6 +271,43 @@ class Question(NamedTuple):
     categories: tuple[str, ...] = ()
     options: tuple[str, ...] = ()
     buttons: tuple[tuple[str, str], ...] = ()
+
+
+def focused_question(
+    text: str, timing: TaskTiming, token: UUID, lock: str
+) -> Question | None:
+    words = normalized(text)
+    days = re.findall(NATURAL_DAY, words)
+    subject = re.sub(WHEN, "", words).strip(" ,.!")
+    missing = subject in ("напомни", "напоминай", "задача", "")
+    if not missing and len(days) != 2:
+        return None
+    options: list[str] = []
+    buttons = []
+    for phrase in [words] if missing else days:
+        try:
+            due = schedule(timing.when(phrase)).due
+        except Clarify:
+            return None
+        if not due:
+            return None
+        label = f"{due.day} {MONTHS[due.month - 1]}"
+        if isinstance(due, datetime):
+            label += f" в {due:%H:%M}"
+        if missing:
+            return Question(
+                token,
+                f"{lock}О чём напомнить {label}? Ответьте на это сообщение.",
+                buttons=(("abort", "Отменить"),),
+            )
+        buttons.append((f"day{len(options)}", f"{phrase.capitalize()}, {label}"))
+        options.append(due.isoformat())
+    if options[0] == options[1] or re.search(WHEN, re.sub(NATURAL_DAY, "", words)):
+        return None
+    buttons.append(("abort", "Отменить"))
+    return Question(
+        token, f"{lock}Когда {subject}?", options=tuple(options), buttons=tuple(buttons)
+    )
 
 
 def prompt_key(
@@ -528,7 +570,14 @@ def capture_message(
             return None
 
         timing = TaskTiming(
-            created, zone, now, next_week, PersonalClock(**personal_clock)
+            created,
+            zone,
+            now,
+            next_week,
+            PersonalClock(**personal_clock),
+            read_preferences(
+                db, key.bot_id, key.chat_id, zone, created, key.message_id
+            ).missed_policy,
         )
         if (
             token
@@ -740,6 +789,30 @@ def capture_message(
         ):
             return None
         if pending is None:
+            previous = db.execute(
+                "SELECT path,version,state FROM capture_creations WHERE item=%s AND operation=item",
+                (document_id,),
+            ).fetchone()
+            if previous:
+                path, version, state = previous
+                if state in ("removed", "cancelled"):
+                    return Cancelled()
+                if state == "created":
+                    with suppress(OSError):
+                        if (
+                            sha256(read_document(vault, Path(path))).hexdigest()
+                            == version
+                        ):
+                            return Publication(
+                                document_id,
+                                kind,
+                                Path(path).name,
+                                {**(plan or {}), "private": private},
+                                None,
+                                None,
+                            )
+                elif state != "restored":
+                    return None
             if classify or kind == "task" and plan is None:
                 return None
             return Publication(
@@ -837,6 +910,38 @@ def capture_message(
             prompt = token = None
         properties: dict[str, object] = plan or {}
         if kind == "task" and plan is None:
+            if known_part == "subject" and token:
+                if (
+                    not correction
+                    or not re.sub(WHEN, "", normalized(correction)).strip()
+                ):
+                    return None
+                pending = pending + " " + correction
+                correction = known_part = token = prompt = None
+                db.execute(
+                    """UPDATE telegram_captures SET pending_text=%s, known_part=NULL, prompt=NULL,
+                    previous_prompt_ids=previous_prompt_ids || prompt_ids, prompt_ids='{}' WHERE note_id=%s""",
+                    (pending, document_id),
+                )
+            if (
+                (not prompt or known_part in ("subject", "day"))
+                and not token
+                and (
+                    focus := focused_question(pending, timing, prompt or uuid4(), lock)
+                )
+            ):
+                db.execute(
+                    """UPDATE telegram_captures SET prompt=%s,prompt_text=%s,known_part=%s,
+                    day_options=%s WHERE note_id=%s""",
+                    (
+                        focus.token,
+                        focus.text,
+                        "day" if focus.options else "subject",
+                        list(focus.options),
+                        document_id,
+                    ),
+                )
+                return focus
             if token is None or correction is not None:
                 if prompt and token is None and category_plan is None:
                     return Question(prompt, prompt_text, options=tuple(options))
@@ -849,7 +954,12 @@ def capture_message(
                             correction,
                         )
                         properties = reminder_prompt["plan"]
-                    elif correction and known_part and not category_plan:
+                    elif (
+                        correction
+                        and known_part
+                        and known_part != "day"
+                        and not category_plan
+                    ):
                         correction = with_known_part(correction, known_part)
                     properties = (
                         properties
@@ -946,7 +1056,7 @@ def capture_message(
         source_text = pending + (f"\n\n!{audio}" if audio and source_id else "")
         if source_id:
             if source_name is None:
-                source_name = save_document(
+                source_name, _ = save_document(
                     vault,
                     created,
                     source_text,
@@ -968,7 +1078,7 @@ def capture_message(
             properties["source_id"] = str(source_id)
             properties["source_link"] = f"[[Inbox/{Path(source_name).stem}]]"
         try:
-            name = save_document(
+            name, raw = save_document(
                 vault,
                 created,
                 pending,
@@ -984,7 +1094,8 @@ def capture_message(
             except (InvalidTask, OSError):
                 raise AmbiguousNote(document_id) from None
             if task and (
-                task.id != document_id
+                task.raw != raw
+                or task.id != document_id
                 or task.status != "active"
                 or task.properties.get("private", False) is not private
                 or task.text != pending.replace("\r\n", "\n")
@@ -998,6 +1109,10 @@ def capture_message(
                     vault, source_name, source_id, created, source_text, private
                 )
             with db.transaction():
+                if not source_id:
+                    record_creation(
+                        db, document_id, document_id, kind, Path("Inbox") / name, raw
+                    )
                 if task:
                     remember(db, (key.bot_id, key.chat_id, task.id), task)
                     reconcile(db, key.bot_id, key.chat_id, task, now)
