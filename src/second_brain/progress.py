@@ -70,14 +70,14 @@ async def status(
         await asyncio.to_thread(_remember, database, key, sent.message_id)
 
 
-def _target(database: str, key: MessageKey) -> int | None:
+def _target(database: str, key: MessageKey) -> tuple[int | None, bool]:
     with psycopg.connect(database) as db:
         row = db.execute(
-            """SELECT progress_id FROM telegram_captures
+            """SELECT progress_id,registered_at IS NULL FROM telegram_captures
                WHERE bot_id=%s AND chat_id=%s AND message_id=%s""",
             key,
         ).fetchone()
-        return row[0] if row else None
+        return (row[0], row[1]) if row else (None, True)
 
 
 async def finish(
@@ -87,7 +87,7 @@ async def finish(
     text: str,
     markup: InlineKeyboardMarkup | None = None,
 ) -> int | Message:
-    card = await asyncio.to_thread(_target, database, key)
+    card, legacy = await asyncio.to_thread(_target, database, key)
     if card == 0:
         return 0
     if card:
@@ -123,6 +123,8 @@ async def finish(
         return 0
     except (TelegramAPIError, OSError):
         if not card:
+            if legacy:
+                raise
             await asyncio.to_thread(_remember, database, key, 0)
         return 0
     if card:
