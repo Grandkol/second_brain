@@ -11,7 +11,13 @@ from second_brain.article_paths import (
     TELEGRAM,
     TELEGRAM_FILES,
 )
-from second_brain.privacy import open_folder, open_sources, reply_sources, shareable
+from second_brain.privacy import (
+    open_context,
+    open_folder,
+    open_sources,
+    reply_sources,
+    shareable,
+)
 from second_brain.task_versions import Connection
 from second_brain.vault import WriteFailure
 
@@ -51,8 +57,16 @@ def permissions(
 
 
 def allowed(
-    db: Connection, vault: Path, identifier: UUID, *, bookmark: bool = False
+    db: Connection,
+    vault: Path,
+    identifier: UUID,
+    *,
+    bookmark: bool = False,
+    report: bool = False,
 ) -> bool:
+    # Period summaries count each privacy class separately, irrespective of
+    # the current input mode. Only that mode may open the corresponding list.
+    check = open_context if report else shareable
     row = db.execute(
         """SELECT bot_id,chat_id,reply_to,media_group_id FROM telegram_captures
                     WHERE note_id=%s AND NOT private""",
@@ -62,11 +76,11 @@ def allowed(
         return bool(
             row
             and all(permissions(db, vault, identifier))
-            and shareable(db, vault, *row[:3])
+            and check(db, vault, *row[:3])
             and (
                 not row[3]
                 or all(
-                    shareable(db, vault, row[0], row[1], reply)
+                    check(db, vault, row[0], row[1], reply)
                     for (reply,) in db.execute(
                         "SELECT DISTINCT reply_to FROM forward_parts WHERE note_id=%s AND reply_to IS NOT NULL",
                         (identifier,),

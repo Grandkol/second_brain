@@ -146,6 +146,15 @@ def page(
                 button("Далее", f"{action}{index + 1}", task_token or identifier)
             )
         rows.append(pages)
+    if article or note.forwarded:
+        from second_brain.source_revisions import buttons, controls
+
+        versions = (
+            controls(identifier)
+            if article
+            else buttons(identifier, history="История версий")
+        )
+        rows.extend(versions.inline_keyboard)
     if not article:
         rows.append([button("🔔 Напомнить", "remind", identifier)])
     if task_token:

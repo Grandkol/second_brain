@@ -42,6 +42,7 @@ from second_brain.articles import (
     register_article,
 )
 from second_brain.calendar_series import choice_label
+from second_brain.capture_reports import panel, send_reports
 from second_brain.delivery import (
     Cancelled,
     Capture,
@@ -300,8 +301,22 @@ def create_dispatcher(
         if database and (text in VIEWS or OPEN.fullmatch(text)):
             await show_view(bot, text)
             return
+        if database and re.match(r"/quiet(?:\s|$)", text):
+            session = TaskSession(database, vault, bot.id, owner_id)
+            response = await asyncio.to_thread(
+                panel, session, clock(), zone, text.strip(), message.message_id
+            )
+            await response.send(bot, owner_id, database)
+            await send_reports(bot, session, clock())
+            return
         if database and text.strip() in ("/menu", "/start"):
-            await menu(bot, owner_id)
+            await menu(
+                bot,
+                owner_id,
+                await asyncio.to_thread(
+                    panel, TaskSession(database, vault, bot.id, owner_id), clock(), zone
+                ),
+            )
             return
         prompted = prompted_kind(message, bot.id)
         kind: DocumentKind = "note"
@@ -416,7 +431,10 @@ def create_dispatcher(
                     MessageKey(bot.id, owner_id, message.message_id),
                     payload,
                     parts.url,
+                    clock(),
                 )
+                if isinstance(article, UUID):
+                    return
                 if article:
                     await accept(bot, owner_id, database, *article)
                     return
@@ -677,6 +695,23 @@ def create_dispatcher(
             )
             await review.send(bot, owner_id, database)
             return
+        if data.startswith("bulk:"):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            report = await asyncio.to_thread(
+                panel,
+                TaskSession(database, vault, bot.id, owner_id),
+                clock(),
+                zone,
+                data[5:],
+                message.message_id,
+            )
+            if report.text:
+                await report.send(bot, owner_id, database)
+            await send_reports(
+                bot, TaskSession(database, vault, bot.id, owner_id), clock()
+            )
+            return
         if re.fullmatch(r"match:[0-9a-f]{32}:[a-z]+[0-9]{0,6}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -800,7 +835,16 @@ def create_dispatcher(
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             if data == "/menu":
-                await menu(bot, owner_id)
+                await menu(
+                    bot,
+                    owner_id,
+                    await asyncio.to_thread(
+                        panel,
+                        TaskSession(database, vault, bot.id, owner_id),
+                        clock(),
+                        zone,
+                    ),
+                )
             elif data == "/settings":
                 answer = await asyncio.to_thread(
                     settings,
@@ -993,6 +1037,7 @@ def create_dispatcher(
                 with suppress(TelegramAPIError, OSError):
                     await send_plan(bot, owner_id, database, result)
             session = TaskSession(database, vault, bot.id, owner_id)
+            await send_reports(bot, session, clock())
             for identifier in await asyncio.to_thread(pending_reminders, session):
                 with suppress(TelegramAPIError, OSError):
                     await show_note(
@@ -1318,6 +1363,14 @@ async def run_bot(
                 failed = True
             await asyncio.sleep(1)
 
+    async def reports() -> None:
+        await schedules_ready.wait()
+        session = TaskSession(database, vault, bot.id, owner_id)
+        while True:
+            with suppress(psycopg.OperationalError, TelegramAPIError, OSError):
+                await send_reports(bot, session, clock())
+            await asyncio.sleep(1)
+
     async def articles() -> None:
         await schedules_ready.wait()
         while True:
@@ -1367,6 +1420,7 @@ async def run_bot(
             asyncio.create_task(poll()),
             asyncio.create_task(worker()),
             asyncio.create_task(articles()),
+            asyncio.create_task(reports()),
             asyncio.create_task(refresh()),
         ]
         if speech:

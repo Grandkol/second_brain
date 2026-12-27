@@ -746,9 +746,20 @@ def install(session: TaskSession, token: UUID) -> Receipt:
                 raise OSError("Unverified revision")
             receipt = f"{note.lock}Сохранена версия {number(frontmatter(raw)[0])}."
             db.execute(
-                "UPDATE article_jobs SET content=%s,path=%s,choice=NULL,receipt=%s WHERE note_id=%s",
-                (candidate, str(note.path), receipt, identifier),
+                "UPDATE article_jobs SET content=%s,path=%s,choice=NULL,receipt=%s,warning=%s,bookmark=false WHERE note_id=%s",
+                (
+                    candidate,
+                    str(note.path),
+                    receipt,
+                    "reason" in frontmatter(raw)[0],
+                    identifier,
+                ),
             )
+            if matched:
+                db.execute(
+                    "UPDATE article_jobs SET warning=%s,bookmark=false WHERE note_id=%s",
+                    ("reason" in frontmatter(raw)[0], matched),
+                )
             return finish(
                 db, token, matched, receipt, saved=note._replace(raw=raw), vault=vault
             )

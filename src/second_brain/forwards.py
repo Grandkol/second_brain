@@ -22,6 +22,7 @@ from second_brain.article_documents import (
     restrict_prepared,
 )
 from second_brain.article_paths import TELEGRAM
+from second_brain.bulk import assign, grouped
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forward_content import forwarded_post
 from second_brain.forward_files import attachment, publish_files, receive
@@ -154,8 +155,46 @@ def register_forward(
                 "UPDATE telegram_captures SET private=true WHERE note_id=%s",
                 (identifier,),
             )
-        if album:
+        if album or (
+            grouped(db, identifier) if repeat else assign(db, identifier, now)
+        ):
             return None
+        if not repeat:
+            db.execute(
+                "UPDATE article_jobs SET received_at=%s WHERE note_id=%s",
+                (now, identifier),
+            )
+            recent = db.execute(
+                """SELECT note_id,answered AND path IS NOT NULL FROM article_jobs
+                JOIN telegram_captures USING(note_id)
+                WHERE bot_id=%s AND chat_id=%s AND private=%s AND scope='forward'
+                AND received_at BETWEEN %s AND %s AND period IS NULL""",
+                (key.bot_id, key.chat_id, private, now - timedelta(seconds=60), now),
+            )
+            if (
+                sum(
+                    private or allowed(db, session.vault, note, bookmark=saved)
+                    for note, saved in recent
+                )
+                == 3
+            ):
+                return Receipt(
+                    (
+                        "🔒 Приватная пересылка принята."
+                        if private
+                        else "Пересылка принята."
+                    )
+                    + " Собрать следующие материалы в один отчёт?",
+                    InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [
+                                InlineKeyboardButton(
+                                    text="Начать сбор", callback_data="bulk:start"
+                                )
+                            ]
+                        ]
+                    ),
+                )
         if private:
             if receipt and path and not partial:
                 return "🔒 Приватная пересылка сохранена."

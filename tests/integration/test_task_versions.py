@@ -414,3 +414,37 @@ def test_replayed_check_cannot_refetch_or_publish_over_newer_review(
     app.click(second, SAVE)
     (source,) = (tmp_path / "02 Материалы").rglob("*.md")
     assert read(source)["version"] == 2 and "Солнце" in source.read_text()
+
+
+def test_report_recounts_updated_bookmark_and_opens_history_without_another_total(
+    tmp_path: Path,
+) -> None:
+    from tests.integration.test_task_bulk import menu
+
+    app = Scenario(tmp_path)
+    app.click(menu(app), "Начать сбор")
+    active = app.messages[-1]
+    app.message(HTTP, 3)
+    download(app, lambda _: response(status=503))
+    app.message(HTTP, 4)
+    assert asyncio.run(process(app))
+    match = app.messages[-1]
+    app.click(active, "Завершить сбор")
+    report = app.messages[-1]
+    assert "Нужен выбор — 1" in report.text
+    app.click(match, CHECK)
+    download(app, lambda _: OLD)
+    app.click(app.messages[-1], SAVE)
+    app.click(report, "Открыть материалы")
+    details = app.messages[-1]
+    assert (
+        details.text.count("Сохранено") == 2
+        and "Закладка ·" not in details.text
+        and "Неполная запись" not in details.text
+    )
+    app.click(details, "2. Открыть материал")
+    assert "История версий" in visible(app.messages[-1]) and CHECK in visible(
+        app.messages[-1]
+    )
+    app.restart()
+    assert sum("Сбор завершён" in m.text for m in app.messages) == 1

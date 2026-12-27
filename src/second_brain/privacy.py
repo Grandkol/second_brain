@@ -186,6 +186,16 @@ def shareable(
     if not row or row[0] is not False:
         return False
 
+    return open_context(db, vault, bot_id, owner_id, reply_to)
+
+
+def open_context(
+    db: psycopg.Connection[tuple[object, ...]],
+    vault: Path,
+    bot_id: int,
+    owner_id: int,
+    reply_to: int | None,
+) -> bool:
     sources = reply_sources(db, bot_id, owner_id, reply_to)
     if sources is None:
         return False
