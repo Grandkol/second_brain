@@ -266,6 +266,7 @@ def enqueue(
                     "grouped": silent,
                     "decision": decision,
                     "access": plan.access,
+                    "kinds": [item["kind"] for item in plan.rows if item["included"]],
                     "task": bool(plan.task),
                     "task_id": plan.task_id,
                 }

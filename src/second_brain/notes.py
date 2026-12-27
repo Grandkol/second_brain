@@ -71,7 +71,12 @@ class Note(NamedTuple):
 
 
 def read_note(
-    db: Connection, session: TaskSession, identifier: UUID, *, article: bool = False
+    db: Connection,
+    session: TaskSession,
+    identifier: UUID,
+    *,
+    article: bool = False,
+    match_private: bool | None = None,
 ) -> Note:
     capture = db.execute(
         """SELECT private,EXISTS(SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id AND scope='forward')
@@ -147,7 +152,17 @@ def read_note(
                     OverflowError,
                 ):
                     private = True
-            if (
+            # Background matching uses the incoming material's privacy class.
+            # Interactive reads must still check the current chat mode.
+            if match_private is not None:
+                if bool(private) != match_private or (
+                    not private
+                    and not allowed(
+                        db, session.vault, identifier, bookmark=True, report=True
+                    )
+                ):
+                    raise ValueError("Different privacy class")
+            elif (
                 (article or forwarded)
                 and not privacy_mode(db, session.bot_id, session.owner_id)[0]
                 and (

@@ -26,11 +26,11 @@ from second_brain.article_documents import (
 )
 from second_brain.article_http import BLOCKED, PRIVATE, Unavailable, fetch
 from second_brain.article_images import MISSING, collect, publish_images
-from second_brain.article_paths import ARTICLES, IMAGES
+from second_brain.article_paths import IMAGES, source_folder
 from second_brain.article_retry import changed, controls, preserve
 from second_brain.bulk import assign, grouped, routine_success
 from second_brain.delivery import Capture, MessageKey, register_capture
-from second_brain.forwards import forward_controls, process_forward, visible_receipt
+from second_brain.forwards import forward_controls, process_forward
 from second_brain.link_collections import result as collection_result
 from second_brain.source_matches import find_match, link_plan, match_receipt
 from second_brain.source_revisions import process_revision
@@ -266,10 +266,6 @@ async def process_article(
                 db,
                 job.identifier,
             )
-            if job.scope == "forward":
-                receipt = await asyncio.to_thread(
-                    visible_receipt, db, vault, job.identifier, receipt
-                )
             result = (
                 Receipt(receipt, markup)
                 if job.previous
@@ -277,6 +273,10 @@ async def process_article(
                     confirmation, db, vault, job.identifier, receipt, clock(), markup
                 )
             )
+            if not await asyncio.to_thread(visible_receipt, db, vault, job.identifier):
+                result = Receipt(
+                    "🔒 Условия доступа изменились. Проверьте материал в хранилище."
+                )
         try:
             if result:
                 if (
@@ -312,6 +312,20 @@ async def process_article(
             with suppress(psycopg.Error, OSError):
                 await closing
             raise
+
+
+def visible_receipt(db: Connection, vault: Path, identifier: UUID) -> bool:
+    row = db.execute(
+        """SELECT path,partial,private FROM article_jobs JOIN telegram_captures USING(note_id)
+        WHERE note_id=%s""",
+        (identifier,),
+    ).fetchone()
+    if not row:
+        return False
+    path, partial, private = row
+    return bool(
+        private or allowed(db, vault, identifier, bookmark=bool(path and not partial))
+    )
 
 
 def authorized(
@@ -455,13 +469,15 @@ def prepare(
     else:
         body = with_comment(db, job.identifier, body)
     content = task_markdown(fields, body)
+    folder = source_folder(job.source_kind)
     path = job.path or str(
-        ARTICLES
+        folder
         / material_name(
             vault,
             job.identifier,
             "" if private else title,
             "Статья" if article else "Закладка",
+            folder,
         )
     )
     with db.transaction():
