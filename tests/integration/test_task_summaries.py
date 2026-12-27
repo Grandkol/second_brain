@@ -51,10 +51,10 @@ class Analyst:
     def exchange(
         self, url: str, headers: dict[str, str], body: dict[str, Any], timeout: float
     ) -> tuple[int, dict[str, Any]]:
-        self.inputs.append(body["input"])
+        self.inputs.append(body["input"][1]["content"])
         self.pending.set()
         assert self.release.wait(15)
-        return completed(self.answer(json.loads(body["input"])["blocks"]))
+        return completed(self.answer(json.loads(body["input"][1]["content"])["blocks"]))
 
 
 def analyze(app: Scenario) -> bool:

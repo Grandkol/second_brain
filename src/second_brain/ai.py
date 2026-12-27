@@ -105,6 +105,11 @@ def revoke_ai(
 ) -> None:
     """Cancel pending work without losing open reservations or late settlements."""
     db.execute(
+        """UPDATE telegram_captures SET private=true
+        WHERE bot_id=%s AND chat_id=%s AND analyzing AND pending_text IS NOT NULL""",
+        (bot_id, owner_id),
+    )
+    db.execute(
         """UPDATE ai_accounts SET access_epoch=access_epoch+1, revision=revision+1
         WHERE bot_id=%s AND owner_id=%s AND test=coalesce(%s,test)""",
         (bot_id, owner_id, test),
@@ -186,6 +191,7 @@ class AI:
     provider: Provider | None
     clock: Callable[[], datetime]
     zone: str = DEFAULT_ZONE
+    expires: datetime | None = None
 
     @property
     def owner(self) -> tuple[int, int, bool]:
@@ -427,6 +433,14 @@ class AI:
                 return "Период не найден.", None
             limit, zone = month
             paid, reserved = self.totals(db, period)
+            amounts = db.execute(
+                """SELECT coalesce(sum(greatest(upper_bound-actual,0)),0),
+                coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL AND state='review'),0)
+                FROM ai_attempts JOIN ai_jobs USING(bot_id,owner_id,test,job)
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND date_trunc('month',day)=%s""",
+                (*self.owner, period),
+            ).fetchone()
+            assert amounts
             self._record_level(db, period, paid + reserved, limit)
             warning = self._warning(db, period)
             alert = warning.text if warning else ""
@@ -459,6 +473,7 @@ class AI:
                 *([alert] if alert else []),
                 f"Лимит {dollars(limit)} · Потрачено {dollars(paid)}",
                 f"Резерв {dollars(reserved)} · Остаток {dollars(max(Decimal(0), limit - paid - reserved))}",
+                f"Освобождено {dollars(amounts[0], exact=True)} · На сверке {dollars(amounts[1], exact=True)}",
                 *details,
             ]
         ), warning
@@ -558,6 +573,12 @@ class AI:
                 db, state, sum(self.totals(db, self.today(db)), Decimal(0))
             )
 
+    def _remaining(self, deadline: float) -> float:
+        seconds = deadline - monotonic()
+        if self.expires:
+            seconds = min(seconds, (self.expires - self.clock()).total_seconds())
+        return seconds
+
     def ask(
         self,
         identifier: UUID,
@@ -571,7 +592,14 @@ class AI:
         validate: Callable[[Object], bool] | None = None,
         max_output: int = 1024,
     ) -> Result:
-        deadline = monotonic() + (1 if interactive else 60)
+        timeout = (
+            (self.expires - self.clock()).total_seconds()
+            if self.expires
+            else (1 if interactive else 60)
+        )
+        if timeout <= 0:
+            return Result("late")
+        deadline = monotonic() + timeout
         if restricted(payload):
             with psycopg.connect(self.session.database) as db:
                 self.lock(db)
@@ -594,11 +622,14 @@ class AI:
         if not interactive:
             return self._run(request)
         work = INTERACTIVE.submit(self._run, request)
-        try:
-            return work.result(timeout=max(0, deadline - monotonic()))
-        except TimeoutError:
-            work.cancel()
-            return Result("late")
+        while (remaining := self._remaining(deadline)) > 0:
+            try:
+                return work.result(timeout=min(remaining, 0.1))
+            except TimeoutError:
+                if work.done():
+                    return work.result()
+        work.cancel()
+        return Result("late")
 
     def _allowed(self, db: Connection, allowed: Callable[[Connection], bool]) -> bool:
         mode = db.execute(
@@ -711,7 +742,7 @@ class AI:
                     return Result("paused")
                 if upper and used + upper > state.monthly:
                     return Result("budget")
-                if monotonic() >= request.deadline:
+                if self._remaining(request.deadline) <= 0:
                     return Result("late")
                 db.execute(
                     """INSERT INTO ai_jobs(bot_id,owner_id,test,job,kind,fingerprint,state,started,priority,access_epoch)
@@ -734,7 +765,7 @@ class AI:
             with psycopg.connect(self.session.database) as db:
                 current = self.lock(db)
                 permitted = state == current and self._allowed(db, request.allowed)
-            timeout = request.deadline - monotonic()
+            timeout = self._remaining(request.deadline)
             if not permitted or timeout <= 0:
                 reply = Reply("denied" if not permitted else "late", Decimal(0))
             else:
@@ -783,7 +814,7 @@ class AI:
                     or not self._allowed(db, request.allowed)
                 ):
                     result = Result("denied")
-                elif monotonic() >= request.deadline:
+                elif self._remaining(request.deadline) <= 0:
                     result = Result("late")
                 elif (
                     insufficient

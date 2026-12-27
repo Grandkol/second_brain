@@ -30,6 +30,7 @@ from aiogram.types import (
     Update,
 )
 
+from second_brain import progress
 from second_brain.ai import AI, BudgetWarning, Provider
 from second_brain.ai_menu import ai_menu
 from second_brain.ai_provider import configured_provider
@@ -188,6 +189,7 @@ def create_dispatcher(
     async def capture(
         message: Message, bot: Bot, after_registration: Callable[[], None] | None = None
     ) -> None:
+        received = asyncio.get_running_loop().time()
         if (
             message.chat.type != "private"
             or message.chat.id != owner_id
@@ -507,6 +509,7 @@ def create_dispatcher(
                 else None,
             ),
             after_registration=after_registration,
+            received=received,
         )
 
     async def handle_context(
@@ -740,6 +743,34 @@ def create_dispatcher(
             await bot.send_message(
                 owner_id, response.text, reply_markup=response.markup
             )
+            return
+        if re.fullmatch("reopen:[0-9a-f]{32}", data):
+            prompt = await asyncio.to_thread(
+                progress.reopen, database, bot.id, owner_id, UUID(hex=data[7:])
+            )
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            if prompt:
+                await deliver(bot, prompt, None)
+            return
+        if re.fullmatch("stop:[0-9a-f]{32}", data):
+            stopped = await asyncio.to_thread(
+                progress.cancel,
+                database,
+                bot.id,
+                owner_id,
+                message.message_id,
+                UUID(hex=data[5:]),
+            )
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            if stopped:
+                await progress.finish(
+                    bot,
+                    database,
+                    stopped,
+                    "Обработка отменена. Записей и напоминаний нет.",
+                )
             return
         if data.startswith(("sm:", "qc:")):
             with suppress(TelegramAPIError, OSError):
@@ -1172,17 +1203,23 @@ def create_dispatcher(
         *,
         question: Question | None = None,
         warning: BudgetWarning | None = None,
+        key: MessageKey | None = None,
     ) -> None:
         ids: list[int] = []
 
         async def send(
             part: str, buttons: list[list[InlineKeyboardButton]] | None = None
         ) -> None:
+            markup = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+            if key and database and not ids:
+                edited = await progress.finish(bot, database, key, part, markup)
+                ids.append(edited if isinstance(edited, int) else edited.message_id)
+                return
             sent = await send_part(
                 bot,
                 owner_id,
                 part,
-                InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None,
+                markup,
                 warning if not ids else None,
             )
             ids.append(sent.message_id)
@@ -1223,6 +1260,7 @@ def create_dispatcher(
         transcript: str | None = None,
         voice_reply: UUID | None = None,
         after_registration: Callable[[], None] | None = None,
+        received: float | None = None,
     ) -> None:
         try:
             if database is None:
@@ -1241,31 +1279,53 @@ def create_dispatcher(
                 return
 
             key = MessageKey(bot.id, owner_id, message_id)
+            loop = asyncio.get_running_loop()
+            ready = asyncio.Event()
+
+            def registered() -> None:
+                loop.call_soon_threadsafe(ready.set)
+                if after_registration:
+                    after_registration()
+
             try:
-                outcome = await asyncio.to_thread(
-                    capture_message,
-                    database,
-                    vault,
-                    key,
-                    payload,
-                    clock(),
-                    token,
-                    correction,
-                    choice,
-                    fast,
-                    transcript,
-                    speech.directory if speech else None,
-                    voice_reply,
-                    AI(
-                        TaskSession(database, vault, bot.id, owner_id),
-                        provider,
-                        clock,
-                        zone,
+                work = asyncio.create_task(
+                    asyncio.to_thread(
+                        capture_message,
+                        database,
+                        vault,
+                        key,
+                        payload,
+                        clock(),
+                        token,
+                        correction,
+                        choice,
+                        fast,
+                        transcript,
+                        speech.directory if speech else None,
+                        voice_reply,
+                        AI(
+                            TaskSession(database, vault, bot.id, owner_id),
+                            provider,
+                            clock,
+                            zone,
+                        )
+                        if provider
+                        else None,
+                        registered if payload else None,
                     )
-                    if provider
-                    else None,
-                    after_registration,
                 )
+                card = key if not payload and not token else None
+                if received is not None:
+                    work.add_done_callback(lambda _: ready.set())
+                    await ready.wait()
+                    # Leave headroom for claiming and sending the first card.
+                    await asyncio.wait(
+                        {work}, timeout=max(received + 0.6 - loop.time(), 0)
+                    )
+                    if not work.done():
+                        await progress.status(bot, database, key)
+                        card = key
+                outcome = await work
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
             try:
@@ -1282,6 +1342,7 @@ def create_dispatcher(
                         note_buttons(outcome.note).inline_keyboard
                         if outcome.note
                         else None,
+                        key=card,
                     )
                     if outcome.complete:
                         if outcome.events:
@@ -1329,7 +1390,9 @@ def create_dispatcher(
                         ]
                         for action, label in options
                     ]
-                    await send_pages(bot, outcome.text, rows, question=outcome)
+                    await send_pages(
+                        bot, outcome.text, rows, question=outcome, key=card
+                    )
                     return
                 (
                     document_id,
@@ -1389,11 +1452,15 @@ def create_dispatcher(
             if source_id:
                 answer += "\n" + SAVED
             selected = document_id if kind == "note" else source_id
-            await bot.send_message(
-                owner_id,
-                lock + notice + answer,
-                reply_markup=note_buttons(selected) if selected else None,
-            )
+            existing_markup = note_buttons(selected) if selected else None
+            if card:
+                await progress.finish(
+                    bot, database, card, lock + notice + answer, existing_markup
+                )
+            else:
+                await bot.send_message(
+                    owner_id, lock + notice + answer, reply_markup=existing_markup
+                )
         else:
             markup = None
             if kind == "task":
@@ -1429,9 +1496,12 @@ def create_dispatcher(
                     ],
                 )
             answer = lock + notice + answer
-            await bot.send_message(
-                owner_id, answer, entities=heading(answer), reply_markup=markup
-            )
+            if card:
+                await progress.finish(bot, database, card, answer, markup)
+            else:
+                await bot.send_message(
+                    owner_id, answer, entities=heading(answer), reply_markup=markup
+                )
             if kind == "task" and properties.get("event_end"):
                 await warn_overlaps(bot, document_id)
         await asyncio.to_thread(mark_answered, database, document_id)

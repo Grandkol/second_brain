@@ -184,6 +184,20 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
             buttons.append(
                 [InlineKeyboardButton(text="Конспекты", callback_data="sm:queue")]
             )
+            pending = db.execute(
+                """SELECT prompt FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
+                AND progress_id=0 AND prompt IS NOT NULL AND plan IS NULL ORDER BY message_id LIMIT 1""",
+                ai.owner[:2],
+            ).fetchone()
+            if pending:
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            text="Повторить вопрос",
+                            callback_data=f"reopen:{pending[0].hex}",
+                        )
+                    ]
+                )
             if offset:
                 button("Назад", f"queue:{max(0, offset - 15)}")
             if len(jobs) > 15:
