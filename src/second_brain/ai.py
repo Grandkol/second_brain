@@ -31,6 +31,7 @@ __all__ = [
     "Result",
     "dollars",
     "initialize_ai",
+    "revoke_ai",
 ]
 
 INTERACTIVE = ThreadPoolExecutor(max_workers=8)
@@ -47,6 +48,23 @@ KINDS = {
 }
 
 
+PRIVATE_REFERENCE = re.compile(
+    r"https?://\S*\?|file:/|(?<![\w:/])//\S|(?<![\w/])(?:[a-z]:[\\/]|\\\\|(?:~|\.{1,2})[\\/]|/(?!/))\S",
+    re.IGNORECASE,
+)
+
+
+def restricted(value: object) -> bool:
+    """Check original strings, before JSON escaping can hide a path boundary."""
+    if isinstance(value, str):
+        return bool(PRIVATE_REFERENCE.search(value))
+    if isinstance(value, dict):
+        return any(restricted(k) or restricted(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(restricted(item) for item in value)
+    return False
+
+
 def initialize_ai(db: Connection) -> None:
     db.execute("""
         CREATE TABLE IF NOT EXISTS ai_accounts (
@@ -57,6 +75,7 @@ def initialize_ai(db: Connection) -> None:
             failure text NOT NULL DEFAULT '',
             PRIMARY KEY(bot_id,owner_id,test)
         );
+        ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS catalog text NOT NULL DEFAULT '';
         CREATE TABLE IF NOT EXISTS ai_months (
             bot_id bigint, owner_id bigint, test boolean, period date, zone text NOT NULL,
             monthly numeric NOT NULL, peak int NOT NULL DEFAULT 0, warned int NOT NULL DEFAULT 0, PRIMARY KEY(bot_id,owner_id,test,period)
@@ -67,12 +86,33 @@ def initialize_ai(db: Connection) -> None:
             fingerprint text NOT NULL DEFAULT '', state text NOT NULL, result jsonb, quote numeric, revision bigint,
             PRIMARY KEY(bot_id,owner_id,test,job)
         );
+        ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
+        ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
+        ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS output_limit int NOT NULL DEFAULT 1024;
+        ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS blocked text;
         CREATE TABLE IF NOT EXISTS ai_attempts (
             bot_id bigint, owner_id bigint,test boolean, job uuid, attempt uuid PRIMARY KEY,
             day date NOT NULL, model text NOT NULL, upper_bound numeric NOT NULL, actual numeric,
             FOREIGN KEY(bot_id,owner_id,test,job) REFERENCES ai_jobs
         )
     """)
+
+
+def revoke_ai(
+    db: Connection, bot_id: int, owner_id: int, test: bool | None = None
+) -> None:
+    """Cancel pending work without losing open reservations or late settlements."""
+    db.execute(
+        """UPDATE ai_accounts SET access_epoch=access_epoch+1, revision=revision+1
+        WHERE bot_id=%s AND owner_id=%s AND test=coalesce(%s,test)""",
+        (bot_id, owner_id, test),
+    )
+    db.execute(
+        """UPDATE ai_jobs SET state='denied', blocked=NULL
+        WHERE bot_id=%s AND owner_id=%s AND test=coalesce(%s,test)
+        AND state IN ('waiting','approval','approved','temporary','key')""",
+        (bot_id, owner_id, test),
+    )
 
 
 class Account(NamedTuple):
@@ -83,6 +123,7 @@ class Account(NamedTuple):
     revision: int
     threshold: Decimal
     failure: str
+    access_epoch: int
 
 
 @dataclass(frozen=True)
@@ -125,7 +166,9 @@ STATES = {
 }
 
 
-def dollars(amount: Decimal) -> str:
+def dollars(amount: Decimal, *, exact: bool = False) -> str:
+    if exact and amount != round(amount, 2):
+        return f"${amount:f}".rstrip("0").replace(".", ",")
     return f"${amount:.2f}".replace(".", ",")
 
 
@@ -145,12 +188,17 @@ class AI:
         )
 
     def lock(self, db: Connection) -> Account:
+        catalog = sha256(
+            repr(self.provider.models if self.provider else ()).encode()
+        ).hexdigest()
         db.execute(
-            "INSERT INTO ai_accounts(bot_id,owner_id,test) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
-            self.owner,
+            """INSERT INTO ai_accounts(bot_id,owner_id,test,catalog) VALUES(%s,%s,%s,%s)
+               ON CONFLICT(bot_id,owner_id,test) DO UPDATE SET catalog=EXCLUDED.catalog,
+               revision=ai_accounts.revision+1 WHERE ai_accounts.catalog<>EXCLUDED.catalog""",
+            (*self.owner, catalog),
         )
         row = db.execute(
-            "SELECT monthly,paused,enabled,selected,revision,threshold,failure FROM ai_accounts WHERE bot_id=%s AND owner_id=%s AND test=%s FOR UPDATE",
+            "SELECT monthly,paused,enabled,selected,revision,threshold,failure,access_epoch FROM ai_accounts WHERE bot_id=%s AND owner_id=%s AND test=%s FOR UPDATE",
             self.owner,
         ).fetchone()
         assert row
@@ -159,7 +207,13 @@ class AI:
             AND state='running' AND started<%s::timestamptz-interval '2 minutes'""",
             (*self.owner, self.clock()),
         )
-        return Account(*row)
+        state = Account(*row)
+        db.execute(
+            """UPDATE ai_jobs SET state='stale',blocked=NULL WHERE bot_id=%s AND owner_id=%s AND test=%s
+            AND state IN ('approval','approved') AND revision<>%s""",
+            (*self.owner, state.revision),
+        )
+        return state
 
     def connected(self, state: Account) -> bool:
         return bool(
@@ -173,6 +227,19 @@ class AI:
     def enabled(self) -> bool:
         with psycopg.connect(self.session.database) as db:
             return self.connected(self.lock(db))
+
+    def current(self, identifier: UUID) -> bool:
+        """Check connection and revocation immediately before using a previously issued answer."""
+        with psycopg.connect(self.session.database) as db:
+            state = self.lock(db)
+            return self.connected(state) and bool(
+                db.execute(
+                    """SELECT 1 FROM ai_jobs
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s
+                AND state='ready' AND access_epoch=%s""",
+                    (*self.owner, identifier, state.access_epoch),
+                ).fetchone()
+            )
 
     def paused(self) -> bool:
         with psycopg.connect(self.session.database) as db:
@@ -361,36 +428,90 @@ class AI:
         *,
         background: bool = False,
         bulk: bool = False,
+        max_output: int = 1024,
     ) -> bool:
         """Register a source reference only. The worker must re-read and validate it."""
         with psycopg.connect(self.session.database) as db:
-            if not self.connected(self.lock(db)) or not self._allowed(db, allowed):
+            state = self.lock(db)
+            if not self.connected(state) or not self._allowed(db, allowed):
                 return False
-            priority = 3 if bulk else 2 if background else 0
+            priority = (
+                3
+                if bulk
+                else 2
+                if background
+                else 1
+                if kind in ("time", "plan", "speech")
+                else 0
+            )
             return bool(
                 db.execute(
-                    """INSERT INTO ai_jobs(bot_id,owner_id,test,job,kind,priority,state)
-                VALUES (%s,%s,%s,%s,%s,%s,'waiting') ON CONFLICT DO NOTHING""",
-                    (*self.owner, identifier, kind, priority),
+                    """INSERT INTO ai_jobs(bot_id,owner_id,test,job,kind,priority,state,output_limit,access_epoch)
+                VALUES (%s,%s,%s,%s,%s,%s,'waiting',%s,%s) ON CONFLICT DO NOTHING""",
+                    (
+                        *self.owner,
+                        identifier,
+                        kind,
+                        priority,
+                        max_output,
+                        state.access_epoch,
+                    ),
                 ).rowcount
             )
+
+    def _stop_waiting(self, db: Connection, identifier: UUID, status: str) -> Result:
+        db.execute(
+            """UPDATE ai_jobs SET state=%s,blocked=NULL WHERE bot_id=%s AND owner_id=%s AND test=%s
+            AND job=%s AND state IN ('waiting','approval','approved')""",
+            (status, *self.owner, identifier),
+        )
+        return Result(status)
+
+    def ready_job(
+        self, db: Connection, state: Account, used: Decimal, *, before: int = 4
+    ) -> UUID | None:
+        """Only runnable jobs may preempt others. Re-price pending work under the account lock."""
+        first = None
+        for job, kind, priority, status, limit, quote, old in db.execute(
+            """SELECT job,kind,priority,state,output_limit,quote,blocked FROM ai_jobs
+               WHERE bot_id=%s AND owner_id=%s AND test=%s AND state IN ('waiting','approved')
+               AND priority<%s ORDER BY priority,position""",
+            (*self.owner, before),
+        ):
+            model = self.model(state, kind)
+            price = (
+                quote
+                if status == "approved"
+                else model.price(model.max_input, limit)
+                if model
+                else None
+            )
+            reason = None
+            if price is None or not 1 <= limit <= 1_000_000:
+                reason = "unavailable"
+            elif price and used + price > state.monthly:
+                reason = "budget"
+            elif priority >= 2 and (
+                state.paused or (price and used * 10 >= state.monthly * 9)
+            ):
+                reason = "paused"
+            elif first is None:
+                first = UUID(str(job))
+            if reason != old:
+                db.execute(
+                    "UPDATE ai_jobs SET blocked=%s WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s",
+                    (reason, *self.owner, job),
+                )
+        return first
 
     def next_job(self) -> UUID | None:
         with psycopg.connect(self.session.database) as db:
             state = self.lock(db)
             if not self.connected(state):
                 return None
-            paused = (
-                state.paused
-                or sum(self.totals(db, self.today(db))) * 10 >= state.monthly * 9
+            return self.ready_job(
+                db, state, sum(self.totals(db, self.today(db)), Decimal(0))
             )
-            row = db.execute(
-                """SELECT job FROM ai_jobs WHERE bot_id=%s AND owner_id=%s AND test=%s
-                AND state IN ('waiting','approved') AND (priority<2 OR NOT %s)
-                ORDER BY priority,position LIMIT 1""",
-                (*self.owner, paused),
-            ).fetchone()
-            return UUID(str(row[0])) if row else None
 
     def ask(
         self,
@@ -406,19 +527,18 @@ class AI:
         max_output: int = 1024,
     ) -> Result:
         deadline = monotonic() + (1 if interactive else 60)
-        data = json.dumps(payload, ensure_ascii=False, allow_nan=False)
-        if re.search(
-            r'https?://[^\s"]*\?|file:/|(?:^|[\s"(])(?:[a-z]:[\\/]|(?:~|\.\.)?/[^/\s"]+/)',
-            data,
-            re.IGNORECASE,
-        ):
-            return Result("denied")
+        if restricted(payload):
+            with psycopg.connect(self.session.database) as db:
+                self.lock(db)
+                return self._stop_waiting(db, identifier, "denied")
         if type(max_output) is not int or not 1 <= max_output <= 1000000:
-            return Result("unavailable")
+            with psycopg.connect(self.session.database) as db:
+                self.lock(db)
+                return self._stop_waiting(db, identifier, "unavailable")
         request = Request(
             identifier,
             kind,
-            data,
+            json.dumps(payload, ensure_ascii=False, allow_nan=False),
             instructions,
             allowed,
             background,
@@ -458,6 +578,13 @@ class AI:
                 state = self.lock(db)
                 if not self.connected(state):
                     return Result(state.failure or "disabled")
+                if not self._allowed(db, request.allowed):
+                    return self._stop_waiting(db, request.identifier, "denied")
+                db.execute(
+                    """UPDATE ai_jobs SET output_limit=%s WHERE bot_id=%s AND owner_id=%s AND test=%s
+                    AND job=%s AND state='waiting' AND output_limit<>%s""",
+                    (request.max_output, *key, request.max_output),
+                )
                 model = self.model(state, kind)
                 if (
                     not model
@@ -489,10 +616,8 @@ class AI:
                         ]
                     ).encode()
                 ).hexdigest()
-                if not self._allowed(db, request.allowed):
-                    return Result("denied")
                 previous = db.execute(
-                    """SELECT fingerprint,state,result,revision,kind,priority FROM ai_jobs
+                    """SELECT fingerprint,state,result,revision,kind,priority,access_epoch FROM ai_jobs
                     WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s""",
                     key,
                 ).fetchone()
@@ -504,22 +629,23 @@ class AI:
                     else 0
                 )
                 if previous:
+                    if previous[6] != state.access_epoch:
+                        return self._stop_waiting(db, request.identifier, "denied")
                     if previous[1] == "cancelled":
                         return Result("cancelled")
                     if previous[4] != kind or (
                         previous[0] and previous[0] != fingerprint
                     ):
-                        return Result("stale")
-                    if previous[1] == "waiting":
-                        priority = previous[5]
-                    elif previous[1] == "approved":
+                        return self._stop_waiting(db, request.identifier, "stale")
+                    priority = previous[5]
+                    if previous[1] == "approved":
                         if previous[3] != state.revision:
                             return Result("stale")
                         upgraded = True
-                    elif not retried and not upgraded:
+                    elif previous[1] != "waiting" and not retried and not upgraded:
                         return Result(previous[1], previous[2])
                 day = self.today(db)
-                used = sum(self.totals(db, day))
+                used = sum(self.totals(db, day), Decimal(0))
                 if upgraded:
                     if not better or quote is None:
                         return Result("unavailable")
@@ -530,14 +656,7 @@ class AI:
                     ):
                         return Result("invalid")
                     model, upper = better, quote
-                if (
-                    priority
-                    and db.execute(
-                        """SELECT 1 FROM ai_jobs WHERE bot_id=%s AND owner_id=%s AND test=%s
-                    AND state IN ('waiting','approved') AND priority<%s LIMIT 1""",
-                        (*self.owner, priority),
-                    ).fetchone()
-                ):
+                if priority and self.ready_job(db, state, used, before=priority):
                     return Result("paused")
                 if (priority >= 2 and state.paused) or (
                     upper
@@ -550,10 +669,17 @@ class AI:
                 if monotonic() >= request.deadline:
                     return Result("late")
                 db.execute(
-                    """INSERT INTO ai_jobs(bot_id,owner_id,test,job,kind,fingerprint,state,started,priority)
-                    VALUES (%s,%s,%s,%s,%s,%s,'running',%s,%s) ON CONFLICT(bot_id,owner_id,test,job)
-                    DO UPDATE SET state='running',started=EXCLUDED.started,fingerprint=EXCLUDED.fingerprint""",
-                    (*key, kind, fingerprint, self.clock(), priority),
+                    """INSERT INTO ai_jobs(bot_id,owner_id,test,job,kind,fingerprint,state,started,priority,access_epoch)
+                    VALUES (%s,%s,%s,%s,%s,%s,'running',%s,%s,%s) ON CONFLICT(bot_id,owner_id,test,job)
+                    DO UPDATE SET state='running',blocked=NULL,started=EXCLUDED.started,fingerprint=EXCLUDED.fingerprint""",
+                    (
+                        *key,
+                        kind,
+                        fingerprint,
+                        self.clock(),
+                        priority,
+                        state.access_epoch,
+                    ),
                 )
                 self._record_level(db, day, used + upper, state.monthly)
                 db.execute(
@@ -606,8 +732,10 @@ class AI:
                         self.owner,
                     )
                     result = Result("review")
-                elif not self.connected(current) or not self._allowed(
-                    db, request.allowed
+                elif (
+                    state.access_epoch != current.access_epoch
+                    or not self.connected(current)
+                    or not self._allowed(db, request.allowed)
                 ):
                     result = Result("denied")
                 elif monotonic() >= request.deadline:
