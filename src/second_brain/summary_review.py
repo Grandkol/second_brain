@@ -89,7 +89,9 @@ def compare(
     proposed = linked(vault, material, base)
     fields, new = frontmatter(proposed.encode())
     props, live = (
-        frontmatter(owner) if owner.startswith(b"---") else ({}, owner.decode())
+        frontmatter(owner)
+        if owner.removeprefix(b"\xef\xbb\xbf").startswith(b"---")
+        else ({}, owner.decode("utf-8-sig"))
     )
     combined = None
     before = ""
