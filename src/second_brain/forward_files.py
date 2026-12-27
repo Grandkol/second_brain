@@ -9,8 +9,8 @@ from uuid import UUID
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
-from aiohttp import ClientError
 from aiogram.types import Message
+from aiohttp import ClientError
 
 from second_brain.article_access import allowed
 from second_brain.article_documents import Progress

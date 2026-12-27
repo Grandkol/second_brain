@@ -6,6 +6,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from ruamel.yaml.error import YAMLError
 
 from second_brain.article_access import allowed, grant
+from second_brain.article_documents import Receipt
+from second_brain.sources import FORMATS, METADATA_ONLY, identify
 from second_brain.task_versions import Connection
 from second_brain.tasks import frontmatter
 from second_brain.vault import read_document
@@ -13,18 +15,22 @@ from second_brain.vault import read_document
 
 def controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup | None:
     row = db.execute(
-        "SELECT choice,private FROM article_jobs JOIN telegram_captures USING(note_id) WHERE note_id=%s",
+        "SELECT choice,private,url,article_plan->>'source_kind' FROM article_jobs JOIN telegram_captures USING(note_id) WHERE note_id=%s",
         (identifier,),
     ).fetchone()
     if not row or not row[0]:
         return None
-    actions = [("auto", "Попробовать снова")]
+    actions = [("auto", "Попробовать снова"), ("keep", "Оставить ссылку")]
     if row[1]:
         actions = [
             ("keep", "Оставить ссылку"),
             ("text", "Только текст"),
             ("images", "Текст и изображения"),
         ]
+    if row[3] in METADATA_ONLY and row[1]:
+        actions.pop()
+    if identify(row[2]) != "article":
+        actions.append(("format", "Изменить способ"))
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -37,26 +43,46 @@ def controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup | None:
     )
 
 
-def choose(database: str, vault: Path, bot_id: int, owner_id: int, data: str) -> str:
+def choose(
+    database: str, vault: Path, bot_id: int, owner_id: int, data: str
+) -> str | Receipt:
     _, action, token = data.split(":")
     with psycopg.connect(database) as db:
         row = db.execute(
             """
-            SELECT note_id, path, private FROM article_jobs JOIN telegram_captures USING(note_id)
+            SELECT note_id, path, private, url, article_plan->>'source_kind' FROM article_jobs JOIN telegram_captures USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND choice=%s AND scope<>'forward' AND notified FOR UPDATE
         """,
             (bot_id, owner_id, UUID(token)),
         ).fetchone()
         if not row:
             return "Выбор уже обработан."
-        identifier, path, private = row
-        if private == (action == "auto"):
-            return "Проверьте режим доступа."
+        identifier, path, private, url, kind = row
+        if action == "format" and kind and identify(url) != "article":
+            kind = identify(url) if kind == "article" else "article"
+            db.execute(
+                "UPDATE telegram_captures SET article_plan=jsonb_set(article_plan,'{source_kind}',to_jsonb(%s::text)) WHERE note_id=%s",
+                (kind, identifier),
+            )
+            db.execute(
+                "UPDATE article_jobs SET choice=%s WHERE note_id=%s",
+                (uuid4(), identifier),
+            )
+            return Receipt(
+                ("🔒 " if private else "")
+                + FORMATS[kind][0]
+                + " · Подтвердите загрузку или оставьте ссылку.",
+                controls(db, identifier),
+            )
         if action == "keep":
             db.execute(
                 "UPDATE article_jobs SET choice=NULL WHERE note_id=%s", (identifier,)
             )
             return "Закладка оставлена без загрузки."
+        if (action == "images" and kind in METADATA_ONLY) or action not in (
+            ("text", "images") if private else ("auto",)
+        ):
+            return "Проверьте режим доступа."
         permission = (
             grant(db, vault, identifier, bookmark=True)
             if private or allowed(db, vault, identifier, bookmark=True)
