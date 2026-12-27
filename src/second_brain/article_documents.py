@@ -258,9 +258,13 @@ class Receipt(NamedTuple):
 
     async def send(self, bot: Bot, owner_id: int, database: str) -> None:
         disabled = LinkPreviewOptions(is_disabled=True)
-        await bot.send_message(
-            owner_id, self.text, reply_markup=self.markup, link_preview_options=disabled
-        )
+        if self.text:
+            await bot.send_message(
+                owner_id,
+                self.text,
+                reply_markup=self.markup,
+                link_preview_options=disabled,
+            )
         if self.event:
             vault, task_id, now = self.event
             session = TaskSession(database, vault, bot.id, owner_id)

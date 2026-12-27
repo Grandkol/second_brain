@@ -27,6 +27,7 @@ from second_brain.article_http import BLOCKED, PRIVATE, Unavailable, fetch
 from second_brain.article_images import MISSING, collect, publish_images
 from second_brain.article_paths import ARTICLES, IMAGES
 from second_brain.article_retry import changed, controls, preserve
+from second_brain.bulk import assign, grouped, routine_success
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forwards import forward_controls, process_forward, visible_receipt
 from second_brain.link_collections import result as collection_result
@@ -44,8 +45,13 @@ ACCEPTED = "Ссылка принята"
 
 
 def register_article(
-    database: str, vault: Path, key: MessageKey, payload: Capture, url: str
-) -> tuple[UUID, str | Receipt | None] | None:
+    database: str,
+    vault: Path,
+    key: MessageKey,
+    payload: Capture,
+    url: str,
+    now: datetime,
+) -> tuple[UUID, str | Receipt | None] | UUID | None:
     with psycopg.connect(database) as db:
         if not register_capture(db, key, payload):
             (identifier,) = (
@@ -64,6 +70,9 @@ def register_article(
                 "INSERT INTO article_jobs(note_id,url) VALUES (%s,%s)",
                 (identifier, url),
             )
+            assert isinstance(identifier, UUID)
+            if assign(db, identifier, now):
+                return identifier
         row = db.execute(
             """SELECT note_id,receipt,private FROM article_jobs JOIN telegram_captures USING(note_id)
                  WHERE bot_id=%s AND chat_id=%s AND message_id=%s""",
@@ -72,6 +81,9 @@ def register_article(
         if not row:
             return None
         identifier, receipt, private = row
+        assert isinstance(identifier, UUID)
+        if grouped(db, identifier):
+            return identifier
         if match := match_receipt(db, vault, identifier):
             return identifier, match
         if (
@@ -216,8 +228,10 @@ async def process_article(
                     redirects[-1] if redirects else job.url,
                 )
             receipt = await asyncio.to_thread(publish, db, vault, job, clock())
+        grouped_job = await asyncio.to_thread(grouped, db, job.identifier)
         if (
-            job.collection_id
+            not grouped_job
+            and job.collection_id
             and not job.previous
             and job.match_state not in ("copy", "linking", "matched")
         ):
@@ -257,6 +271,12 @@ async def process_article(
             )
         try:
             if result:
+                if (
+                    grouped_job
+                    and not job.previous
+                    and await asyncio.to_thread(routine_success, db, job.identifier)
+                ):
+                    result = result._replace(text="")
                 await result.send(bot, owner_id, database)
         except (TelegramAPIError, OSError) as exc:
             await asyncio.to_thread(
@@ -505,8 +525,14 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
                 (job.identifier,),
             )
             db.execute(
-                "UPDATE article_jobs SET receipt=%s,choice=%s,previous=NULL,verified='{}' WHERE note_id=%s",
-                (receipt, choice, job.identifier),
+                "UPDATE article_jobs SET receipt=%s,choice=%s,previous=NULL,verified='{}',warning=%s,bookmark=%s WHERE note_id=%s",
+                (
+                    receipt,
+                    choice,
+                    "reason" in fields and job.scope != "bookmark",
+                    fields["type"] == "bookmark",
+                    job.identifier,
+                ),
             )
     except (OSError, InvalidTask):
         receipt = "\n".join(
