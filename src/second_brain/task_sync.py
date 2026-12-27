@@ -116,6 +116,7 @@ def outage(
 def scan(
     database: str, vault: Path, bot_id: int, owner_id: int, now: datetime, rebuild: bool
 ) -> tuple[set[UUID], bool, list[str | Notice | EventNotice]]:
+    from second_brain.reading_links import attach_reading_source, reading_sources
     from second_brain.reminders import reconcile
 
     owner = bot_id, owner_id
@@ -128,6 +129,7 @@ def scan(
             "SELECT pg_advisory_lock(hashtextextended(%s,0))",
             (f"scan:{bot_id}:{owner_id}",),
         )
+        readings = reading_sources(db, owner)
         files = documents(vault)
         paths = {
             Path(path): task_id
@@ -288,6 +290,15 @@ def scan(
                             f"Запись приостановлена, {reason}. Сверьте снимки /sync {task.id}"
                         )
                     continue
+                if current and current.version == task.version and task.id in readings:
+                    task = attach_reading_source(
+                        db,
+                        TaskSession(database, vault, *owner),
+                        task,
+                        readings[task.id],
+                    )
+                    if task.version != current.version:
+                        ready = True
                 if rebuild and current and current.version == task.version:
                     reconcile(db, bot_id, owner_id, task, now)
                 elif ready and (

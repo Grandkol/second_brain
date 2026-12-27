@@ -232,6 +232,7 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS previous_prompt_ids bigint[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS prompt_ids bigint[] NOT NULL DEFAULT '{}',
             ADD COLUMN IF NOT EXISTS chosen_at timestamptz,
+            ADD COLUMN IF NOT EXISTS reading_comment boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS classify boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS source_id uuid,
             ADD COLUMN IF NOT EXISTS source_name text,
@@ -239,6 +240,7 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS private boolean NOT NULL DEFAULT false
         """)
         db.execute("""
+            CREATE INDEX IF NOT EXISTS reading_comments ON telegram_captures(bot_id,chat_id,message_id) WHERE reading_comment;
             CREATE UNIQUE INDEX IF NOT EXISTS telegram_album
             ON telegram_captures (bot_id,chat_id,media_group_id)
             WHERE media_group_id IS NOT NULL
@@ -435,6 +437,8 @@ def register_capture(
     now: datetime | None = None,
 ) -> bool:
     """Return whether the original message was already registered."""
+    from second_brain.reading_links import reading_comment
+
     resume = True
     if payload is not None:
         current = read_preferences(
@@ -447,8 +451,8 @@ def register_capture(
             inserted = db.execute(
                 """
                 INSERT INTO telegram_captures
-                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week, personal_clock,voice_mode,registered_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,%s,%s)
+                    (bot_id, chat_id, message_id, note_id, created, pending_text, kind, zone, classify, reply_to, private, next_week, personal_clock,voice_mode,registered_at,reading_comment)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,%s,%s,%s)
                 ON CONFLICT (bot_id, chat_id, message_id) DO NOTHING
                 """,
                 (
@@ -460,6 +464,10 @@ def register_capture(
                     Jsonb(current.clock._asdict()),
                     enabled,
                     now,
+                    payload.classify
+                    and payload.reply_to is None
+                    and not (enabled or once)
+                    and reading_comment(payload.text),
                 ),
             )
             resume = inserted.rowcount == 0
