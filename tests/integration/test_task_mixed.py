@@ -444,3 +444,27 @@ def test_mixed_voice_retains_only_selected_original(
     else:
         assert not list(vault.rglob("*.ogg"))
         assert app.read()["type"] == "task" and "audio_link" not in app.read()
+
+
+def test_misspelled_date_stays_with_action_across_sentence_break(
+    tmp_path: Path,
+) -> None:
+    wire = ProviderCapture({"kind": "task", "when": "завтра"})
+    app = Scenario(tmp_path, provider=wire.provider("Fast"))
+    phrase = "Завтрраа.\nПозвонить"
+    prompt = app.message(phrase)
+    assert "06.10.2026" in prompt.text and "Только задачи" not in visible(prompt)
+    assert not documents(tmp_path)
+    (request,) = wire.bodies
+    assert "Завтрраа" in request["input"] and "Позвонить" in request["input"]
+    app.click(prompt, "Без срока")
+    assert app.read()["body"] == phrase and app.read()["type"] == "task"
+
+
+def test_negation_on_its_own_line_stays_with_action(tmp_path: Path) -> None:
+    wire = ProviderCapture({"note": 1, "tasks": [2]})
+    app = Scenario(tmp_path, provider=wire.provider("Fast"))
+    phrase = "Не\nотправлять завтра 3 письма"
+    app.message(phrase)
+    assert not wire.bodies
+    assert app.read()["body"] == phrase and app.read()["due"] == "2026-10-06"
