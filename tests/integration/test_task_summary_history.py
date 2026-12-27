@@ -351,3 +351,42 @@ def test_regeneration_preserves_prior_evidence_for_same_edition(tmp_path: Path) 
         app.click(card, "Показать фрагмент")
         assert expected in app.messages[-1].text and other not in app.messages[-1].text
     assert len(model.inputs) == 2 and not analyze(app)
+
+
+@pytest.mark.parametrize("target", ["summary", "source"])
+def test_utf8_bom_cannot_hide_privacy_from_old_summary_buttons(
+    tmp_path: Path, target: str
+) -> None:
+    from tests.integration.test_task_summaries import article, queue
+
+    model = Analyst()
+    app = Scenario(tmp_path, provider=model.provider)
+    article(app)
+    assert analyze(app)
+    card = app.messages[-1]
+    app.click(card, "Создать заново")
+    quote = app.messages[-1]
+    folder = "05 Конспекты" if target == "summary" else "02 Материалы"
+    (file,) = (tmp_path / folder).rglob("*.md")
+    public = file.read_text()
+    file.write_text(public, encoding="utf-8-sig", newline="\r\n")
+    app.click(card, "Читать конспект")
+    assert FACT in app.messages[-1].text
+    private = (
+        public.replace("private: false", "private: true")
+        if target == "source"
+        else public.replace("---\n", "---\nprivate: true\n", 1)
+    )
+    assert "private: true" in private
+    file.write_text(private, encoding="utf-8-sig", newline="\r\n")
+    app.restart()
+    for label in ("Читать конспект", "Показать фрагмент", "Оценить", "Создать заново"):
+        app.click(card, label)
+        assert FACT not in app.messages[-1].text
+        assert "Полезно" not in visible(
+            app.messages[-1]
+        ) and "Подтвердить повтор" not in visible(app.messages[-1])
+    app.click(quote, "Подтвердить повтор")
+    queue(app)
+    assert "Открыть конспект" not in visible(app.messages[-1])
+    assert not analyze(app) and len(model.inputs) == 1
