@@ -761,3 +761,190 @@ def test_deferred_background_job_needs_explicit_retry(tmp_path: Path) -> None:
     assert ai.ask(job, "summary", {}, "JSON", lambda db: True, background=True).value
     app.click(queue, f"Возобновить · {job.hex[:8]}")
     assert ai.next_job() is None and len(calls) == 3
+
+
+def test_old_button_rejects_reordered_model_catalog(tmp_path: Path) -> None:
+    wire = Wire()
+    models = (
+        Model("small", "Fast", fixed=Decimal("0.02")),
+        Model("deep", "Advanced", fixed=Decimal("0.06")),
+    )
+    app = Scenario(tmp_path, provider=Provider(models, transport=wire))
+    app.click(app.message("/ai"), "Модели")
+    app.click(app.messages[-1], "Срок")
+    picker = app.messages[-1]
+    app.provider = Provider(tuple(reversed(models)), transport=wire)
+    app.restart()
+    app.click(picker, "Fast · small")
+    assert "измен" in app.messages[-1].text
+    assert not wire.bodies
+    app.message(PHRASE, 4)
+    assert [body["model"] for body in wire.bodies] == ["small"]
+
+
+def test_stale_or_blocked_job_yields_without_losing_priority(tmp_path: Path) -> None:
+    from datetime import datetime
+
+    def exchange(
+        url: str, headers: dict[str, str], body: dict[str, Any], timeout: float
+    ) -> tuple[int, dict[str, Any]]:
+        return completed({"good": False})
+
+    models = (
+        Model("unknown", "Fast"),
+        Model("middle", "Standard", fixed=Decimal("0.02")),
+        Model("expensive", "Advanced", fixed=Decimal("0.07")),
+    )
+    app = Scenario(tmp_path, provider=Provider(models, transport=exchange))
+    ai = account(app)
+    stale, denied, unknown, costly, small, bulk = (uuid4() for _ in range(6))
+    assert (
+        ai.ask(
+            stale, "summary", {}, "JSON", lambda db: True, validate=lambda v: v["good"]
+        ).status
+        == "approval"
+    )
+    app.click(app.message("/ai"), "Очередь")
+    app.click(app.messages[-1], "Доплатить до $0,07")
+    app.message("/budget 0,08", 3)
+    assert ai.ask(stale, "summary", {}, "JSON", lambda db: True).status == "stale"
+    assert ai.next_job() is None
+    assert ai.enqueue(denied, "summary", lambda db: True)
+    assert ai.ask(denied, "summary", {}, "JSON", lambda db: False).status == "denied"
+    assert ai.enqueue(unknown, "time", lambda db: True)
+    assert ai.enqueue(costly, "verify", lambda db: True)
+    assert ai.enqueue(bulk, "summary", lambda db: True, bulk=True)
+    assert ai.enqueue(small, "summary", lambda db: True, background=True)
+    assert ai.next_job() == small
+    app.message("/budget 0,10", 4)
+    assert ai.next_job() == costly
+    app.message("/budget 0,08", 5)
+    assert ai.ask(small, "summary", {}, "JSON", lambda db: True, background=True).value
+    assert ai.next_job() == bulk
+    app.now = datetime.fromisoformat("2026-11-02T03:01Z")
+    assert ai.next_job() == costly
+    app.restart()
+    assert account(app).next_job() == costly
+
+
+def test_withdrawn_access_stays_closed_after_reenable(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def revoke() -> None:
+        if len(calls) % 2:
+            app.message("/private_on", 40 + 2 * len(calls))
+            app.message("/private_off", 41 + 2 * len(calls))
+        else:
+            app.click(app.message("/ai"), "Отключить AI")
+            app.click(app.messages[-1], "Включить AI")
+
+    def exchange(
+        url: str, headers: dict[str, str], body: dict[str, Any], timeout: float
+    ) -> tuple[int, dict[str, Any]]:
+        calls.append(body["model"])
+        if len(calls) <= 4:
+            revoke()
+        if 3 <= len(calls) <= 4:
+            return 429, {"error": {"code": "rate_limit_exceeded"}}
+        return completed({"kind": "task", "when": "завтра вечером"})
+
+    app = Scenario(
+        tmp_path,
+        provider=Provider(
+            (Model("quick", "Fast", fixed=Decimal("0.03")),), transport=exchange
+        ),
+    )
+    for index in range(1, 5):
+        question = app.message(PHRASE, index)
+        assert "Предложение" not in question.text
+        assert len(calls) == index
+    for index in (5, 6):
+        old = app.message(PHRASE, index)
+        assert "Предложение" in old.text
+        revoke()
+        app.restart()
+        app.click(old, "Вт 06.10 · 20:00")
+        assert "недоступен" in app.messages[-1].text
+        assert not list(tmp_path.rglob("*.md"))
+    assert "Потрачено $0,12" in app.message("/budget").text
+
+
+def test_local_references_are_rejected_individually_before_json(tmp_path: Path) -> None:
+    wire = Wire()
+    app = Scenario(
+        tmp_path,
+        provider=Provider(
+            (Model("quick", "Fast", fixed=Decimal("0.03")),), transport=wire
+        ),
+    )
+    for index, path in enumerate(
+        (
+            "/example.md",
+            r"\\example\share\file.md",
+            "./folder/demo.md",
+            "doc=/home/name/demo.md",
+            r"C:\temp\file.md",
+            "../secret.md",
+            "https://example.invalid/?access=marker",
+        )
+    ):
+        app.message(f"{PHRASE} {path}", index + 10)
+        assert not wire.bodies
+        assert (
+            account(app)
+            .ask(
+                uuid4(),
+                "time",
+                {"pieces": [{"text": "\n" + path}]},
+                "JSON",
+                lambda db: True,
+                interactive=True,
+            )
+            .status
+            == "denied"
+        )
+    assert "Остаток $15,00" in app.message("/budget").text
+    app.message(PHRASE, 30)
+    assert len(wire.bodies) == 1
+
+
+def test_confirmation_displays_exact_subcent_upper_bound(tmp_path: Path) -> None:
+    def exchange(
+        url: str, headers: dict[str, str], body: dict[str, Any], timeout: float
+    ) -> tuple[int, dict[str, Any]]:
+        return completed({"good": False}, 0, 0)
+
+    app = Scenario(
+        tmp_path,
+        provider=Provider(
+            (
+                Model("middle", "Standard", fixed=Decimal(0)),
+                Model(
+                    "deep",
+                    "Advanced",
+                    fixed=Decimal(0),
+                    output_rate=Decimal("0.0000001"),
+                ),
+            ),
+            transport=exchange,
+        ),
+    )
+    ai = account(app)
+    for index, (limit, amount) in enumerate(((500001, "0,0500001"), (1, "0,0000001"))):
+        if index:
+            app.message("/ai порог 0", 5)
+        assert (
+            ai.ask(
+                uuid4(),
+                "summary",
+                {},
+                "JSON",
+                lambda db: True,
+                validate=lambda v: v["good"],
+                max_output=limit,
+            ).status
+            == "approval"
+        )
+        app.click(app.message("/ai"), "Очередь")
+        app.click(app.messages[-1], f"Доплатить до ${amount}")
+        assert "разрешена" in app.messages[-1].text

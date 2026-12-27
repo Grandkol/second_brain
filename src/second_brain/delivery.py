@@ -638,7 +638,7 @@ def capture_message(
             closed = private or not shareable(
                 db, vault, key.bot_id, key.chat_id, reply_to
             )
-            if closed or not ai or not ai.enabled():
+            if closed or not ai or not ai.current(document_id):
                 question = Question(
                     uuid4(),
                     ("🔒 " if closed else "")
@@ -715,9 +715,16 @@ def capture_message(
                     validate=lambda value: checked(value, timing) is not None,
                     max_output=256,
                 )
-                proposal = checked(result.value, timing)
+                proposal = (
+                    checked(result.value, timing)
+                    if result.value and ai.current(document_id)
+                    else None
+                )
                 if not proposal:
-                    notice = STATES[result.status] + ". "
+                    notice = (
+                        STATES["denied" if result.status == "ready" else result.status]
+                        + ". "
+                    )
             if not allowed():
                 proposal = None
                 private = True
