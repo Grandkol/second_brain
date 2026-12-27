@@ -115,6 +115,7 @@ def initialize(database: str) -> None:
         """)
         db.execute("""
             ALTER TABLE article_jobs
+            ADD COLUMN IF NOT EXISTS collect_until timestamptz,
             ADD COLUMN IF NOT EXISTS notify_after timestamptz,
             ADD COLUMN IF NOT EXISTS notify_failures integer NOT NULL DEFAULT 0,
             ADD COLUMN IF NOT EXISTS notify_error text,
@@ -130,6 +131,15 @@ def initialize(database: str) -> None:
                 note_id uuid REFERENCES article_jobs(note_id),
                 message_id bigint NOT NULL, post jsonb NOT NULL, attachment jsonb,
                 path text, embed boolean, size bigint, digest text, reason text,
+                PRIMARY KEY (note_id,message_id)
+            )
+        """)
+        db.execute("ALTER TABLE forward_parts ADD COLUMN IF NOT EXISTS reply_to bigint")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS forward_additions (
+                note_id uuid REFERENCES article_jobs(note_id),
+                message_id bigint NOT NULL, post jsonb NOT NULL, attachment jsonb,
+                private boolean NOT NULL, reply_to bigint,
                 PRIMARY KEY (note_id,message_id)
             )
         """)
@@ -153,6 +163,7 @@ def initialize(database: str) -> None:
         # Captures registered before /task always represent notes.
         db.execute("""
             ALTER TABLE telegram_captures
+            ADD COLUMN IF NOT EXISTS media_group_id text,
             ADD COLUMN IF NOT EXISTS article_plan jsonb,
             ADD COLUMN IF NOT EXISTS article_preview_pending boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS voice_file text,
@@ -181,6 +192,11 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS source_name text,
             ADD COLUMN IF NOT EXISTS reply_to bigint,
             ADD COLUMN IF NOT EXISTS private boolean NOT NULL DEFAULT false
+        """)
+        db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS telegram_album
+            ON telegram_captures (bot_id,chat_id,media_group_id)
+            WHERE media_group_id IS NOT NULL
         """)
         db.execute("""UPDATE telegram_captures SET batch='true'::jsonb
             WHERE pending_text IS NULL AND batch ? 'items' AND (plan->>'saved')::int=jsonb_array_length(plan->'ids')""")

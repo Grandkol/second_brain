@@ -131,15 +131,24 @@ def claim(db: Connection, bot_id: int, owner_id: int, now: datetime) -> Job | No
     ).fetchone()
     if not lock or not lock[0]:
         return None
-    with db.cursor(row_factory=psycopg.rows.class_row(Job)) as cursor:
-        return cursor.execute(
+    with db.transaction(), db.cursor(row_factory=psycopg.rows.class_row(Job)) as cursor:
+        job = cursor.execute(
             """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token,verified,
             COALESCE(article_plan->>'source_kind','article') AS source_kind,collection_id
             FROM article_jobs JOIN telegram_captures USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND accepted AND NOT notified
-            AND (notify_after IS NULL OR notify_after <= %s) ORDER BY message_id LIMIT 1""",
-            (bot_id, owner_id, now),
+            AND (collect_until IS NULL OR collect_until <= %s)
+            AND (notify_after IS NULL OR notify_after <= %s) ORDER BY message_id LIMIT 1
+            FOR UPDATE OF article_jobs""",
+            (bot_id, owner_id, now, now),
         ).fetchone()
+        if job and job.scope == "forward":
+            # Freeze membership before starting any downloads.
+            db.execute(
+                "UPDATE article_jobs SET collect_until=NULL WHERE note_id=%s AND collect_until IS NOT NULL",
+                (job.identifier,),
+            )
+        return job
 
 
 async def process_article(

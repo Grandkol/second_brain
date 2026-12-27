@@ -183,10 +183,12 @@ def create_dispatcher(
                     TaskSession(database, vault, bot.id, owner_id),
                     message,
                     zone,
+                    clock(),
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
-            await message.answer(status)
+            if status:
+                await message.answer(status)
             return
         if database and message.reply_to_message:
             try:
@@ -692,13 +694,12 @@ def create_dispatcher(
         if re.fullmatch("fw:(retry|add|no):[0-9a-f]{32}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
-            await message.answer(
-                await asyncio.to_thread(
-                    choose_attachment,
-                    TaskSession(database, vault, bot.id, owner_id),
-                    data,
-                )
+            attachment_result = await asyncio.to_thread(
+                choose_attachment,
+                TaskSession(database, vault, bot.id, owner_id),
+                data,
             )
+            await attachment_result.send(bot, owner_id, database)
             return
         if re.fullmatch(
             "n:(remind|morning|evening|custom|confirm|abort|read[0-9]{0,9}|open[0-9]{0,9}|info[0-9]{0,9}|back|edit|save|cancel):[0-9a-f]{32}",
