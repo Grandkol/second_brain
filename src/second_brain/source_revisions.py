@@ -152,6 +152,11 @@ def finish(
     )
     db.execute("DELETE FROM revision_files WHERE token=%s", (token,))
     if matched:
+        if not db.execute(
+            "SELECT 1 FROM source_matches WHERE note_id=%s AND state='pending' FOR UPDATE",
+            (matched,),
+        ).fetchone():
+            return CLOSED
         plan = db.execute(
             """SELECT 1 FROM telegram_captures WHERE note_id=%s AND
             (article_plan->>'comment'<>'' OR article_plan->>'task'<>'')""",
@@ -243,6 +248,15 @@ async def process_revision(
         return False
     token, identifier, permission, scope, matched, state = row
     session = TaskSession(database, vault, bot.id, owner)
+    if matched and not await asyncio.to_thread(
+        pending_match, db, session, matched, identifier
+    ):
+        await asyncio.to_thread(
+            db.execute,
+            "UPDATE source_revisions SET state='superseded' WHERE token=%s",
+            (token,),
+        )
+        return False
     if state == "resume":
         result = await asyncio.to_thread(install, session, token)
         await result.send(bot, owner, database)
@@ -268,6 +282,7 @@ async def process_revision(
     def permitted() -> bool:
         return bool(
             grant(db, vault, identifier, bookmark=True) == permission
+            and (not matched or pending_match(db, session, matched, identifier))
             and (scope != "auto" or folder_visible(vault, HISTORY / identifier.hex))
         )
 

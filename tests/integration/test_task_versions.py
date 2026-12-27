@@ -448,3 +448,93 @@ def test_report_recounts_updated_bookmark_and_opens_history_without_another_tota
     )
     app.restart()
     assert sum("Сбор завершён" in m.text for m in app.messages) == 1
+
+
+def test_changed_summary_or_missing_archive_blocks_restore_and_shows_citations(
+    tmp_path: Path,
+) -> None:
+    from uuid import uuid4
+
+    app = Scenario(tmp_path)
+    app.message(HTTP)
+    download(app, lambda _: OLD)
+    card = app.messages[-1]
+    (source,) = tmp_path.rglob("*.md")
+    key = read(source)["id"]
+    summary = tmp_path / "05 Конспекты" / f"{key}-v1.md"
+    summary.parent.mkdir()
+    summary.write_text(
+        f"---\nid: {uuid4()}\nsource_id: {key}\nversion: 1\n---\nЦитата о Земле"
+    )
+    app.click(card, CHECK)
+    download(app, lambda _: NEW)
+    preview = app.messages[-1]
+    assert "Цитаты" in preview.text and "Конспект" in preview.text
+    summary.write_text(summary.read_text() + "\nДополнение")
+    app.click(preview, SAVE)
+    assert read(source)["version"] == 1
+    app.click(app.messages[-1], "Сравнить заново")
+    app.click(app.messages[-1], SAVE)
+    (archived_summary,) = (tmp_path / "09 Архив").rglob("summary-v1.md")
+    (archive,) = (tmp_path / "09 Архив").rglob("v1.md")
+    archived_summary.unlink()
+    app.click(card, "История версий")
+    history = app.messages[-1]
+    assert "недоступные" in history.text
+    app.click(history, "Версия 1")
+    app.click(app.messages[-1], "Восстановить")
+    assert "Подтвердить восстановление" not in visible(app.messages[-1])
+    archive.unlink()
+    app.click(history, "Версия 1")
+    assert "недоступна" in app.messages[-1].text
+    assert read(source)["version"] == 2
+
+
+def test_private_late_addition_remains_available_after_enabling_private_mode(
+    tmp_path: Path,
+) -> None:
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from tests.integration.test_task_albums import part, photo
+
+    app = Scenario(tmp_path)
+    app.message("/save_private", 1)
+    with patch.object(app.bot, "download", side_effect=photo):
+        app.feed(part(4, "A", "Первый"))
+        app.now += timedelta(seconds=3)
+        assert asyncio.run(process(app))
+        app.feed(part(5, "A", "Маркер"))
+        offer = app.messages[-1]
+        assert "Маркер" not in offer.text and "🔒" in offer.text
+        app.click(offer, "Сравнить дополнение")
+        assert not asyncio.run(process(app))
+        app.message("/private_on", 6)
+        app.click(offer, "Сравнить дополнение")
+        assert asyncio.run(process(app))
+        assert "Маркер" in app.messages[-1].text
+        app.click(app.messages[-1], "Добавить к альбому")
+        (source,) = (tmp_path / "02 Материалы").rglob("*.md")
+        assert "Маркер" in source.read_text() and read(source)["version"] == 2
+        (archive,) = (tmp_path / "09 Архив").rglob("*.md")
+        assert (
+            read(archive)["private"] is True and (archive.parent / ".private").exists()
+        )
+
+
+def test_switch_to_copy_supersedes_queued_update_before_network(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    app = Scenario(tmp_path)
+    app.message(HTTP)
+    download(app, lambda _: OLD)
+    (source,) = tmp_path.rglob("*.md")
+    app.message(HTTP, 3)
+    assert asyncio.run(process(app))
+    match = app.messages[-1]
+    app.click(match, CHECK)
+    app.click(match, "Сохранить отдельную копию")
+    assert len(download(app, lambda _: NEW)) == 1
+    with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=AssertionError):
+        assert not asyncio.run(process(app))
+    assert read(source)["version"] == 1 and len(list(tmp_path.rglob("*.md"))) == 2

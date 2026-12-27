@@ -25,6 +25,25 @@ from second_brain.vault import (
 
 HISTORY = Path("09 Архив/Версии")
 
+METADATA = {
+    "author": "Автор",
+    "published": "Дата публикации",
+    "title": "Название",
+    "url": "Исходный адрес",
+    "final_url": "Конечный адрес",
+    "site": "Площадка",
+    "revision": "Редакция",
+    "year": "Год",
+    "identifier": "Идентификатор",
+    "duration": "Длительность",
+    "video_id": "Идентификатор ролика",
+    "completeness": "Полнота",
+    "reason": "Ограничения",
+    "channel": "Канал",
+    "publication_ids": "Публикации",
+    "source_kind": "Тип источника",
+}
+
 
 def number(fields: dict[str, object]) -> int:
     if fields["type"] == "bookmark":
@@ -78,7 +97,7 @@ def archive(vault: Path, note: Note, base: str) -> dict[Path, bytes]:
     path = HISTORY / note.identifier.hex / f"v{version}.md"
     files: dict[Path, bytes] = {}
     fields["source_keys"] = list(frontmatter(base.encode())[0])
-    summary = summary_file(vault, note.identifier, version)
+    summary = summary_file(vault, note.identifier, version, note.private)
     if summary is not None:
         target = path.with_name(f"summary-v{version}.md")
         files[target] = summary
@@ -87,7 +106,7 @@ def archive(vault: Path, note: Note, base: str) -> dict[Path, bytes]:
         )
         fields["summary_link"] = f"[[{target.with_suffix('')}]]"
         fields["summary_digest"] = sha256(summary).hexdigest()
-    fields["blocks"] = list(blocks(body))
+    fields["blocks"] = list(blocks(original_body(fields, body)))
     fields.update(
         id=str(uuid5(note.identifier, f"version-{version}")),
         source_id=str(note.identifier),
@@ -116,21 +135,7 @@ def rebase(text: str, path: Path) -> str:
 
 
 def metadata(fields: dict[str, object]) -> dict[str, object]:
-    ignore = {
-        "id",
-        "type",
-        "created",
-        "saved_at",
-        "version",
-        "summary_link",
-        "attachment_digests",
-        "source_digest",
-        "private",
-        "source_files",
-        "source_id",
-        "original_type",
-    }
-    return {k: v for k, v in fields.items() if k not in ignore}
+    return {k: v for k, v in fields.items() if k in METADATA}
 
 
 def delta(old: str, new: str) -> str:
@@ -165,7 +170,13 @@ def linked(vault: Path, note: Note) -> list[str]:
             if props.get("private", False) is not False:
                 continue
             if props.get("source_id") == str(note.identifier):
-                kind = "Задача" if props.get("type") == "task" else "Заметка"
+                kind = (
+                    "Задача"
+                    if props.get("type") == "task"
+                    else "Конспект"
+                    if path.parent == Path("05 Конспекты")
+                    else "Заметка"
+                )
             elif isinstance(projects, list) and props.get("id") in projects:
                 kind = "Проект"
             else:
@@ -202,7 +213,7 @@ def compare(vault: Path, note: Note, base: str, candidate: str) -> str:
     text = delta(plain(first), plain(original_body(new, after)))
     a, b = metadata(old), metadata(new)
     changes = [
-        f"{k} · {a.get(k, '—')} → {b.get(k, '—')}"
+        f"{METADATA[k]} · {a.get(k, '—')} → {b.get(k, '—')}"
         for k in sorted(a.keys() | b.keys())
         if a.get(k) != b.get(k)
     ]
@@ -230,6 +241,15 @@ def compare(vault: Path, note: Note, base: str, candidate: str) -> str:
         return ""
     manual = delta(base, note.raw.decode())
     links = linked(vault, note)
+    removed = blocks(first).keys() - blocks(original_body(new, after)).keys()
+    quotes = "Цитаты · изменено блоков — " + str(len(removed))
+    if removed:
+        quotes += " (" + ", ".join(sorted(removed)[:5]) + ")"
+    if (
+        number(old)
+        and summary_file(vault, note.identifier, number(old), note.private) is not None
+    ):
+        quotes += "\nКонспект останется у прежней версии."
     return "\n".join(
         [
             f"{note.lock}Версия {number(old)} → {number(new)}",
@@ -237,6 +257,7 @@ def compare(vault: Path, note: Note, base: str, candidate: str) -> str:
             "Метаданные\n" + ("\n".join(changes) or "Без изменений"),
             "Вложения · " + (", ".join(files) or "Без изменений"),
             "Связи · " + (", ".join(links) or "нет"),
+            quotes,
             "Ручные правки\n" + (manual or "нет"),
         ]
     )
@@ -247,7 +268,7 @@ def combine(note: Note, base: str, candidate: str) -> bytes:
     current, body = frontmatter(note.raw)
     fields, new = frontmatter(candidate.encode())
     for key, value in current.items():
-        if key not in old:
+        if key not in old or (key not in fields and key not in METADATA):
             fields[key] = value
         elif old[key] != value and fields.get(key) != value:
             new += f"\n\nМоя правка · {key} — {value}"
@@ -265,17 +286,24 @@ def combine(note: Note, base: str, candidate: str) -> bytes:
     return task_markdown(fields, new).encode()
 
 
-def summary_file(vault: Path, identifier: UUID, version: int) -> bytes | None:
+def summary_file(
+    vault: Path, identifier: UUID, version: int, private: bool
+) -> bytes | None:
     path = Path("05 Конспекты") / f"{identifier}-v{version}.md"
     try:
         raw = read_document(vault, path)
     except FileNotFoundError:
         return None
-    if not open_folder(vault, path.parent):
+    if not private and not open_folder(vault, path.parent):
         raise ValueError("Restricted summary")
     if raw.startswith((b"---\n", b"---\r\n")):
         fields, _ = frontmatter(raw)
-        if fields.get("private", False) is not False:
+        if (
+            str(fields.get("source_id", identifier)) != str(identifier)
+            or fields.get("version", version) != version
+        ):
+            raise ValueError("Wrong summary version")
+        if not private and fields.get("private", False) is not False:
             raise ValueError("Private summary")
     return raw
 
@@ -325,6 +353,11 @@ def check_files(
             data = read_audio(folder, path.name)
             if digest and sha256(data).hexdigest() != digest:
                 raise OSError("Missing original attachment")
+    if fields.get("type") == "source_version" and "summary_digest" in fields:
+        path = HISTORY / identifier.hex / f"summary-v{number(fields)}.md"
+        if sha256(read_document(vault, path)).hexdigest() != fields["summary_digest"]:
+            raise OSError("Unverified summary")
+        return len(files) + 1
     return len(files)
 
 

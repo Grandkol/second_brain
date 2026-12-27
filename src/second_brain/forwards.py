@@ -104,9 +104,15 @@ def register_forward(
                         + (post["text"][:1500] or "Вложение без подписи"),
                         buttons(token, late="Сравнить дополнение", decline="Отмена"),
                     )
-                return (
+                return Receipt(
                     ("🔒 " if private else "")
                     + "Дополнение к альбому принято отдельно. Исходная публикация не изменена."
+                    + (
+                        " Для сверки включите /private_on."
+                        if private
+                        else " Дождитесь публикации альбома."
+                    ),
+                    buttons(token, late="Сравнить дополнение", decline="Отмена"),
                 )
             repeat, receipt, partial = False, None, False
         else:
