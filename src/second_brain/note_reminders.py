@@ -42,6 +42,8 @@ def initialize_reminders(db: Connection) -> None:
 
 
 def title(note: Note) -> str:
+    if note.forwarded:
+        return f"Прочитать материал «{note.path.stem}»"
     subject = " ".join(note.text.split())[:120]
     return "Вернуться к заметке" + (" «" + subject + "»" if subject else "")
 

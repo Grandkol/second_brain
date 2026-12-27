@@ -3,7 +3,14 @@ from uuid import UUID, uuid5
 
 from ruamel.yaml.error import YAMLError
 
-from second_brain.article_paths import ARTICLES, IMAGES, NOTES, TASKS
+from second_brain.article_paths import (
+    ARTICLES,
+    IMAGES,
+    NOTES,
+    TASKS,
+    TELEGRAM,
+    TELEGRAM_FILES,
+)
 from second_brain.privacy import open_folder, open_sources, reply_sources, shareable
 from second_brain.task_versions import Connection
 from second_brain.vault import WriteFailure
@@ -13,17 +20,17 @@ def permissions(
     db: Connection, vault: Path, identifier: UUID, *, own_marker: bool = False
 ) -> list[bool]:
     row = db.execute(
-        """SELECT article_plan
-         FROM telegram_captures WHERE note_id=%s""",
+        """SELECT article_plan,scope FROM telegram_captures LEFT JOIN article_jobs USING(note_id) WHERE note_id=%s""",
         (identifier,),
     ).fetchone()
     plan = row[0] if row and row[0] else {}
     # Publishing private images creates a marker inside their own UUID directory.
     # It must not invalidate recovery of that same prepared private article.
+    files = TELEGRAM_FILES if row and row[1] == "forward" else IMAGES
     folders = [
-        ARTICLES,
-        IMAGES,
-        IMAGES if own_marker else IMAGES / identifier.hex,
+        TELEGRAM if row and row[1] == "forward" else ARTICLES,
+        files,
+        files if own_marker else files / identifier.hex,
         Path("Inbox"),
     ]
     if plan.get("task"):

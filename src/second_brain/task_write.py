@@ -13,32 +13,8 @@ from second_brain.vault import document_directory, read_document
 
 
 def changed(task: Task, changes: dict[str, object]) -> Task:
-    # Patch only the value ranges reported by YAML. Keep the original encoding,
-    # newlines, comments, unknown properties and body, including trailing spaces.
-    prefix, newline, rest = task.raw.decode().partition("\n")
-    if prefix.endswith("\r"):
-        prefix, newline = prefix[:-1], "\r\n"
-    header, separator, body = rest.partition(newline + "---" + newline)
     try:
-        tree = YAML(typ="safe").compose(header)
-        if not separator or tree.flow_style:
-            raise InvalidTask("Unsupported header")
-        pending = {
-            key: json.dumps(value, ensure_ascii=False) for key, value in changes.items()
-        }
-        for key, value in reversed(tree.value):
-            if key.value not in pending:
-                continue
-            start = value.start_mark.index
-            end = value.end_mark.index
-            if start <= key.end_mark.index or value.anchor:
-                raise InvalidTask("Ambiguous YAML")
-            while end > start and header[end - 1].isspace():
-                end -= 1
-            header = header[:start] + pending.pop(key.value) + header[end:]
-        for name, encoded in pending.items():
-            header += f"{newline}{name}: {encoded}"
-        raw = (prefix + newline + header + separator + body).encode()
+        raw = patch_header(task.raw, changes)
         updated = parse_task(task.path, raw)
         if (
             updated.properties != {**task.properties, **changes}
@@ -55,6 +31,35 @@ def changed(task: Task, changes: dict[str, object]) -> Task:
         RecursionError,
     ) as error:
         raise InvalidTask("Invalid update") from error
+
+
+def patch_header(document: bytes, changes: dict[str, object]) -> bytes:
+    # Patch only the value ranges reported by YAML. Keep the original encoding,
+    # newlines, comments, unknown properties and body, including trailing spaces.
+    prefix, newline, rest = document.decode().partition("\n")
+    if prefix.endswith("\r"):
+        prefix, newline = prefix[:-1], "\r\n"
+    header, separator, body = rest.partition(newline + "---" + newline)
+    tree = YAML(typ="safe").compose(header)
+    if not separator or tree.flow_style:
+        raise InvalidTask("Unsupported header")
+    pending = {
+        key: json.dumps(value, ensure_ascii=False) for key, value in changes.items()
+    }
+    for key, value in reversed(tree.value):
+        if key.value not in pending:
+            continue
+        start = value.start_mark.index
+        end = value.end_mark.index
+        if start <= key.end_mark.index or value.anchor:
+            raise InvalidTask("Ambiguous YAML")
+        while end > start and header[end - 1].isspace():
+            end -= 1
+        header = header[:start] + pending.pop(key.value) + header[end:]
+    for name, encoded in pending.items():
+        header += f"{newline}{name}: {encoded}"
+    raw = (prefix + newline + header + separator + body).encode()
+    return raw
 
 
 def exchange(directory: int, left: str, right: str) -> None:

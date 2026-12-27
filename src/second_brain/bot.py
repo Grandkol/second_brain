@@ -58,6 +58,8 @@ from second_brain.delivery import (
 from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
 from second_brain.event_choices import EventNotice, MovedEvent, event_notices
+from second_brain.forwards import choose_attachment, register_forward
+from second_brain.material_actions import material_action
 from second_brain.note_chat import SAVED, show_note
 from second_brain.note_reminders import pending_reminders
 from second_brain.notes import note_buttons
@@ -172,8 +174,24 @@ def create_dispatcher(
             or message.sender_chat is not None
         ):
             return
+        if database and (message.forward_origin or message.forward_date):
+            try:
+                status = await asyncio.to_thread(
+                    register_forward,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    message,
+                    zone,
+                )
+            except (psycopg.Error, OSError):
+                await registration_failed(bot)
+            await message.answer(status)
+            return
         if database and message.reply_to_message:
             try:
+                if await material_action(
+                    bot, TaskSession(database, vault, bot.id, owner_id), message
+                ):
+                    return
                 if await show_note(
                     bot,
                     TaskSession(database, vault, bot.id, owner_id),
@@ -639,6 +657,26 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch(
+            r"mat:(projects[0-9]{1,6}|bind|thought|comment|separate):[0-9a-f]{32}", data
+        ):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await material_action(
+                bot, TaskSession(database, vault, bot.id, owner_id), data
+            )
+            return
+        if re.fullmatch("fw:(retry|add|no):[0-9a-f]{32}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await message.answer(
+                await asyncio.to_thread(
+                    choose_attachment,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    data,
+                )
+            )
+            return
         if re.fullmatch(
             "n:(remind|morning|evening|custom|confirm|abort|read[0-9]{0,9}|open[0-9]{0,9}|info[0-9]{0,9}|back|edit|save|cancel):[0-9a-f]{32}",
             data,
