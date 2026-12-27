@@ -126,7 +126,7 @@ def test_task_only_carries_literal_url_without_source_or_download(
     tmp_path: Path,
 ) -> None:
     app = Scenario(tmp_path)
-    plan = app.message(f"Прочитать завтра ({URL}).")
+    plan = app.message(f"Может, прочитать завтра ({URL})?")
     assert "06.10.2026" in plan.text and URL in plan.text
     app.click(plan, "Сохранить задачу со ссылкой")
     assert "Задача сохранена" in app.messages[-1].text
@@ -139,7 +139,7 @@ def test_task_only_carries_literal_url_without_source_or_download(
         and "source_id" not in item
         and "source_link" not in item
     )
-    assert "Прочитать" in visible(app.message("/today", 3))
+    assert "прочитать" in visible(app.message("/today", 3)).lower()
     assert not app.tick("2026-10-06T17:00Z")
 
 

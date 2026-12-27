@@ -195,7 +195,13 @@ def undo_files(
 ) -> Entry:
     own = {i.path for i in items}
     shared = verify_links(vault, main.item, own, main.path)
-    media = [i for i in items if i.kind == "attachment" and i.path not in shared]
+    media = [
+        i
+        for i in items
+        if i.kind == "summary"
+        or i.kind == "attachment"
+        and (restore or i.path not in shared)
+    ]
     for item in media:
         if (
             item.state == "created"
@@ -279,7 +285,7 @@ def pending_undo(session: TaskSession, now: datetime) -> list[UUID]:
                 """SELECT CASE WHEN state='restoring' AND d.kind='note' THEN item ELSE operation END FROM capture_creations d
             JOIN telegram_captures c ON operation=c.note_id
             WHERE bot_id=%s AND chat_id=%s AND (state='restoring'
-                   OR (item=operation OR d.kind='attachment') AND state IN ('removing','cancelling'))
+                   OR (item=operation OR d.kind IN ('attachment','summary')) AND state IN ('removing','cancelling'))
             UNION SELECT note_id FROM telegram_captures
             WHERE bot_id=%s AND chat_id=%s AND plan->>'undo'='pending'""",
                 (session.bot_id, session.owner_id) * 2,
@@ -414,8 +420,61 @@ def undo_batch(
         )
 
 
+def stop_summary(db: Connection, operation: UUID) -> bool:
+    return bool(
+        db.execute(
+            """UPDATE source_summaries SET state='cancelled' WHERE origin=%s AND source_id=origin
+        AND version=1 AND parent IS NULL AND NOT direct
+        AND state IN ('waiting','running','publishing','paused','approval','temporary','budget','key','preview','disk')""",
+            (operation,),
+        ).rowcount
+    )
+
+
+def undo_material(
+    db: Connection,
+    session: TaskSession,
+    material: Creation,
+    now: datetime,
+    restore: bool,
+    reading: bool,
+) -> Entry:
+    items = locked_creations(db, material.item)
+    own = {i.path for i in items}
+    task = next((i for i in items if i.kind == "task"), None)
+    if restore or material.state != "created":
+        return undo_files(db, session.vault, material, items, now, restore)
+    if not reading:
+        verify_links(session.vault, material.item, own, material.path)
+    for item in items:
+        if reading and item != task:
+            continue
+        if item.kind == "attachment":
+            if sha256(file_bytes(session.vault, item.path)).hexdigest() != item.version:
+                raise OSError("Changed attachment")
+        elif warning := check_creation(db, session, item, own, now):
+            return Entry(warning)
+    if not reading:
+        stop_summary(db, material.item)
+    if task:
+        result = undo_task(db, session, task, now)
+        if not db.execute(
+            "SELECT 1 FROM capture_creations WHERE item=%s AND state='cancelled'",
+            (task.item,),
+        ).fetchone():
+            return result
+    if reading:
+        return Entry("")
+    return undo_files(db, session.vault, material, items, now, False)
+
+
 def undo(
-    session: TaskSession, operation: UUID, now: datetime, *, restore: bool = False
+    session: TaskSession,
+    operation: UUID,
+    now: datetime,
+    *,
+    restore: bool = False,
+    reading: bool = False,
 ) -> Entry:
     database, vault, bot_id, owner_id = session
     try:
@@ -444,6 +503,8 @@ def undo(
             if not result:
                 return Entry("Отмена недоступна. Проверьте режим приватности.")
             creation = Creation(*result[:8])
+            if creation.kind == "material":
+                return undo_material(db, session, creation, now, restore, reading)
             if creation.kind == "note":
                 return undo_files(
                     db, vault, creation, locked_creations(db, result[8]), now, restore

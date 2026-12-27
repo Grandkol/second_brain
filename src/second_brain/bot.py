@@ -75,6 +75,7 @@ from second_brain.event_choices import EventNotice, MovedEvent, event_notices
 from second_brain.forwards import choose_attachment, register_forward
 from second_brain.link_collections import Links, page_result
 from second_brain.material_actions import material_action
+from second_brain.material_card import material_choice
 from second_brain.note_chat import SAVED, show_note
 from second_brain.note_reminders import pending_reminders
 from second_brain.notes import button, note_buttons
@@ -185,6 +186,11 @@ def create_dispatcher(
     if speech:
         speech.validate(vault)
     dispatcher = Dispatcher(disable_fsm=True)
+    categories = tuple(
+        name.strip()
+        for name in os.getenv("MATERIAL_CATEGORIES", "").split(",")
+        if name.strip()
+    )
 
     @dispatcher.message()
     async def capture(
@@ -212,6 +218,10 @@ def create_dispatcher(
                 await registration_failed(bot)
             if isinstance(status, Receipt):
                 await status.send(bot, owner_id, database)
+            elif isinstance(status, tuple):
+                await accept(
+                    bot, owner_id, database, status[0], None, forward=status[1]
+                )
             elif status:
                 await message.answer(status)
             return
@@ -750,6 +760,24 @@ def create_dispatcher(
                     reply_markup=batch_page.markup,
                     entities=heading(batch_page.text),
                 )
+            return
+        if match := re.fullmatch(
+            r"material:(all|stop|reading|details|back|abort):([0-9a-f]{32})", data
+        ):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            receipt = await asyncio.to_thread(
+                material_choice,
+                ai,
+                UUID(match[2]),
+                message.message_id,
+                match[1],
+                categories,
+            )
+            await receipt.send(bot, owner_id, database)
             return
         if match := re.fullmatch(r"(undo|restore):([0-9a-f]{32})", data):
             with suppress(TelegramAPIError, OSError):

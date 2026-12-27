@@ -25,7 +25,7 @@ def test_post_plan_and_offline_copies(tmp_path: Path) -> None:
     vault.mkdir()
     app = Scenario(vault)
     with patch("aiohttp.ClientSession.get", side_effect=AssertionError):
-        plan = app.message(POST)
+        plan = app.message(POST + "\nМоя мысль")
         assert "Пост Telegram" in visible(plan) and "Изменить способ" in visible(plan)
         app.click(plan, "Сохранить пост", sender=OWNER + 1)
         app.click(plan, "Сохранить пост", group=True)
@@ -60,7 +60,7 @@ REPO = "http://github.com/garden/camera"
 @pytest.mark.parametrize("with_readme", [True, False])
 def test_repository_card(tmp_path: Path, with_readme: bool) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(REPO), "Сохранить репозиторий")
+    app.message(REPO)
     page = """<head><meta property="og:description" content="Camera utilities">
     <meta name="current-oid" content="123abc"></head>
     <aside><a href="/garden/camera/search?l=python"><span>Python</span> 90%</a>
@@ -89,7 +89,7 @@ def test_repository_card(tmp_path: Path, with_readme: bool) -> None:
 def test_video_metadata_only(tmp_path: Path, with_description: bool) -> None:
     app = Scenario(tmp_path)
     url = "http://www.youtube.com/watch?v=Qr4mnop3456&list=2"
-    app.click(app.message(url), "Сохранить описание ролика")
+    app.message(url)
     page = """<meta property="og:title" content="Night sky">
     <meta itemprop="uploadDate" content="2026-01-02">
     <link itemprop="name" content="Garden videos">
@@ -120,7 +120,7 @@ def test_scientific_publication(
     tmp_path: Path, url: str, identifier: str, abstract: bool
 ) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(url), "Сохранить сведения о работе")
+    app.message(url)
     page = """<meta name="citation_title" content="Forest">
         <meta name="citation_author" content="M. Green">
         <meta name="citation_author" content="A. Wood">
@@ -159,8 +159,7 @@ def test_unavailable_post_task_and_explicit_format_change(tmp_path: Path) -> Non
     from tests.integration.test_task_article_plans import read
 
     app = Scenario(tmp_path)
-    plan = app.message(POST + "\nПрочитать завтра вечером")
-    app.click(plan, "Сохранить пост и задачу")
+    app.message(POST + "\nПрочитать завтра вечером")
     assert (
         len(
             download(
@@ -228,8 +227,7 @@ def test_private_paper_redirect_never_requests_pdf(tmp_path: Path) -> None:
 
 def test_closed_parent_suppresses_stale_plan_and_receipt(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    plan = app.message(POST)
-    app.click(plan, "Сохранить пост")
+    app.message(POST)
     download(app, lambda r: picture(PNG) if "/image " in r else response(PAGE))
     assert "Полевой журнал" in app.messages[-1].text
     (tmp_path / "02 Материалы" / ".private").touch()
@@ -255,7 +253,7 @@ def test_closed_parent_suppresses_stale_plan_and_receipt(tmp_path: Path) -> None
 
 def test_malformed_player_data_keeps_safe_metadata(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message("http://youtu.be/Qr4mnop3456"), "Сохранить описание ролика")
+    app.message("http://youtu.be/Qr4mnop3456")
     page = r"""<meta property="og:title" content="Orion">
     <meta property="og:description" content="Constellation">
     <script>var data={"videoDetails":{"videoId":"Qr4mnop3456","shortDescription":"bad\u0000data"}}</script>"""

@@ -474,7 +474,10 @@ def test_retry_confirmation_hides_newly_private_title_and_query(tmp_path: Path) 
         forward_origin=CHANNEL,
     )
     app.feed(post)
-    with patch.object(app, "exchange", side_effect=OSError), pytest.raises(OSError):
+    with (
+        patch.object(app, "exchange", side_effect=asyncio.CancelledError),
+        pytest.raises(asyncio.CancelledError),
+    ):
         asyncio.run(process(app))
     (file,) = tmp_path.rglob("*.md")
     (file.parent / ".private").touch()

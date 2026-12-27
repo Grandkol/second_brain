@@ -33,8 +33,11 @@ def test_source_folders_control_single_and_collection_access(tmp_path: Path) -> 
 
 def test_retry_hides_web_receipt_after_folder_closes(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
-    app.click(app.message(POST), "Сохранить пост")
-    with patch.object(app, "exchange", side_effect=OSError), pytest.raises(OSError):
+    app.message(POST)
+    with (
+        patch.object(app, "exchange", side_effect=asyncio.CancelledError),
+        pytest.raises(asyncio.CancelledError),
+    ):
         download(app, lambda _: response(PAGE))
     (file,) = tmp_path.rglob("*.md")
     (file.parent / ".private").touch()
@@ -75,7 +78,7 @@ def test_renamed_match_requires_fresh_task_confirmation(tmp_path: Path) -> None:
     download(app, lambda _: response("<article>Первый текст</article>"))
     (original,) = tmp_path.rglob("*.md")
     task = "Прочитать завтра в 15:00"
-    app.click(app.message(f"{HTTP}\n{task}", 3), "Сохранить статью и задачу")
+    app.message(f"{HTTP}\n{task}", 3)
     assert asyncio.run(process(app))
     stale = app.messages[-1]
     moved = original.rename(tmp_path / "Новая глава.md")

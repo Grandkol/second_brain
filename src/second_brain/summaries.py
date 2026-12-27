@@ -15,6 +15,7 @@ from second_brain.ai import AI, STATES, dollars
 from second_brain.article_access import allowed
 from second_brain.article_documents import Receipt, check_identity
 from second_brain.bulk import grouped
+from second_brain.material_card import material_card
 from second_brain.notes import button
 from second_brain.source_matches import INVALID
 from second_brain.summary_evidence import INSTRUCTIONS, checked, problems, render
@@ -30,6 +31,7 @@ from second_brain.summary_review import (
 from second_brain.summary_source import Source, chunks, source
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter
+from second_brain.undo import record_creation
 from second_brain.vault import publish_file
 
 
@@ -159,9 +161,28 @@ def write(db: Connection, ai: AI, key: UUID, material: Source, base: str) -> str
         state = "ready"
     except OSError:
         state = "disk"
-    db.execute(
-        "UPDATE source_summaries SET state=%s,base=%s WHERE id=%s", (state, base, key)
-    )
+    with db.transaction():
+        db.execute(
+            "UPDATE source_summaries SET state=%s,base=%s WHERE id=%s",
+            (state, base, key),
+        )
+        if (
+            state == "ready"
+            and db.execute(
+                """SELECT 1 FROM source_summaries s JOIN capture_creations c ON s.origin=c.item
+            WHERE s.id=%s AND s.version=1 AND s.parent IS NULL AND s.source_id=s.origin
+            AND c.kind='material' AND c.state='created' AND NOT s.direct""",
+                (key,),
+            ).fetchone()
+        ):
+            record_creation(
+                db,
+                material.note.identifier,
+                key,
+                "summary",
+                material.path,
+                base.encode(),
+            )
     return state
 
 
@@ -204,8 +225,32 @@ def run(ai: AI) -> Receipt | None:
             file_id,
             quote_revision,
         ) = row
+
+        def response() -> Receipt:
+            if not direct and grouped(db, origin):
+                return Receipt("")
+            result = summary_menu(ai, f"sm:card:{key.hex}")
+            if direct or parent or origin != identifier or result == CLOSED:
+                return result
+            return material_card(db, origin, result, summary=True)
+
+        def current_summary() -> bool:
+            # Serialize only the local publication phase with Stop and Undo.
+            db.execute(
+                "SELECT pg_advisory_lock(hashtextextended(%s,0))", (str(origin),)
+            )
+            return bool(
+                db.execute(
+                    "SELECT 1 FROM source_summaries WHERE id=%s AND state<>'cancelled'",
+                    (key,),
+                ).fetchone()
+            )
+
         if not direct and not base and ai.paused():
-            db.execute("UPDATE source_summaries SET state='paused' WHERE id=%s", (key,))
+            db.execute(
+                "UPDATE source_summaries SET state='paused' WHERE id=%s AND state<>'cancelled'",
+                (key,),
+            )
             return None
 
         def permitted(conn: Connection) -> bool:
@@ -254,6 +299,8 @@ def run(ai: AI) -> Receipt | None:
                     permitted,
                     background=not direct,
                 )
+                if not current_summary():
+                    return Receipt("")
                 if result.value is None:
                     db.execute(
                         "UPDATE source_summaries SET state=%s WHERE id=%s",
@@ -261,7 +308,7 @@ def run(ai: AI) -> Receipt | None:
                     )
                     if result.status in ("running", "paused"):
                         return None
-                    return summary_menu(ai, f"sm:card:{key.hex}")
+                    return response()
                 attempt = db.execute(
                     "SELECT model FROM ai_attempts WHERE job=%s LIMIT 1", (jobs[index],)
                 ).fetchone()
@@ -283,13 +330,15 @@ def run(ai: AI) -> Receipt | None:
                         "UPDATE source_summaries SET state='invalid',parts=%s,model=%s WHERE id=%s",
                         (Jsonb(parts), model, key),
                     )
-                    return summary_menu(ai, f"sm:card:{key.hex}")
+                    return response()
                 # Assembly is local and free. Persist exact proposed bytes before disk I/O.
                 base = render(ai, file_id or key, material, parts, model)
                 db.execute(
                     "UPDATE source_summaries SET state='publishing',base=%s,parts=%s,model=%s WHERE id=%s",
                     (base, Jsonb([{"issues": problems(parts)}]), model, key),
                 )
+            elif not current_summary():
+                return Receipt("")
             if not permitted(db) or not ai.current(jobs[-1]):
                 raise ValueError("Changed source")
             material = source(db, ai.session, identifier)
@@ -315,9 +364,13 @@ def run(ai: AI) -> Receipt | None:
                 ):
                     return Receipt("")
         except INVALID:
-            db.execute("UPDATE source_summaries SET state='denied' WHERE id=%s", (key,))
+            if not db.execute(
+                "UPDATE source_summaries SET state='denied' WHERE id=%s AND state<>'cancelled'",
+                (key,),
+            ).rowcount:
+                return Receipt("")
             return CLOSED
-    return summary_menu(ai, f"sm:card:{key.hex}")
+        return response()
 
 
 async def process_summary(bot: Bot, ai: AI) -> bool:

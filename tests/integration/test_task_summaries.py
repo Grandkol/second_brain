@@ -193,31 +193,29 @@ def test_summary_source_scope(tmp_path: Path, kind: str) -> None:
         scope = "Только текст и подписи"
     else:
         if kind == "post":
-            url, action, scope = POST, "Сохранить пост", "Только текст и подписи"
+            url, scope = POST, "Только текст и подписи"
             page = f'<div data-post="fieldnotes/42"><div class="tgme_widget_message_text">{FACT}</div></div>'
         elif kind == "video":
-            url, action, scope = (
+            url, scope = (
                 "http://www.youtube.com/watch?v=Qr4mnop3456",
-                "Сохранить описание ролика",
                 "По описанию и метаданным",
             )
             page = f'<meta property="og:title" content="Тест"><meta property="og:description" content="{FACT}">'
         elif kind in ("github", "readme"):
-            url, action, scope = REPO, "Сохранить репозиторий", "README недоступен"
+            url, scope = REPO, "README недоступен"
             page = f'<meta property="og:description" content="{FACT}">'
             if kind == "readme":
                 scope = "Карточка и README"
                 page += '<div id="readme"><article class="markdown-body"><p>Установка</p></article></div>'
         else:
-            url, action, scope = (
+            url, scope = (
                 "http://journal.test/doi/10.1234/forest",
-                "Сохранить сведения о работе",
                 "Аннотация",
             )
             page = '<meta name="citation_title" content="Тест">'
             if kind == "paper":
                 page += f'<meta name="citation_abstract" content="{FACT}">'
-        app.click(app.message(url), action)
+        app.message(url)
         download(app, lambda _: response(page))
     if kind in ("empty", "bibliography"):
         assert not analyze(app) and not model.inputs
@@ -277,8 +275,9 @@ def test_finish_locally_without_spending_again(tmp_path: Path, failure: str) -> 
     target.mkdir()
     path = target / f"{app.read()['id']}-v1.md"
     if failure == "notification":
-        with patch.object(app, "exchange", side_effect=OSError), pytest.raises(OSError):
-            analyze(app)
+        with patch.object(app, "exchange", side_effect=OSError) as telegram:
+            assert analyze(app)
+            assert telegram.await_count == 1
     else:
         if failure == "taken":
             path.write_text("Ручной файл")

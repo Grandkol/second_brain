@@ -7,7 +7,12 @@ from uuid import UUID
 import psycopg
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
 
 from second_brain.delivery import MessageKey
 from second_brain.notifications import heading
@@ -93,6 +98,7 @@ async def finish(
                 message_id=card,
                 reply_markup=markup,
                 entities=heading(text),
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
         except TelegramBadRequest as error:
             if "message is not modified" in error.message.lower():
@@ -105,7 +111,11 @@ async def finish(
             return card
     try:
         sent = await bot.send_message(
-            key.chat_id, text, reply_markup=markup, entities=heading(text)
+            key.chat_id,
+            text,
+            reply_markup=markup,
+            entities=heading(text),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
     except (TelegramAPIError, OSError):
         if not card:
