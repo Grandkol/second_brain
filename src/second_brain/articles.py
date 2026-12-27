@@ -28,7 +28,7 @@ from second_brain.article_images import MISSING, collect, publish_images
 from second_brain.article_paths import ARTICLES, IMAGES
 from second_brain.article_retry import changed, controls, preserve
 from second_brain.delivery import Capture, MessageKey, register_capture
-from second_brain.forwards import forward_controls, process_forward
+from second_brain.forwards import forward_controls, process_forward, visible_receipt
 from second_brain.sources import extract_source, request_url
 from second_brain.task_versions import Connection
 from second_brain.task_write import replace_document
@@ -180,6 +180,10 @@ async def process_article(
         markup = await asyncio.to_thread(
             forward_controls if job.scope == "forward" else controls, db, job.identifier
         )
+        if job.scope == "forward":
+            receipt = await asyncio.to_thread(
+                visible_receipt, db, vault, job.identifier, receipt
+            )
         result = (
             Receipt(receipt, markup)
             if job.previous

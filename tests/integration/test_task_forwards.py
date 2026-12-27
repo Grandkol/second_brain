@@ -463,3 +463,22 @@ def test_database_outage_strangers_and_repeats_keep_private_marker(
         assert marker not in caplog.text and all(
             marker not in str(file) for file in tmp_path.rglob("*")
         )
+
+
+def test_retry_confirmation_hides_newly_private_title_and_query(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    app = Scenario(tmp_path)
+    post = incoming(
+        text="Точка https://example.test/guide?token=SecretMarker",
+        forward_origin=CHANNEL,
+    )
+    app.feed(post)
+    with patch.object(app, "exchange", side_effect=OSError), pytest.raises(OSError):
+        asyncio.run(process(app))
+    (file,) = tmp_path.rglob("*.md")
+    (file.parent / ".private").touch()
+    app.now += timedelta(minutes=2)
+    assert asyncio.run(process(app))
+    assert "Точка" not in app.messages[-1].text and "🔒" in app.messages[-1].text
+    assert "SecretMarker" in file.read_text() and "Secret" not in file.name

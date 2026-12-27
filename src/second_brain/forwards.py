@@ -134,7 +134,12 @@ def publish_forward(
             version=1,
         )
         title = (
-            first["text"].strip().partition("\n")[0] or first["author"] or "Пересылка"
+            re.split(
+                r"(?i)https?://|\S*(?:token|password|secret|key)=|\S*\?\S*=",
+                first["text"].strip().partition("\n")[0],
+                maxsplit=1,
+            )[0].strip()
+            or "Пересылка"
         )
         name = material_name(
             vault,
@@ -241,6 +246,22 @@ def retry_preview(db: Connection, identifier: UUID) -> str | None:
         (uuid4(), text, previous, identifier),
     )
     return text
+
+
+def visible_receipt(db: Connection, vault: Path, identifier: UUID, receipt: str) -> str:
+    row = db.execute(
+        """SELECT path,partial,private FROM article_jobs JOIN telegram_captures USING(note_id)
+        WHERE note_id=%s""",
+        (identifier,),
+    ).fetchone()
+    if not row:
+        return "Не удалось проверить результат."
+    path, partial, private = row
+    if partial or private or allowed(db, vault, identifier, bookmark=bool(path)):
+        return receipt
+    if path:
+        return "🔒 Пересылка сохранена. Для просмотра включите приватный режим."
+    return "🔒 Нет доступного содержимого для сохранения."
 
 
 def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup | None:

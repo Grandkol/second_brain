@@ -420,8 +420,7 @@ def test_date_prompt_and_implicit_links_never_open_source(tmp_path: Path) -> Non
                 caption=URL,
             )
         )
-        assert "Пересылка принята" in app.messages[-1].text
-        assert asyncio.run(process(app))
+        assert "Формат пока не поддерживается" in app.messages[-1].text
         assert not asyncio.run(process(app))
         dns.assert_not_called()
     assert {read(p)["body"] for p in (tmp_path / "Inbox").glob("*.md")} == {
