@@ -200,18 +200,17 @@ def test_speech_compares_negation_and_protects_private_reply(
         assert original in draft.text and changed in draft.text
         assert not documents(vault) and not list(vault.rglob("*.ogg"))
         if keep:
-            app.click(draft, "Оставить оригинал")
+            app.click(draft, "Оставить исходное")
         else:
-            app.click(draft, "Исправить текст")
-            prompt = 100 + len(app.messages)
+            app.click(draft, "Исправить")
+            prompt = app.ids[id(app.messages[-1])]
             app.message("/save_private", 4)
             app.restart()
             respond(app, prompt, 5)
             updated = app.messages[-1]
             assert "🔒" in updated.text and changed not in updated.text
-            app.click(draft, "Оставить оригинал")
-            assert not documents(vault)
-            app.click(updated, "Создать всё")
+            app.click(draft, "Оставить исходное")
+            assert "✅" in updated.text
     record = app.read()
     assert record["original_message"] == original and record["body"] == (
         original if keep else correction
@@ -223,6 +222,8 @@ def test_speech_compares_negation_and_protects_private_reply(
     (request,) = wire.bodies
     assert original in request["input"][1]["content"] and correction not in str(request)
     assert AUDIO.decode() not in str(request) and "voice-file" not in str(request)
+    budget = app.message("/budget", 6).text
+    assert "Резерв $0,00" in budget and "Остаток $14,97" in budget
 
 
 def test_explicit_note_actions_keep_owner_text_and_check_version(
@@ -434,7 +435,7 @@ def test_mixed_voice_retains_only_selected_original(
 ) -> None:
     vault = tmp_path / "server"
     vault.mkdir()
-    original = IDEA + " Завтра в 15 проверить примеры"
+    original = IDEA + " Завтра в 15 проверить примеры или решения"
     app = Scenario(vault, speech=Speech(tmp_path / "speech", lambda _: original))
     with patch.object(Bot, "download", return_value=BytesIO(AUDIO)):
         speak(app)
@@ -581,12 +582,14 @@ def test_polling_accepts_revocation_during_transcription(
         patch.object(Bot, "download", return_value=BytesIO(AUDIO)),
     ):
         asyncio.run(simulate())
-    assert "Приватный режим включён" in app.messages[0].text
+    if entry != "retry":
+        assert "Принял голосовое" in app.messages[0].text
+    assert "Приватный режим включён" in app.messages[-2].text
     assert not wire.bodies and all(phrase not in msg.text for msg in app.messages)
     retry = app.messages[-1]
     app.message("/private_off", 4)
     app.restart()
     app.click(retry, "Повторить")
     assert not wire.bodies and "🔒" in app.messages[-1].text
-    app.click(app.messages[-1], "Оставить оригинал")
+    app.click(app.messages[-1], "Оставить исходное")
     assert app.read()["private"] and app.read()["body"] == phrase

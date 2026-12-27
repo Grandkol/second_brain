@@ -1,11 +1,13 @@
 """Reverse a registered creation only while its published version is intact."""
 
 import os
+import re
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
-from uuid import UUID, uuid4
+from urllib.parse import unquote
+from uuid import UUID, uuid4, uuid5
 
 import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -19,7 +21,9 @@ from second_brain.task_write import atomic_rename, changed, matches, replace_doc
 from second_brain.tasks import InvalidTask, frontmatter, read_task
 from second_brain.vault import (
     document_directory,
+    publication_directory,
     publish_file,
+    read_audio,
     read_document,
     walk_active,
 )
@@ -43,17 +47,28 @@ def record_creation(
     )
 
 
+def record_attachment(db: Connection, operation: UUID, path: Path, raw: bytes) -> None:
+    record_creation(db, operation, uuid5(operation, str(path)), "attachment", path, raw)
+
+
+def file_bytes(vault: Path, path: Path) -> bytes:
+    if path.suffix.lower() == ".md":
+        return read_document(vault, path)
+    with publication_directory(vault, path.parent) as folder:
+        return read_audio(folder, path.name)
+
+
 def remove_note(vault: Path, path: Path, expected: bytes, temporary: str) -> None:
     # The server trash already contains the original. Check the displaced
     # inode before unlinking, including on restart after an interrupted move.
-    with document_directory(vault, path) as folder:
+    with publication_directory(vault, path.parent) as folder:
         names = os.listdir(folder)
         if path.name in names:
-            if read_document(vault, path) != expected:
+            if not matches(folder, path.name, expected):
                 raise OSError("Note changed")
             atomic_rename(folder, path.name, temporary)
         if temporary in os.listdir(folder):
-            with document_directory(vault, path) as current:
+            with publication_directory(vault, path.parent) as current:
                 if not os.path.sameopenfile(current, folder) or not matches(
                     folder, temporary, expected
                 ):
@@ -80,7 +95,11 @@ class Creation(NamedTuple):
         return Path(self.name)
 
 
-def verify_links(vault: Path, item: UUID, own: set[Path]) -> None:
+def verify_links(
+    vault: Path, item: UUID, own: set[Path], source: Path | None = None
+) -> set[Path]:
+    shared: set[Path] = set()
+    attachments = [p for p in own if p.suffix.lower() != ".md"]
     # Each new Inbox filename contains its UUID. A link may use the short
     # name, a relative path, or source_id. Include conflict copies.
     marker = item.hex.encode()
@@ -89,10 +108,28 @@ def verify_links(vault: Path, item: UUID, own: set[Path]) -> None:
             path = (folder / name).relative_to(vault)
             if path in own or path == DIGEST_PATH or path.suffix.lower() != ".md":
                 continue
+            text = unquote(read_document(vault, path).decode()).casefold()
+            for media in attachments:
+                if str(media).casefold() in text or re.search(
+                    r"(?:\[\[|\]\()" + re.escape(media.name.casefold()) + r"[|#\])]",
+                    text,
+                ):
+                    shared.add(media)
+                    text = text.replace(str(media).casefold(), "").replace(
+                        media.name.casefold(), ""
+                    )
+            if source and re.search(
+                r"(?:\[\[|\]\()(?:[^\]\n]*/)?"
+                + re.escape(source.stem.casefold())
+                + r"(?:\.md)?[|#\])]",
+                text,
+            ):
+                raise OSError("New source link")
             if marker in name.encode().lower().replace(
                 b"-", b""
-            ) or marker in read_document(vault, path).lower().replace(b"-", b""):
+            ) or marker in text.encode().replace(b"-", b""):
                 raise OSError("Conflicting identity or reference")
+    return shared
 
 
 def undo_note(
@@ -105,8 +142,10 @@ def undo_note(
     if state == "created":
         if restore:
             return Entry("Заметка не в корзине.")
-        raw = read_document(vault, path)
+        raw = file_bytes(vault, path)
         if sha256(raw).hexdigest() != version:
+            if creation.kind == "attachment":
+                raise OSError("Changed attachment")
             fields, body = frontmatter(raw)
             if str(fields.get("id")) != str(item):
                 raise OSError("Unexpected identity")
@@ -144,6 +183,36 @@ def undo_note(
         "Заметка в серверной корзине. Восстановление доступно 90 дней.",
         InlineKeyboardMarkup(inline_keyboard=[[button]]),
     )
+
+
+def undo_files(
+    db: Connection,
+    vault: Path,
+    main: Creation,
+    items: list[Creation],
+    now: datetime,
+    restore: bool,
+) -> Entry:
+    own = {i.path for i in items}
+    shared = verify_links(vault, main.item, own, main.path)
+    media = [i for i in items if i.kind == "attachment" and i.path not in shared]
+    for item in media:
+        if (
+            item.state == "created"
+            and sha256(file_bytes(vault, item.path)).hexdigest() != item.version
+        ):
+            raise OSError("Changed attachment")
+    if restore and main.state not in ("removed", "restoring"):
+        return undo_note(db, vault, main, now, True)
+    if restore:
+        for item in media:
+            if item.state != "created":
+                undo_note(db, vault, item, now, True)
+    result = undo_note(db, vault, main, now, restore)
+    if result.markup and not restore:
+        for item in media:
+            undo_note(db, vault, item, now, False)
+    return result
 
 
 def undo_task(
@@ -207,10 +276,10 @@ def pending_undo(session: TaskSession, now: datetime) -> list[UUID]:
         return [
             row[0]
             for row in db.execute(
-                """SELECT CASE WHEN state='restoring' THEN item ELSE operation END FROM capture_creations
+                """SELECT CASE WHEN state='restoring' AND d.kind='note' THEN item ELSE operation END FROM capture_creations d
             JOIN telegram_captures c ON operation=c.note_id
             WHERE bot_id=%s AND chat_id=%s AND (state='restoring'
-                   OR item=operation AND state IN ('removing','cancelling'))
+                   OR (item=operation OR d.kind='attachment') AND state IN ('removing','cancelling'))
             UNION SELECT note_id FROM telegram_captures
             WHERE bot_id=%s AND chat_id=%s AND plan->>'undo'='pending'""",
                 (session.bot_id, session.owner_id) * 2,
@@ -365,7 +434,7 @@ def undo(
                 if batch:
                     return undo_batch(db, session, operation, now, *batch)
             result = db.execute(
-                """SELECT item,d.kind,path,version,state,target,trash,removed FROM capture_creations d
+                """SELECT item,d.kind,path,version,state,target,trash,removed,operation FROM capture_creations d
                 JOIN telegram_captures c ON operation=c.note_id
                 JOIN capture_privacy p ON p.bot_id=c.bot_id AND p.owner_id=c.chat_id
                 WHERE c.bot_id=%s AND c.chat_id=%s AND item=%s AND (item=operation OR %s OR state='restoring')
@@ -374,7 +443,11 @@ def undo(
             ).fetchone()
             if not result:
                 return Entry("Отмена недоступна. Проверьте режим приватности.")
-            creation = Creation(*result)
+            creation = Creation(*result[:8])
+            if creation.kind == "note":
+                return undo_files(
+                    db, vault, creation, locked_creations(db, result[8]), now, restore
+                )
             if (
                 creation.state in ("created", "cancelling", "removing", "restoring")
                 or restore
@@ -388,8 +461,6 @@ def undo(
                     )
                 }
                 verify_links(vault, creation.item, own)
-            if creation.kind == "note":
-                return undo_note(db, vault, creation, now, restore)
             if restore:
                 return Entry("Задача остаётся в истории.")
             return undo_task(db, session, creation, now)
