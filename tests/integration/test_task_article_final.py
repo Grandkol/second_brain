@@ -95,7 +95,7 @@ def test_receipt_not_blocked_by_earlier_delivery_failure(tmp_path: Path) -> None
     app = Scenario(tmp_path)
     app.message(HTTP, 1)
     app.message(f"{HTTP}?second")
-    with patch.object(app, "exchange", side_effect=OSError), pytest.raises(OSError):
+    with patch.object(app, "exchange", side_effect=OSError):
         download(app, lambda _: response("<article><h1>Первый</h1>Текст</article>"))
     assert (
         len(
@@ -108,8 +108,11 @@ def test_receipt_not_blocked_by_earlier_delivery_failure(tmp_path: Path) -> None
     )
     assert "Второй" in app.messages[-1].text
     app.now += timedelta(minutes=2)
-    assert not download(app, illustrated)
-    assert "Первый" in app.messages[-1].text
+    from tests.integration.article_site import process
+
+    assert not asyncio.run(process(app))
+    assert "Второй" in app.messages[-1].text
+    assert (tmp_path / "02 Материалы/Статьи/Первый.md").exists()
 
 
 def test_repeat_button_reports_only_current_decision(tmp_path: Path) -> None:
@@ -125,7 +128,7 @@ def test_repeat_button_reports_only_current_decision(tmp_path: Path) -> None:
             return await super().exchange(bot, method, **kwargs)
 
     app = Chat(tmp_path)
-    draft = app.message(f"{HTTP}\nПрочитать завтра")
+    draft = app.message(f"{HTTP}\nМожет, прочитать завтра?")
     app.click(draft, "Сохранить статью и задачу")
     app.click(draft, "Сохранить задачу со ссылкой")
     assert app.status is None

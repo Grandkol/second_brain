@@ -27,6 +27,7 @@ from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forward_content import forwarded_post
 from second_brain.forward_files import attachment, publish_files, receive
 from second_brain.material_actions import forward_actions
+from second_brain.material_card import can_publish
 from second_brain.notes import button
 from second_brain.privacy import privacy_mode, shareable
 from second_brain.source_matches import (
@@ -43,7 +44,7 @@ from second_brain.vault import task_markdown
 
 def register_forward(
     session: TaskSession, message: Message, zone: str, now: datetime
-) -> str | Receipt | None:
+) -> str | Receipt | tuple[UUID, Receipt] | None:
     post = forwarded_post(message)
     key = MessageKey(session.bot_id, session.owner_id, message.message_id)
     reply = (
@@ -120,6 +121,7 @@ def register_forward(
                 db,
                 key,
                 Capture(message.date, post["text"], "note", zone, reply_to=reply),
+                now,
             )
             row = db.execute(
                 """SELECT note_id,receipt,path,partial FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
@@ -133,7 +135,7 @@ def register_forward(
             if not repeat:
                 db.execute(
                     """INSERT INTO article_jobs(note_id,url,scope,accepted,collect_until)
-                    VALUES(%s,%s,'forward',true,%s)""",
+                    VALUES(%s,%s,'forward',false,%s)""",
                     (identifier, post["url"], deadline),
                 )
                 if group:
@@ -161,8 +163,10 @@ def register_forward(
                 "UPDATE telegram_captures SET private=true WHERE note_id=%s",
                 (identifier,),
             )
-        if album or (
-            grouped(db, identifier) if repeat else assign(db, identifier, now)
+        if (
+            album
+            or (repeat and not receipt)
+            or (grouped(db, identifier) if repeat else assign(db, identifier, now))
         ):
             return None
         if not repeat:
@@ -184,7 +188,7 @@ def register_forward(
                 )
                 == 3
             ):
-                return Receipt(
+                return identifier, Receipt(
                     (
                         "🔒 Приватная пересылка принята."
                         if private
@@ -201,6 +205,10 @@ def register_forward(
                         ]
                     ),
                 )
+        if not repeat:
+            return identifier, Receipt(
+                "🔒 Приватная пересылка принята." if private else "Пересылка принята"
+            )
         if private:
             if receipt and path and not partial:
                 return "🔒 Приватная пересылка сохранена."
@@ -336,6 +344,7 @@ def publish_forward(
             + "".join("\n" + item for item in missing)
         )
         with db.transaction():
+            progress.record(target, raw)
             db.execute("DELETE FROM article_images WHERE note_id=%s", (identifier,))
             db.execute(
                 "UPDATE telegram_captures SET pending_text=NULL,answered=true WHERE note_id=%s",
@@ -363,6 +372,8 @@ async def process_forward(
     bot: Bot, db: Connection, vault: Path, identifier: UUID, now: datetime
 ) -> str:
     await receive(bot, db, vault, identifier)
+    if not await asyncio.to_thread(can_publish, db, identifier):
+        return ""
     return await asyncio.to_thread(publish_forward, db, vault, identifier, now)
 
 

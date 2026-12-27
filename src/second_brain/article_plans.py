@@ -39,7 +39,7 @@ from second_brain.privacy import privacy_mode
 from second_brain.series import series_hint
 from second_brain.source_matches import match_receipt
 from second_brain.sources import FORMATS, METADATA_ONLY, identify
-from second_brain.task_batches import Planning, instructions
+from second_brain.task_batches import Planning, instructions, unambiguous
 from second_brain.task_planning import TaskTiming
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import schedule
@@ -382,7 +382,7 @@ def start_plan(
     now: datetime,
 ) -> Plan | UUID | str | Receipt:
     with psycopg.connect(database) as db:
-        resume = register_capture(db, key, payload)
+        resume = register_capture(db, key, payload, now)
         identifier, stored, private = (
             db.execute(
                 "SELECT note_id,article_plan,private FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s",
@@ -405,18 +405,22 @@ def start_plan(
             if stored.get("receipt"):
                 return str(stored["receipt"])
             job = db.execute(
-                "SELECT receipt FROM article_jobs WHERE note_id=%s", (identifier,)
+                "SELECT receipt,path FROM article_jobs WHERE note_id=%s", (identifier,)
             ).fetchone()
             if job:
                 assert isinstance(identifier, UUID)
                 if match := match_receipt(db, vault, identifier):
                     return match
+                if not job[1] and not stored.get("decision"):
+                    return Receipt("")
                 if (
                     job[0]
                     and not private
                     and not allowed(db, vault, identifier, bookmark=True)
                 ):
                     return RESTRICTED
+                if not stored.get("decision"):
+                    return Receipt("")
                 return str(job[0]) if job[0] else identifier
             return "Проверьте результат записи задачи."
         planning = planner(db, key, payload, now)
@@ -459,7 +463,42 @@ def start_plan(
             rows=rows,
             screen="choose" if task and comments and not rows else "review",
         )
-        return store_plan(db, vault, identifier, plan)
+        store_plan(db, vault, identifier, plan)
+        if (
+            url
+            and not rows
+            and not plan.private
+            and not comments
+            and not uncertain
+            and (not task or not entry.warning and unambiguous(text, [entry]))
+        ):
+            return queue_plan(db, vault, identifier, plan, now) or Receipt("")
+        return plan
+
+
+def queue_plan(
+    db: Connection,
+    vault: Path,
+    identifier: UUID,
+    plan: Plan,
+    now: datetime,
+    decision: str = "",
+) -> UUID | None:
+    plan.token = ""
+    db.execute(
+        "UPDATE telegram_captures SET article_plan=%s,article_preview_pending=false WHERE note_id=%s",
+        (Jsonb({**asdict(plan), "decision": decision}), identifier),
+    )
+    db.execute(
+        "INSERT INTO article_jobs(note_id,url,scope) VALUES (%s,%s,%s)",
+        (identifier, plan.url, plan.scope),
+    )
+    if plan.scope in ("text", "images"):
+        db.execute(
+            "UPDATE article_jobs SET grant_token=%s WHERE note_id=%s",
+            (grant(db, vault, identifier), identifier),
+        )
+    return None if assign(db, identifier, now) else identifier
 
 
 def forward_plan(session: TaskSession, source: UUID) -> Plan | str:
@@ -685,26 +724,16 @@ def choose_plan(
         elif action not in ("all", "task"):
             plan.editing = action
             return store_plan(db, vault, identifier, plan)
-        if action == "task":
-            plan.task_id = str(identifier)
-            plan.comment = plan.separate = ""
+        assert isinstance(identifier, UUID)
+        if action != "task":
+            return queue_plan(db, vault, identifier, plan, now, data)
+        plan.task_id = str(identifier)
+        plan.comment = plan.separate = ""
         plan.token = ""
         db.execute(
             "UPDATE telegram_captures SET article_plan=%s WHERE note_id=%s",
             (Jsonb({**asdict(plan), "decision": data}), identifier),
         )
-        assert isinstance(identifier, UUID)
-        if action != "task":
-            db.execute(
-                "INSERT INTO article_jobs(note_id,url,scope) VALUES (%s,%s,%s)",
-                (identifier, plan.url, plan.scope),
-            )
-            if plan.scope in ("text", "images"):
-                db.execute(
-                    "UPDATE article_jobs SET grant_token=%s WHERE note_id=%s",
-                    (grant(db, vault, identifier), identifier),
-                )
-            return None if assign(db, identifier, now) else identifier
     return standalone(database, vault, identifier, now)
 
 

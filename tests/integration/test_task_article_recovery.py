@@ -398,9 +398,7 @@ def test_recovery_allows_other_reminders_and_reports_missed_deadline(
 
     app = Scenario(tmp_path)
     app.message("/task 2026-10-06 в 01:30 звонок", 1)
-    app.click(
-        app.message(f"{URL}\nПрочитать завтра в 01:30"), "Сохранить статью и задачу"
-    )
+    app.message(f"{URL}\nПрочитать завтра в 01:30")
     with stop_after("Тема.md"):
         download(app, illustrated)
     app.restart()

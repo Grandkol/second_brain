@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 import psycopg
@@ -18,6 +18,9 @@ from ruamel.yaml.error import YAMLError
 
 from second_brain.article_access import allowed
 from second_brain.article_paths import ARTICLES, NOTES, TASKS
+
+if TYPE_CHECKING:
+    from second_brain.delivery import MessageKey
 from second_brain.event_choices import event_notices
 from second_brain.notes import note_buttons
 from second_brain.reminders import reconcile
@@ -25,6 +28,7 @@ from second_brain.series import POLICIES, series_hint
 from second_brain.task_actions import action_buttons
 from second_brain.task_versions import Connection, TaskSession, head, remember
 from second_brain.tasks import InvalidTask, Task, frontmatter, read_task
+from second_brain.undo import record_attachment, record_creation
 from second_brain.vault import (
     publication_directory,
     publish_file,
@@ -141,13 +145,37 @@ class Progress:
         )
         self.verified.append(str(path))
 
+    def record(self, path: Path, raw: bytes) -> None:
+        if not self.db.execute(
+            """SELECT 1 FROM telegram_captures WHERE note_id=%s AND progress_id IS NOT NULL
+            AND coalesce(article_plan->>'decision','')='' AND NOT EXISTS
+            (SELECT 1 FROM capture_creations WHERE operation=note_id)""",
+            (self.identifier,),
+        ).fetchone():
+            return
+        record_creation(
+            self.db, self.identifier, self.identifier, "material", path, raw
+        )
+        if self.task:
+            task = self.task[2]
+            record_creation(
+                self.db, self.identifier, task.id, "task", task.path, task.raw
+            )
+        for name, data in self.db.execute(
+            "SELECT path,data FROM article_images WHERE note_id=%s", (self.identifier,)
+        ):
+            media = next(
+                Path(p) for p in self.verified if Path(p).name == Path(name).name
+            )
+            record_attachment(self.db, self.identifier, media, data)
+
     def schedule(self, now: datetime) -> None:
         if self.task:
             bot_id, owner_id, task = self.task
             remember(self.db, (bot_id, owner_id, task.id), task)
             reconcile(self.db, bot_id, owner_id, task, now)
             self.saved.append(
-                f"Задача сохранена · {task.path.name}\n{task.schedule.describe()}{series_hint(task.properties)}"
+                f"Задача сохранена · {task.text[:160]}\n{task.schedule.describe()}{series_hint(task.properties)}"
             )
 
 
@@ -255,10 +283,15 @@ class Receipt(NamedTuple):
     markup: InlineKeyboardMarkup | None = None
     event: tuple[Path, UUID, datetime] | None = None
     standalone_id: UUID | None = None
+    card: "MessageKey | None" = None
 
     async def send(self, bot: Bot, owner_id: int, database: str) -> None:
         disabled = LinkPreviewOptions(is_disabled=True)
-        if self.text:
+        if self.text and self.card:
+            from second_brain.progress import finish
+
+            await finish(bot, database, self.card, self.text, self.markup)
+        elif self.text:
             await bot.send_message(
                 owner_id,
                 self.text,

@@ -8,7 +8,10 @@ from psycopg.types.json import Jsonb
 
 from second_brain.personal_time import PARTS, PersonalClock
 from second_brain.reminder_rules import DEFAULTS, parts, relative_rule
+from second_brain.series import POLICIES
 from second_brain.tasks import DEFAULT_ZONE
+
+MISSED = {"продолжить": "skip", "один": "one", "все": "all", "спросить": None}
 
 
 class Preferences(NamedTuple):
@@ -16,6 +19,7 @@ class Preferences(NamedTuple):
     digest_time: time
     next_week: bool = False
     clock: PersonalClock = PersonalClock()
+    missed_policy: str | None = None
 
 
 def initialize_preferences(db: psycopg.Connection[tuple[object, ...]]) -> None:
@@ -42,7 +46,7 @@ def initialize_preferences(db: psycopg.Connection[tuple[object, ...]]) -> None:
     """)
     db.execute(
         "ALTER TABLE task_preferences ADD COLUMN IF NOT EXISTS next_week boolean NOT NULL DEFAULT false, "
-        "ADD COLUMN IF NOT EXISTS personal_clock jsonb NOT NULL DEFAULT '{}'"
+        "ADD COLUMN IF NOT EXISTS personal_clock jsonb NOT NULL DEFAULT '{}', ADD COLUMN IF NOT EXISTS missed_policy text"
     )
 
 
@@ -55,13 +59,19 @@ def read_preferences(
     message_id: int = 2**63 - 1,
 ) -> Preferences:
     row = db.execute(
-        """SELECT zone,digest_time,next_week,personal_clock FROM task_preferences
+        """SELECT zone,digest_time,next_week,personal_clock,missed_policy FROM task_preferences
         WHERE bot_id=%s AND owner_id=%s AND (sent,message_id)<=(coalesce(%s,'infinity'::timestamptz),%s)
         ORDER BY sent DESC,message_id DESC LIMIT 1""",
         (bot_id, owner_id, at, message_id),
     ).fetchone()
     return (
-        Preferences(str(row[0]), row[1], bool(row[2]), PersonalClock(**row[3]))
+        Preferences(
+            str(row[0]),
+            row[1],
+            bool(row[2]),
+            PersonalClock(**row[3]),
+            str(row[4]) if row[4] else None,
+        )
         if row and isinstance(row[1], time) and isinstance(row[3], dict)
         else Preferences(zone, time(10))
     )
@@ -105,9 +115,13 @@ def settings(
             )
         if len(fields) > 1:
             current = read_preferences(db, bot_id, owner_id, zone, sent, message_id)
-            name, moment, next_week, clock = current
+            name, moment, next_week, clock, missed = current
             part = " ".join(fields[1:-1]).lower().replace("днем", "днём")
-            if fields[1:] in (["неделя"], ["вторая"]):
+            if fields[1] == "пропуски":
+                if len(fields) != 3 or fields[2] not in MISSED:
+                    return "Для новых серий · /settings пропуски " + " | ".join(MISSED)
+                missed = MISSED[fields[2]]
+            elif fields[1:] in (["неделя"], ["вторая"]):
                 next_week = fields[1] == "неделя"
             elif part in PARTS or part == "часы":
                 try:
@@ -128,8 +142,8 @@ def settings(
                 except (ValueError, ZoneInfoNotFoundError, OSError):
                     return f"Проверьте время и имя часового пояса. {hint}"
             db.execute(
-                """INSERT INTO task_preferences(bot_id,owner_id,message_id,sent,zone,digest_time,next_week,personal_clock)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                """INSERT INTO task_preferences(bot_id,owner_id,message_id,sent,zone,digest_time,next_week,personal_clock,missed_policy)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                 (
                     bot_id,
                     owner_id,
@@ -139,12 +153,13 @@ def settings(
                     moment,
                     next_week,
                     Jsonb(clock._asdict()),
+                    missed,
                 ),
             )
         current = read_preferences(db, bot_id, owner_id, zone)
     label = "Москва" if current.zone == DEFAULT_ZONE else current.zone
     rule = "на следующей календарной неделе" if current.next_week else "вторая по счёту"
-    return f"Ежедневная сводка\n\n{current.digest_time:%H:%M} {label}\n\n{hint}\nСменить пояс · /settings ЧЧ:ММ пояс\nНастроить напоминания · /settings напоминания\nОригиналы голоса · /settings голос\n\n«В следующую пятницу» · {rule}\n/settings неделя — на следующей неделе\n/settings вторая — через неделю после ближайшей\n\n{current.clock.describe()}"
+    return f"Ежедневная сводка\n\n{current.digest_time:%H:%M} {label}\n\n{hint}\nСменить пояс · /settings ЧЧ:ММ пояс\nНастроить напоминания · /settings напоминания\nОригиналы голоса · /settings голос\n\n«В следующую пятницу» · {rule}\n/settings неделя — на следующей неделе\n/settings вторая — через неделю после ближайшей\n\nДля новых серий · {POLICIES.get(current.missed_policy or '', 'Спрашивать')}\n/settings пропуски {' | '.join(MISSED)}\n\n{current.clock.describe()}"
 
 
 def reminder_preferences(

@@ -293,10 +293,9 @@ def test_deadline_forms(
         return
 
     assert "Крайний срок" not in card.text
-    for number, body in enumerate(expected, 1):
-        assert f"{number}. {body}\nЗадача без срока и напоминаний" in card.text
-    assert not list(tmp_path.rglob("*.md"))
-    app.click(card, "Создать все")
+    for body in expected:
+        assert f"{body}\nЗадача без срока и напоминаний" in card.text
+    assert "Отменить всё" in visible(card)
     files = task_files(tmp_path)
     assert set(files) == set(expected)
     assert len({fields["id"] for fields in files.values()}) == 2

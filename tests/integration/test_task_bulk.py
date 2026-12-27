@@ -163,7 +163,7 @@ def test_post_album_repository_and_video_report(tmp_path: Path) -> None:
     fast = Recognizer()
     app = Scenario(server, fast=fast)
     app.sent = app.now = app.now.replace(hour=18, minute=0)
-    app.click(app.message(REPO, 1), "Сохранить репозиторий")
+    app.message(REPO, 1)
     download(
         app,
         lambda _: response(
@@ -550,14 +550,14 @@ def test_repository_plan_confirmed_during_capture_counts_one_update(
         )
 
     app = Scenario(tmp_path)
-    app.click(app.message(REPO, 1), "Сохранить репозиторий")
+    app.message(REPO, 1)
     assert len(download(app, lambda _: repository("Guide"))) == 1
     (source,) = tmp_path.rglob("*.md")
     initial = read(source)
-    plan = app.message(REPO, 3)
+    plan = app.message(REPO + "\nПрочитать завтра в 12:00 или 16:00", 3)
     app.click(menu(app), "Начать сбор")
     active = app.messages[-1]
-    app.click(plan, "Сохранить репозиторий")
+    app.click(plan, "Сохранить только репозиторий")
     with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=AssertionError):
         assert asyncio.run(process(app))
     app.click(app.messages[-1], "Проверить обновление")

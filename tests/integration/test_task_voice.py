@@ -48,7 +48,7 @@ def test_owner_voice_and_text_have_same_schedule(tmp_path: Path) -> None:
         speak(app)
         app.restart()
         download.assert_awaited_once()
-    assert phrase in app.messages[-2].text
+    assert "Принял голосовое" in app.messages[-2].text
     files = list(vault.rglob("*.md"))
     assert len(files) == 2 and not list(vault.rglob("*.ogg"))
     for path in files:
@@ -99,7 +99,7 @@ def test_private_spoken_plan_can_be_cancelled_edited_and_confirmed(
     vault = tmp_path / "server"
     vault.mkdir()
     spool = tmp_path / "spool"
-    phrase = "Завтра в десять позвонить, в четырнадцать забрать заказ, вечером купить продукты."
+    phrase = "Завтра в десять позвонить, в четырнадцать забрать заказ, вечером купить продукты или хлеб."
     fast = Recognizer()
     app = Scenario(vault, speech=Speech(spool, lambda audio: phrase), fast=fast)
     app.message("/settings голос всегда", 1)
@@ -111,9 +111,9 @@ def test_private_spoken_plan_can_be_cancelled_edited_and_confirmed(
         app.click(first, "Отмена")
         assert not list(spool.iterdir()) and not list(vault.rglob("*.ogg"))
         speak(app, 4)
-        assert phrase in app.messages[-2].text
+        assert "Принял голосовое" in app.messages[-2].text
         app.click(app.messages[-1], "Изменить 2")
-        answer(app, "в 15 забрать посылку", 100 + len(app.messages))
+        answer(app, "в 15 забрать посылку", app.ids[id(app.messages[-1])])
         preview = app.messages[-1]
         assert "15:00" in preview.text and not list(vault.rglob("*.md"))
         app.restart()
@@ -262,7 +262,7 @@ def test_control_signal_arrives_during_recognition_and_bad_hour_needs_correction
     ):
         asyncio.run(concurrent())
     assert "Такого времени нет" in app.messages[-1].text
-    answer(app, "в 15", 100 + len(app.messages))
+    answer(app, "в 15", app.ids[id(app.messages[-1])])
     assert "06.10.2026 15:00" in app.messages[-1].text
 
 
@@ -318,11 +318,9 @@ def test_confirmed_plan_retries_original_without_following_symlinks(
     app = Scenario(vault, speech=Speech(spool, lambda audio: phrase))
     app.message("/settings голос всегда", 1)
     with patch.object(Bot, "download", return_value=BytesIO(AUDIO)) as download:
-        speak(app)
-        preview = app.messages[-1]
         blocked = vault / "Голос"
         blocked.symlink_to(outside, target_is_directory=True)
-        app.click(preview, "Создать все")
+        speak(app)
         warning = app.messages[-1]
         assert "24" in warning.text and not list(outside.iterdir())
         blocked.unlink()
@@ -343,5 +341,5 @@ def test_spoken_minutes_require_confirmation_instead_of_rounding(
     with patch.object(Bot, "download", return_value=BytesIO(AUDIO)):
         speak(app)
     assert "Уточните" in app.messages[-1].text and not list(vault.rglob("*.md"))
-    answer(app, "10:30", 100 + len(app.messages))
+    answer(app, "10:30", app.ids[id(app.messages[-1])])
     assert app.read()["due"] == "2026-10-06T10:30" and app.read()["body"] == phrase

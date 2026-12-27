@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import psycopg
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import LinkPreviewOptions
+from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
 from second_brain.article_access import allowed, grant
 from second_brain.article_content import Article, escape
@@ -32,6 +32,7 @@ from second_brain.bulk import assign, grouped, routine_success
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forwards import forward_controls, process_forward
 from second_brain.link_collections import result as collection_result
+from second_brain.material_card import can_publish, material_button, material_card
 from second_brain.source_matches import find_match, link_plan, match_receipt
 from second_brain.source_revisions import process_revision
 from second_brain.sources import extract_source, request_url
@@ -55,7 +56,8 @@ def register_article(
     now: datetime,
 ) -> tuple[UUID, str | Receipt | None] | UUID | None:
     with psycopg.connect(database) as db:
-        if not register_capture(db, key, payload):
+        repeat = register_capture(db, key, payload, now)
+        if not repeat:
             (identifier,) = (
                 db.execute(
                     "SELECT note_id FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s",
@@ -84,7 +86,7 @@ def register_article(
             return None
         identifier, receipt, private = row
         assert isinstance(identifier, UUID)
-        if grouped(db, identifier):
+        if grouped(db, identifier) or (repeat and not receipt):
             return identifier
         if match := match_receipt(db, vault, identifier):
             return identifier, match
@@ -97,12 +99,16 @@ def register_article(
         return identifier, receipt
 
 
-def acknowledge(database: str, identifier: UUID) -> None:
+def acknowledge(database: str, identifier: UUID, card: int) -> None:
     with psycopg.connect(database) as db:
-        db.execute(
+        if db.execute(
             "UPDATE article_jobs SET accepted=true WHERE note_id=%s AND NOT accepted",
             (identifier,),
-        )
+        ).rowcount:
+            db.execute(
+                "UPDATE telegram_captures SET progress_id=%s WHERE note_id=%s",
+                (card, identifier),
+            )
 
 
 async def accept(
@@ -111,16 +117,29 @@ async def accept(
     database: str,
     identifier: UUID,
     receipt: str | Receipt | None,
+    *,
+    forward: Receipt | None = None,
 ) -> None:
     if isinstance(receipt, Receipt):
         await receipt.send(bot, owner_id, database)
         return
-    await bot.send_message(
-        owner_id,
-        receipt or ACCEPTED,
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
-    await asyncio.to_thread(acknowledge, database, identifier)
+    markup = forward.markup if forward else None
+    if not receipt:
+        markup = markup or InlineKeyboardMarkup(inline_keyboard=[])
+        markup.inline_keyboard.append(
+            [material_button("Отменить", "abort", identifier)]
+        )
+    try:
+        sent = await bot.send_message(
+            owner_id,
+            receipt or (forward.text if forward else ACCEPTED),
+            reply_markup=markup,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except (OSError, TelegramAPIError):
+        await asyncio.to_thread(acknowledge, database, identifier, 0)
+        return
+    await asyncio.to_thread(acknowledge, database, identifier, sent.message_id)
 
 
 class Job(NamedTuple):
@@ -221,10 +240,14 @@ async def process_article(
             receipt = await asyncio.to_thread(find_match, db, vault, job.identifier)
         if not receipt and job.scope == "forward":
             receipt = await process_forward(bot, db, vault, job.identifier, clock())
+            if not receipt:
+                return True
         if not receipt:
             if not job.content:
                 redirects: list[str] = []
                 article, reason = await download(db, vault, job, redirects=redirects)
+                if not await asyncio.to_thread(can_publish, db, job.identifier):
+                    return True
                 job = await asyncio.to_thread(
                     prepare,
                     db,
@@ -285,6 +308,10 @@ async def process_article(
                     and await asyncio.to_thread(routine_success, db, job.identifier)
                 ):
                     result = result._replace(text="")
+                elif not job.previous and not job.collection_id and not grouped_job:
+                    result = await asyncio.to_thread(
+                        material_card, db, job.identifier, result
+                    )
                 await result.send(bot, owner_id, database)
         except (TelegramAPIError, OSError) as exc:
             await asyncio.to_thread(
@@ -356,6 +383,11 @@ async def download(
         return None, "Вы выбрали сохранение ссылки без загрузки."
 
     def permitted() -> bool:
+        if not db.execute(
+            "SELECT 1 FROM article_jobs WHERE note_id=%s AND NOT notified",
+            (job.identifier,),
+        ).fetchone():
+            return False
         if job.previous and job.path:
             try:
                 path = Path(job.path)
@@ -559,6 +591,8 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
             publish_results(progress, path, raw)
         with db.transaction():
             progress.schedule(now)
+            if not job.previous:
+                progress.record(path, raw)
             receipt = "\n".join(progress.saved)
             db.execute("DELETE FROM article_images WHERE note_id=%s", (job.identifier,))
             if fields["type"] == "bookmark" and fields["reason"] != BLOCKED:

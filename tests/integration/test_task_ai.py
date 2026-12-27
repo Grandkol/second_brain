@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from threading import Barrier, Event
@@ -29,7 +30,7 @@ class Wire:
     ) -> tuple[int, dict[str, Any]]:
         assert url == "https://api.openai.com/v1/responses"
         assert body["store"] is False and "tools" not in body
-        assert 0 < timeout <= 1
+        assert 0 < timeout <= 30
         self.bodies.append(body)
         return completed({"kind": "task", "when": "завтра вечером"})
 
@@ -51,7 +52,7 @@ def test_checked_proposal_and_payment(tmp_path: Path) -> None:
     assert "07.10.2026 21:00" in question.text
     (body,) = wire.bodies
     assert body["model"] == "quick"
-    payload = json.loads(body["input"])
+    payload = json.loads(body["input"][1]["content"])
     assert payload["text"] == PHRASE and payload["zone"] == "Europe/Moscow"
     assert set(payload) == {"text", "zone", "created", "clock", "next_week"}
     app.restart()
@@ -195,8 +196,9 @@ def test_late_retry_is_charged_but_local_choice_wins(tmp_path: Path) -> None:
     ) -> tuple[int, dict[str, Any]]:
         windows.append(timeout)
         if len(windows) == 1:
-            sleep(0.25)
+            app.now += timedelta(seconds=29.5)
             return 429, {"error": {"code": "rate_limit_exceeded"}}
+        app.now += timedelta(seconds=0.5)
         release.wait(3)
         finished.set()
         return completed({"kind": "task", "when": "завтра вечером"})
@@ -222,6 +224,7 @@ def test_late_retry_is_charged_but_local_choice_wins(tmp_path: Path) -> None:
             break
         sleep(0.01)
     assert "Резерв $0,00" in app.messages[-1].text
+    assert "Освобождено $0,04" in app.messages[-1].text
     app.restart()
     assert "due" not in app.read()
 
@@ -271,6 +274,7 @@ def test_unknown_payment_key_and_malformed_reply_are_distinct(
     app.message(PHRASE, 4)
     budget = app.message("/budget").text
     assert "Резерв $0,04" in budget and "Потрачено $0,04" in budget
+    assert "На сверке $0,04" in budget
     app.click(app.message("/ai"), "Отключить AI")
     app.click(app.messages[-1], "Включить AI")
     assert account(app).enabled()
@@ -532,7 +536,7 @@ def test_revocation_hides_cached_and_inflight_answers(tmp_path: Path) -> None:
     def exchange(
         url: str, headers: dict[str, str], body: dict[str, Any], timeout: float
     ) -> tuple[int, dict[str, Any]]:
-        calls.append(body["input"])
+        calls.append(body["input"][1]["content"])
         if len(calls) > 1:
             (tmp_path / ".private").touch()
         return completed({"kind": "task", "when": "завтра вечером"})

@@ -17,7 +17,7 @@ from tests.test_capture import incoming
 
 pytestmark = pytest.mark.usefixtures("database")
 
-PLAN = "Завтра в 10 позвонить, в 14 забрать заказ, вечером купить продукты"
+PLAN = "Завтра в 10 позвонить, в 14 забрать заказ, вечером купить продукты или хлеб"
 
 
 def respond(app: Scenario, prompt: int, number: int = 4) -> None:
@@ -306,7 +306,7 @@ def test_first_part_of_long_voice_edit_prompt_keeps_the_same_draft(
     vault = tmp_path / "server"
     vault.mkdir()
     app = Scenario(vault, speech=Speech(tmp_path / "spool", lambda _: "В 15-0-0."))
-    preview = app.message("Купить хлеб, завтра в 14 забрать " + "т" * 3800)
+    preview = app.message("Купить хлеб или булочки, завтра в 14 забрать " + "т" * 3800)
     first = len(app.messages)
     app.click(preview, "Изменить 2")
     assert len(app.messages) > first + 1 and "Строка 2" in app.messages[first].text
@@ -399,3 +399,33 @@ def test_private_source_at_voice_edit_stays_protected_on_retry(tmp_path: Path) -
     tasks = [p.read_text() for p in vault.rglob("*.md") if p != source]
     assert len(tasks) == 3 and all("private: true" in t for t in tasks)
     assert not fast.calls
+
+
+def test_cancel_reply_during_transcript_edit(tmp_path: Path) -> None:
+    import asyncio
+
+    from aiogram.methods import EditMessageText
+
+    vault = tmp_path / "server"
+    vault.mkdir()
+    app = Scenario(vault, speech=Speech(tmp_path / "spool", lambda _: "В 15-00."))
+    owner = Scenario(vault)
+    question = app.message("Завтра в 25 проверить макет, забрать холст")
+    exchange = app.exchange
+
+    async def cancel(bot: Bot, method: object, **kwargs: object) -> object:
+        result = await exchange(bot, method, **kwargs)
+        if isinstance(method, EditMessageText):
+            owner.ids.update(app.ids)
+            await asyncio.to_thread(owner.click, app.messages[1], "Отменить")
+            assert "отменена" in owner.messages[-1].text
+        return result
+
+    with (
+        patch.object(app, "exchange", side_effect=cancel),
+        patch.object(Bot, "download", return_value=BytesIO(AUDIO)),
+    ):
+        respond(app, app.ids[id(question)])
+    app.restart()
+    assert not list(vault.rglob("*.md"))
+    assert not app.tick("2026-10-06T15:00+03:00")

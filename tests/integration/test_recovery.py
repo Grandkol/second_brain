@@ -8,6 +8,7 @@ import psycopg
 import pytest
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import GetMe, GetUpdates, SendMessage
 from aiogram.types import Update, User
 
@@ -38,7 +39,7 @@ class Telegram:
         self.env = bot_environment(vault)
         self.env["TEST_DATABASE_URL"] = DATABASE + " dbname=recovery"
         self.env["TELEGRAM_BOT_TOKEN"] = f"{bot_id}:secret-marker"
-        self.on_send: Callable[[], None] | None = None
+        self.on_send: Callable[[SendMessage], None] | None = None
         self.on_get_me: Callable[[], None] | None = None
         self.on_receive: Callable[[], None] | None = None
         self.replies: list[str] = []
@@ -64,7 +65,7 @@ class Telegram:
             assert method.chat_id == int(self.env["TELEGRAM_OWNER_ID"])
             assert "secret-marker" not in method.text
             if self.on_send:
-                self.on_send()
+                self.on_send(method)
             self.replies.append(method.text)
             return True
 
@@ -222,10 +223,10 @@ def test_restart_retries_lost_answer_without_recreating_note(
 ) -> None:
     telegram = Telegram(tmp_path, 200006)
 
-    def lose_answer() -> None:
-        raise OSError("secret-marker")
+    def reject_answer(method: SendMessage) -> None:
+        raise TelegramBadRequest(method=method, message="secret-marker")
 
-    telegram.on_send = lose_answer
+    telegram.on_send = reject_answer
     telegram.run(incoming())
     assert not telegram.replies
     assert "secret-marker" not in caplog.text

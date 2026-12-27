@@ -176,15 +176,18 @@ def voice_prompt(
         return VoicePrompt(None, row[0]) if row else None
 
 
-def can_display(database: str, identifier: UUID, now: datetime) -> bool:
+def can_display(
+    database: str, identifier: UUID, now: datetime, *, claim_reply: bool = False
+) -> bool:
     with psycopg.connect(database) as db:
         return bool(
             db.execute(
-                """SELECT 1 FROM telegram_captures c JOIN capture_privacy p
-            ON c.bot_id=p.bot_id AND c.chat_id=p.owner_id WHERE c.note_id=%s AND c.voice_file IS NOT NULL
+                """UPDATE telegram_captures c SET progress_id=CASE WHEN %s THEN NULL ELSE progress_id END
+            FROM capture_privacy p
+            WHERE c.bot_id=p.bot_id AND c.chat_id=p.owner_id AND c.note_id=%s AND c.voice_file IS NOT NULL
             AND coalesce(c.voice_mode,c.private)=p.enabled AND c.pending_text=''
-            AND (c.voice_failed_at IS NULL OR c.voice_failed_at + interval '24 hours' > %s)""",
-                (identifier, now),
+            AND (c.voice_failed_at IS NULL OR c.voice_failed_at + interval '24 hours' > %s) RETURNING 1""",
+                (claim_reply, identifier, now),
             ).fetchone()
         )
 
@@ -266,7 +269,7 @@ async def retry_prompt(bot: Bot, database: str, owner_id: int, token: UUID) -> N
     button = InlineKeyboardButton(text="Повторить", callback_data=f"voice:{token.hex}")
     await bot.send_message(
         owner_id,
-        "Не удалось обработать голосовое сообщение. Можно повторить без новой диктовки в течение 24 часов с первого сбоя. Если вы уточняете задачу, ответьте на исходный вопрос бота текстом.",
+        "Не удалось обработать голосовое сообщение. Можно повторить без новой диктовки в течение 24 часов с первого сбоя. Если меняли режим приватности, вернитесь к исходному. Для уточнения задачи можно ответить на исходный вопрос бота текстом.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
     )
 

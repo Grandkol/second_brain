@@ -119,7 +119,7 @@ async def download_file(
 def can_receive(db: Connection, vault: Path, identifier: UUID) -> bool:
     row = db.execute(
         """SELECT private,previous,bot_id,chat_id FROM telegram_captures
-        JOIN article_jobs USING(note_id) WHERE note_id=%s""",
+        JOIN article_jobs USING(note_id) WHERE note_id=%s AND (path IS NOT NULL OR NOT notified)""",
         (identifier,),
     ).fetchone()
     if not row:

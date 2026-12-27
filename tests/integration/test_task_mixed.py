@@ -14,6 +14,7 @@ from second_brain.ai import Model, Provider
 from second_brain.voice import Speech
 from tests.integration.ai_stub import completed
 from tests.integration.scenario import Scenario, visible
+from tests.integration.test_task_batches import registered_plan
 from tests.integration.test_task_natural_dates import december
 from tests.integration.test_task_personal_time import answer
 from tests.integration.test_task_privacy import reply
@@ -37,7 +38,7 @@ def documents(vault: Path) -> dict[str, Any]:
 
 def test_confirm_mixed_plan_after_edit_and_interrupted_write(tmp_path: Path) -> None:
     app = december(tmp_path)
-    draft = app.message(MIXED)
+    draft = registered_plan(app, MIXED)
     assert MIXED in draft.text and "Заметка" in draft.text
     assert "20.12.2026" in draft.text and "21.12.2026" in draft.text
     assert "Связь" in draft.text and not documents(tmp_path)
@@ -87,7 +88,7 @@ def test_confirm_mixed_plan_after_edit_and_interrupted_write(tmp_path: Path) -> 
 @pytest.mark.parametrize("selection", ["notes", "tasks", "remove", "cancel"])
 def test_subset_recomputes_links(tmp_path: Path, selection: str) -> None:
     app = december(tmp_path)
-    draft = app.message(MIXED)
+    draft = registered_plan(app, MIXED)
     assert "Только задачи" in visible(draft) and "Только заметки" in visible(draft)
     if selection == "cancel":
         app.click(draft, "Отмена")
@@ -148,21 +149,30 @@ def test_model_can_only_reference_local_actions(tmp_path: Path, valid: bool) -> 
     app = Scenario(tmp_path, provider=wire.provider("Fast"))
     phrase = "Проверка поиска провалилась. Завтра проверить 3 примера, в пятницу обсудить итоги"
     draft = app.message(phrase)
-    assert len(wire.bodies) == 1 and "3 примера" in wire.bodies[0]["input"]
-    assert ("Предложение AI" if valid else "Неверный формат") in draft.text
+    assert (
+        len(wire.bodies) == 1 and "3 примера" in wire.bodies[0]["input"][1]["content"]
+    )
     assert "Убрать" not in draft.text and "16:00" not in draft.text
-    assert "06.10.2026" in draft.text and not documents(tmp_path)
+    assert "06.10.2026" in draft.text
+    if valid:
+        assert len(documents(tmp_path)) == 3 and "Отменить всё" in visible(draft)
+    else:
+        assert "Неверный формат" in draft.text and not documents(tmp_path)
+        app.click(draft, "Отмена")
+        app.click(draft, "Создать всё")
+    saved = documents(tmp_path)
     app.restart()
     app.message(phrase)
-    app.click(draft, "Отмена")
-    app.click(draft, "Создать всё")
-    assert not documents(tmp_path)
+    assert documents(tmp_path) == saved
     assert "$14,97" in app.message("/budget", 4).text and len(wire.bodies) == 1
     app.message("/save_private", 5)
     closed = app.message(phrase, 6)
     assert "🔒" in closed.text and len(wire.bodies) == 1
     app.click(closed, "Сохранить оригинал")
-    assert app.read()["body"] == phrase and app.read()["private"]
+    assert (
+        documents(tmp_path)[phrase]["private"]
+        and len(documents(tmp_path)) == len(saved) + 1
+    )
 
 
 @pytest.mark.parametrize("keep", [True, False])
@@ -190,18 +200,17 @@ def test_speech_compares_negation_and_protects_private_reply(
         assert original in draft.text and changed in draft.text
         assert not documents(vault) and not list(vault.rglob("*.ogg"))
         if keep:
-            app.click(draft, "Оставить оригинал")
+            app.click(draft, "Оставить исходное")
         else:
-            app.click(draft, "Исправить текст")
-            prompt = 100 + len(app.messages)
+            app.click(draft, "Исправить")
+            prompt = app.ids[id(app.messages[-1])]
             app.message("/save_private", 4)
             app.restart()
             respond(app, prompt, 5)
             updated = app.messages[-1]
             assert "🔒" in updated.text and changed not in updated.text
-            app.click(draft, "Оставить оригинал")
-            assert not documents(vault)
-            app.click(updated, "Создать всё")
+            app.click(draft, "Оставить исходное")
+            assert "✅" in updated.text
     record = app.read()
     assert record["original_message"] == original and record["body"] == (
         original if keep else correction
@@ -211,8 +220,10 @@ def test_speech_compares_negation_and_protects_private_reply(
     (audio,) = vault.rglob("*.ogg")
     assert audio.read_bytes() == AUDIO
     (request,) = wire.bodies
-    assert original in request["input"] and correction not in str(request)
+    assert original in request["input"][1]["content"] and correction not in str(request)
     assert AUDIO.decode() not in str(request) and "voice-file" not in str(request)
+    budget = app.message("/budget", 6).text
+    assert "Резерв $0,00" in budget and "Остаток $14,97" in budget
 
 
 def test_explicit_note_actions_keep_owner_text_and_check_version(
@@ -248,7 +259,7 @@ def test_explicit_note_actions_keep_owner_text_and_check_version(
     app.click(developed, "Сохранить правку")
     assert path.read_text() == revised and "Сравните" not in app.messages[-1].text
     assert [r["model"] for r in wire.bodies] == ["Standard", "Advanced"]
-    assert "Вопросы" not in wire.bodies[1]["input"]
+    assert "Вопросы" not in wire.bodies[1]["input"][1]["content"]
 
 
 def test_private_mode_invalidates_saved_ai_action_even_after_exit(
@@ -274,13 +285,12 @@ def test_private_mode_invalidates_saved_ai_action_even_after_exit(
 def test_reply_rechecks_each_published_plan_item(tmp_path: Path) -> None:
     wire = ProviderCapture({"note": 1, "tasks": [2]})
     app = Scenario(tmp_path, provider=wire.provider("Fast"))
-    draft = app.message(IDEA + " Завтра проверить документы")
-    app.click(draft, "Создать всё")
-    reply(app, "Выборка мала. Завтра проверить 5 примеров", 3, 2)
-    assert len(wire.bodies) == 1 and "Выборка" in wire.bodies[0]["input"]
-    task = next(
+    app.message(IDEA + " Завтра проверить документы")
+    (task,) = (
         path for path in tmp_path.rglob("*.md") if "type: task" in path.read_text()
     )
+    reply(app, "Выборка мала. Завтра проверить 5 примеров", 3, 2)
+    assert len(wire.bodies) == 1 and "Выборка" in wire.bodies[0]["input"][1]["content"]
     closed = tmp_path / "Закрыто"
     closed.mkdir()
     (closed / ".private").touch()
@@ -425,7 +435,7 @@ def test_mixed_voice_retains_only_selected_original(
 ) -> None:
     vault = tmp_path / "server"
     vault.mkdir()
-    original = IDEA + " Завтра в 15 проверить примеры"
+    original = IDEA + " Завтра в 15 проверить примеры или решения"
     app = Scenario(vault, speech=Speech(tmp_path / "speech", lambda _: original))
     with patch.object(Bot, "download", return_value=BytesIO(AUDIO)):
         speak(app)
@@ -439,6 +449,7 @@ def test_mixed_voice_retains_only_selected_original(
         (audio,) = vault.rglob("*.ogg")
         assert audio.read_bytes() == AUDIO
         assert f"{IDEA}\n\n![[{audio.relative_to(vault)}]]" in files
+        app.click(app.messages[-1], "Подробнее")
         app.click(app.messages[-1], "Открыть заметку")
         assert IDEA in app.messages[-1].text
     else:
@@ -456,7 +467,10 @@ def test_misspelled_date_stays_with_action_across_sentence_break(
     assert "06.10.2026" in prompt.text and "Только задачи" not in visible(prompt)
     assert not documents(tmp_path)
     (request,) = wire.bodies
-    assert "Завтрраа" in request["input"] and "Позвонить" in request["input"]
+    assert (
+        "Завтрраа" in request["input"][1]["content"]
+        and "Позвонить" in request["input"][1]["content"]
+    )
     app.click(prompt, "Без срока")
     assert app.read()["body"] == phrase and app.read()["type"] == "task"
 
@@ -568,12 +582,14 @@ def test_polling_accepts_revocation_during_transcription(
         patch.object(Bot, "download", return_value=BytesIO(AUDIO)),
     ):
         asyncio.run(simulate())
-    assert "Приватный режим включён" in app.messages[0].text
+    if entry != "retry":
+        assert "Принял голосовое" in app.messages[0].text
+    assert "Приватный режим включён" in app.messages[-2].text
     assert not wire.bodies and all(phrase not in msg.text for msg in app.messages)
     retry = app.messages[-1]
     app.message("/private_off", 4)
     app.restart()
     app.click(retry, "Повторить")
     assert not wire.bodies and "🔒" in app.messages[-1].text
-    app.click(app.messages[-1], "Оставить оригинал")
+    app.click(app.messages[-1], "Оставить исходное")
     assert app.read()["private"] and app.read()["body"] == phrase

@@ -366,9 +366,7 @@ def test_colliding_titles_keep_each_task_link_unambiguous(tmp_path: Path) -> Non
     urls = set()
     for number, title in enumerate(("Опыт", "Опыт", "ОПЫТ", "Опыт:*?|#"), 1):
         url = f"http://example.test/article/{number}"
-        app.click(
-            app.message(f"{url}\nПрочитать завтра", number), "Сохранить статью и задачу"
-        )
+        app.message(f"{url}\nПрочитать завтра", number)
         page = response(f"<article><h1>{title}</h1><p>Образец {number}</p></article>")
 
         def serve(request: str, data: bytes = page) -> bytes:
