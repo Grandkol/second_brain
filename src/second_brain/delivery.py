@@ -113,6 +113,20 @@ def initialize(database: str) -> None:
             )
         """)
         db.execute("""
+            CREATE TABLE IF NOT EXISTS source_revisions (
+                token uuid PRIMARY KEY, note_id uuid NOT NULL REFERENCES article_jobs(note_id),
+                matched uuid REFERENCES source_matches(note_id), permission uuid NOT NULL,
+                state text NOT NULL, scope text NOT NULL, expected text NOT NULL,
+                candidate text, receipt text, evidence text, updated text, source_path text, snapshot text, request_id uuid UNIQUE
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS revision_files (
+                token uuid REFERENCES source_revisions(token) ON UPDATE CASCADE, path text NOT NULL,
+                data bytea NOT NULL, PRIMARY KEY(token,path)
+            )
+        """)
+        db.execute("""
             CREATE TABLE IF NOT EXISTS article_images (
                 note_id uuid REFERENCES article_jobs(note_id),
                 path text NOT NULL,
@@ -150,6 +164,9 @@ def initialize(database: str) -> None:
                 PRIMARY KEY (note_id,message_id)
             )
         """)
+        db.execute("""ALTER TABLE forward_additions
+                    ADD COLUMN IF NOT EXISTS token uuid UNIQUE,
+                    ADD COLUMN IF NOT EXISTS expected text""")
         db.execute("""
             CREATE TABLE IF NOT EXISTS material_actions (
                 token uuid PRIMARY KEY, note_id uuid REFERENCES article_jobs(note_id),

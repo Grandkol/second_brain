@@ -75,6 +75,12 @@ def forward_fingerprints(db: Connection, identifier: UUID) -> dict[str, object]:
             digest or "" for _, attachment, digest in rows if attachment
         ],
         "publication_ids": [key for post, _, _ in rows if (key := post_key(post))],
+        "source_files": dict(
+            db.execute(
+                "SELECT path,digest FROM forward_parts WHERE note_id=%s AND path IS NOT NULL",
+                (identifier,),
+            ).fetchall()
+        ),
     }
 
 
@@ -236,7 +242,7 @@ def match_receipt(db: Connection, vault: Path, identifier: UUID) -> Receipt | No
     note = candidate(db, session, target)
     if not note:
         return CLOSED
-    if state in ("matched", "linking"):
+    if state in ("matched", "linking", "updated"):
         return Receipt(receipt or "Привязка принята.")
     if version != note.version:
         return CLOSED
@@ -247,6 +253,8 @@ def match_receipt(db: Connection, vault: Path, identifier: UUID) -> Receipt | No
         "task": "Создать задачу",
         "copy": "Сохранить отдельную копию",
     }
+    if fields.get("url") and not note.forwarded:
+        actions["check"] = "Проверить обновление"
     details = ""
     if plan and (plan.get("comment") or plan.get("task")):
         details = f"\n\nПривязать к «{note.path.name}»?"
@@ -266,7 +274,9 @@ def match_receipt(db: Connection, vault: Path, identifier: UUID) -> Receipt | No
     )
 
 
-def choose_match(session: TaskSession, data: str, now: datetime, zone: str) -> Receipt:
+def choose_match(
+    session: TaskSession, data: str, now: datetime, zone: str, query_id: str
+) -> Receipt:
     _, token, action = data.split(":")
     with psycopg.connect(session.database) as db:
         row = db.execute(
@@ -317,6 +327,10 @@ def choose_match(session: TaskSession, data: str, now: datetime, zone: str) -> R
         note = candidate(db, session, target)
         if not note or note.version != version:
             return CLOSED
+        if action == "check":
+            from second_brain.source_revisions import request_check
+
+            return request_check(db, session, note, query_id, identifier)
         if action in ("copy", "link"):
             state = "copy" if action == "copy" else "linking"
             db.execute(
@@ -354,7 +368,11 @@ def choose_match(session: TaskSession, data: str, now: datetime, zone: str) -> R
 
 def finish_match(db: Connection, identifier: UUID, receipt: str) -> None:
     db.execute(
-        "UPDATE source_matches SET state='matched' WHERE note_id=%s", (identifier,)
+        """UPDATE source_matches SET state=CASE WHEN EXISTS(
+            SELECT 1 FROM source_revisions r WHERE r.matched=source_matches.note_id
+            AND r.state='done' AND r.updated IS NOT NULL) THEN 'updated' ELSE 'matched' END
+            WHERE note_id=%s""",
+        (identifier,),
     )
     db.execute("DELETE FROM article_images WHERE note_id=%s", (identifier,))
     db.execute(

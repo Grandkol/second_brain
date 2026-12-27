@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
@@ -31,6 +32,7 @@ from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forwards import forward_controls, process_forward, visible_receipt
 from second_brain.link_collections import result as collection_result
 from second_brain.source_matches import find_match, link_plan, match_receipt
+from second_brain.source_revisions import process_revision
 from second_brain.sources import extract_source, request_url
 from second_brain.task_versions import Connection
 from second_brain.task_write import replace_document
@@ -128,6 +130,12 @@ class Job(NamedTuple):
 
 def pending_acceptance(database: str, bot_id: int, owner_id: int) -> list[UUID]:
     with psycopg.connect(database) as db:
+        db.execute(
+            """UPDATE source_revisions r SET state=CASE WHEN state='fetching' THEN 'interrupted' ELSE 'resume' END
+        FROM telegram_captures c WHERE r.note_id=c.note_id AND c.bot_id=%s AND c.chat_id=%s
+        AND state IN ('publishing','fetching')""",
+            (bot_id, owner_id),
+        )
         # Retry a local failure once per startup, keeping the prepared bytes.
         db.execute(
             """UPDATE article_jobs j SET partial=false,receipt=NULL,notified=false
@@ -191,7 +199,7 @@ async def process_article(
     try:
         job = await asyncio.to_thread(claim, db, bot.id, owner_id, clock())
         if not job:
-            return False
+            return await process_revision(db, bot, owner_id, vault, database, clock())
         receipt = job.receipt
         if not receipt and job.match_state == "linking":
             receipt = await asyncio.to_thread(
@@ -331,17 +339,33 @@ async def download(
         "UPDATE article_jobs SET started=true WHERE note_id=%s",
         (job.identifier,),
     )
+    return await retrieve(
+        job.url,
+        job.source_kind,
+        job.scope,
+        job.identifier,
+        permitted,
+        redirects,
+        not job.previous,
+    )
+
+
+async def retrieve(
+    url: str,
+    kind: str,
+    scope: str,
+    identifier: UUID,
+    permitted: Callable[[], bool],
+    redirects: list[str] | None = None,
+    keep_partial: bool = False,
+) -> tuple[Article | None, str]:
     try:
         article = None
         async with asyncio.timeout(30):
-            page = await fetch(
-                request_url(job.url, job.source_kind), permitted, redirects=redirects
-            )
-            article = await asyncio.to_thread(
-                extract_source, page, job.source_kind, job.url
-            )
-            if job.scope != "text":
-                await collect(article, job.identifier, permitted)
+            page = await fetch(request_url(url, kind), permitted, redirects=redirects)
+            article = await asyncio.to_thread(extract_source, page, kind, url)
+            if scope != "text":
+                await collect(article, identifier, permitted)
             return article, ""
     except TimeoutError:
         if article:
@@ -349,7 +373,7 @@ async def download(
             return article, ""
         return None, "Время ожидания сайта истекло."
     except Unavailable as error:
-        if article and str(error) == PRIVATE and not job.previous:
+        if article and str(error) == PRIVATE and keep_partial:
             article.fields["reason"] = (
                 "Изменились условия доступа. Загрузка изображений остановлена. "
                 "Оставьте полученную копию или отправьте /save_private, затем ссылку "
@@ -391,6 +415,10 @@ def prepare(
         )
         fields.update(article.fields)
         fields.update(article.fingerprints())
+        fields["source_files"] = {
+            str(IMAGES / job.identifier.hex / Path(name).name): sha256(data).hexdigest()
+            for name, data in article.images.values()
+        }
         fields.update(
             type="article",
             version=1,

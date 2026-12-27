@@ -24,15 +24,20 @@ from second_brain.article_documents import (
 from second_brain.article_paths import TELEGRAM
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forward_content import forwarded_post
-from second_brain.forward_files import UNAVAILABLE, attachment, publish_files, receive
+from second_brain.forward_files import attachment, publish_files, receive
 from second_brain.material_actions import action_button
 from second_brain.notes import button
 from second_brain.privacy import privacy_mode, shareable
-from second_brain.source_matches import find_match, forward_fingerprints, match_receipt
+from second_brain.source_matches import (
+    candidate,
+    find_match,
+    forward_fingerprints,
+    match_receipt,
+)
+from second_brain.source_revisions import buttons, queue_forward
 from second_brain.task_versions import Connection, TaskSession
-from second_brain.task_write import replace_document
 from second_brain.tasks import frontmatter
-from second_brain.vault import read_document, task_markdown
+from second_brain.vault import task_markdown
 
 
 def register_forward(
@@ -85,6 +90,19 @@ def register_forward(
                     VALUES(%s,%s,%s,%s,%s,%s)""",
                     (identifier, *part, private),
                 )
+                token = uuid4()
+                note = candidate(db, session, identifier)
+                db.execute(
+                    "UPDATE forward_additions SET token=%s,expected=%s WHERE note_id=%s AND message_id=%s",
+                    (token, note and note.version, identifier, key.message_id),
+                )
+                if note and private == note.private:
+                    return Receipt(
+                        note.lock
+                        + "Дополнение к альбому\n"
+                        + (post["text"][:1500] or "Вложение без подписи"),
+                        buttons(token, late="Сравнить дополнение", decline="Отмена"),
+                    )
                 return (
                     ("🔒 " if private else "")
                     + "Дополнение к альбому принято отдельно. Исходная публикация не изменена."
@@ -145,6 +163,26 @@ def register_forward(
                 return "🔒 Не удалось завершить сохранение. Проверьте приватный режим."
             return "🔒 Приватная пересылка принята."
         return receipt or "Пересылка принята"
+
+
+def forward_body(db: Connection, identifier: UUID) -> str:
+    posts = db.execute(
+        "SELECT post,path,embed,reason,message_id FROM forward_parts WHERE note_id=%s ORDER BY message_id",
+        (identifier,),
+    ).fetchall()
+    first = posts[0][0]
+    body = [
+        "## Публикация",
+        escape(first["author"]) or "Автор скрыт",
+        first["url"] or "Ссылка недоступна",
+    ]
+    for index, (post, asset, embed, reason, message_id) in enumerate(posts, 1):
+        body.append(post["markdown"])
+        if asset:
+            body.append(("!" if embed else "") + f"[[{asset}]]")
+        elif reason:
+            body.append(f"Пропущено вложение №{index} — {reason} ^missing-{message_id}")
+    return "\n\n".join(body)
 
 
 def publish_forward(
@@ -221,21 +259,9 @@ def publish_forward(
         path = str(TELEGRAM / name)
         summary = f"[[05 Конспекты/{identifier}-v1]]"
         fields["summary_link"] = summary
-        body = [
-            "## Публикация",
-            escape(first["author"]) or "Автор скрыт",
-            first["url"] or "Ссылка недоступна",
-        ]
-        for index, (post, asset, embed, reason, message_id) in enumerate(posts, 1):
-            body.append(post["markdown"])
-            if asset:
-                body.append(("!" if embed else "") + f"[[{asset}]]")
-            elif reason:
-                body.append(
-                    f"Пропущено вложение №{index} — {reason} ^missing-{message_id}"
-                )
-        body.append("!" + summary)
-        content = task_markdown(fields, "\n\n".join(body))
+        content = task_markdown(
+            fields, forward_body(db, identifier) + "\n\n!" + summary
+        )
         with db.transaction():
             db.execute(
                 "UPDATE article_jobs SET path=%s, content=%s WHERE note_id=%s",
@@ -289,35 +315,7 @@ async def process_forward(
     bot: Bot, db: Connection, vault: Path, identifier: UUID, now: datetime
 ) -> str:
     await receive(bot, db, vault, identifier)
-    preview = await asyncio.to_thread(retry_preview, db, identifier)
-    if preview:
-        return preview
     return await asyncio.to_thread(publish_forward, db, vault, identifier, now)
-
-
-def retry_preview(db: Connection, identifier: UUID) -> str | None:
-    row = db.execute(
-        "SELECT previous FROM article_jobs WHERE note_id=%s", (identifier,)
-    ).fetchone()
-    if not row or not row[0]:
-        return None
-    additions = db.execute(
-        """SELECT message_id,embed,path FROM forward_parts JOIN article_images USING(note_id,path)
-        WHERE note_id=%s ORDER BY message_id""",
-        (identifier,),
-    ).fetchall()
-    text = "Файлы по-прежнему недоступны."
-    previous = row[0]
-    if additions:
-        names = ", ".join(Path(item[2]).name for item in additions)
-        text = f"Получены вложения — {names}. Добавить их вместо отметок о пропуске?"
-    else:
-        previous = None
-    db.execute(
-        "UPDATE article_jobs SET choice=%s,receipt=%s,previous=%s WHERE note_id=%s",
-        (uuid4(), text, previous, identifier),
-    )
-    return text
 
 
 def visible_receipt(db: Connection, vault: Path, identifier: UUID, receipt: str) -> str:
@@ -345,6 +343,7 @@ def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup |
         return None
     rows = []
     if row[2]:
+        rows.extend(buttons(identifier, history="История версий").inline_keyboard)
         rows.append(
             [
                 button("Открыть материал", "open", identifier),
@@ -363,11 +362,7 @@ def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup |
         ).fetchone():
             rows.append([action_button("Выбрать ссылки", "links", identifier)])
     if row[0]:
-        actions = (
-            [("add", "Добавить вложения"), ("no", "Отмена")]
-            if row[1]
-            else [("retry", "Повторить вложения")]
-        )
+        actions = [("retry", "Повторить вложения")]
         for action, label in actions:
             rows.append(
                 [
@@ -388,85 +383,29 @@ def choose_attachment(session: TaskSession, data: str) -> Receipt:
                  WHERE scope='forward' AND bot_id=%s AND chat_id=%s AND choice=%s AND notified FOR UPDATE""",
                 (session.bot_id, session.owner_id, UUID(token)),
             ).fetchone()
-            if not row or bool(row[2]) != (action != "retry"):
+            if not row or action != "retry" or row[2]:
                 return Receipt("Выбор закрыт.")
-            identifier, path, previous, private = row
+            identifier, path, _, private = row
             if (
                 private
                 or not allowed(db, session.vault, identifier, bookmark=bool(path))
             ) and not privacy_mode(db, session.bot_id, session.owner_id)[0]:
                 return Receipt("🔒 Проверьте доступ и включите приватный режим.")
-            current = None
             if path:
-                check_identity(session.vault, Path(path), identifier)
-                current = read_document(session.vault, Path(path)).decode()
-                fields, _ = frontmatter(current.encode())
-                if (
-                    fields.get("id") != str(identifier)
-                    or fields.get("type") != "forward"
-                ):
-                    raise OSError("Source changed")
-            if action == "retry":
-                db.execute(
-                    "UPDATE forward_parts SET reason=NULL WHERE note_id=%s AND path IS NULL",
-                    (identifier,),
+                from second_brain.notes import read_note
+
+                return queue_forward(
+                    db, session, read_note(db, session, identifier, article=True)
                 )
-                db.execute(
-                    "UPDATE article_jobs SET previous=%s,choice=NULL,notified=false,receipt=NULL WHERE note_id=%s",
-                    (current, identifier),
-                )
-                return Receipt("Повторю получение пропущенных вложений.")
-            if action == "no":
-                db.execute(
-                    """UPDATE forward_parts SET path=NULL,embed=NULL,size=NULL,digest=NULL,reason=%s
-                WHERE note_id=%s AND path IN(SELECT path FROM article_images WHERE note_id=%s)""",
-                    (UNAVAILABLE, identifier, identifier),
-                )
-                result = "Дополнение отменено."
-            else:
-                additions = db.execute(
-                    """SELECT message_id,embed,path FROM forward_parts JOIN article_images USING(note_id,path)
-                WHERE note_id=%s ORDER BY message_id""",
-                    (identifier,),
-                ).fetchall()
-                updated = previous
-                for message_id, embed, asset in additions:
-                    replacement = ("!" if embed else "") + f"[[{asset}]]"
-                    updated, count = re.subn(
-                        rf"(?m)^Пропущено вложение №\d+ — [^\n]+ \^missing-{message_id}$",
-                        replacement,
-                        updated,
-                    )
-                    if count != 1:
-                        raise OSError("Ambiguous insertion point")
-                if current not in (previous, updated):
-                    raise OSError("Source changed")
-                publish_files(Progress(db, session.vault, identifier), private)
-                if current != updated:
-                    replace_document(
-                        session.vault, Path(path), previous.encode(), updated.encode()
-                    )
-                if read_document(session.vault, Path(path)) != updated.encode():
-                    raise OSError("Unverified publication")
-                db.execute(
-                    "UPDATE article_jobs SET content=%s WHERE note_id=%s",
-                    (updated, identifier),
-                )
-                result = "Вложения добавлены."
-            db.execute("DELETE FROM article_images WHERE note_id=%s", (identifier,))
-            missing = db.execute(
-                "SELECT 1 FROM forward_parts WHERE note_id=%s AND reason IS NOT NULL LIMIT 1",
-                (identifier,),
-            ).fetchone()
-            if missing:
-                result += " Остались пропущенные вложения."
             db.execute(
-                "UPDATE article_jobs SET choice=%s,previous=NULL,receipt=%s WHERE note_id=%s",
-                (uuid4() if missing else None, result, identifier),
+                "UPDATE forward_parts SET reason=NULL WHERE note_id=%s AND path IS NULL",
+                (identifier,),
             )
-            return Receipt(
-                result, forward_controls(db, identifier) if missing else None
+            db.execute(
+                "UPDATE article_jobs SET choice=NULL,notified=false,receipt=NULL WHERE note_id=%s",
+                (identifier,),
             )
+            return Receipt("Повторю получение пропущенных вложений.")
     except (ValueError, OSError, TypeError, YAMLError, OverflowError, RecursionError):
         return Receipt(
             "Не удалось подтвердить дополнение. Проверьте файлы и версию материала."

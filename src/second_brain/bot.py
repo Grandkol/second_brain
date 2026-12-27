@@ -74,6 +74,7 @@ from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
 from second_brain.series import series_hint
 from second_brain.source_matches import choose_match
+from second_brain.source_revisions import choose_revision
 from second_brain.summary_pages import Entry, read_page
 from second_brain.task_actions import (
     DatePrompt,
@@ -664,6 +665,18 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch(r"ver:[0-9a-f]{32}:[a-z0-9-]{1,26}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            review = await asyncio.to_thread(
+                choose_revision,
+                TaskSession(database, vault, bot.id, owner_id),
+                data,
+                clock(),
+                query.id,
+            )
+            await review.send(bot, owner_id, database)
+            return
         if re.fullmatch(r"match:[0-9a-f]{32}:[a-z]+[0-9]{0,6}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -673,6 +686,7 @@ def create_dispatcher(
                 data,
                 clock(),
                 zone,
+                query.id,
             )
             await selection.send(bot, owner_id, database)
             return
@@ -706,7 +720,7 @@ def create_dispatcher(
                 bot, TaskSession(database, vault, bot.id, owner_id), data
             )
             return
-        if re.fullmatch("fw:(retry|add|no):[0-9a-f]{32}", data):
+        if re.fullmatch("fw:(retry):[0-9a-f]{32}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             attachment_result = await asyncio.to_thread(
