@@ -24,7 +24,7 @@ class AmbiguousNote(Exception):
 
 
 def walk_active(vault: Path) -> Iterator[tuple[Path, list[str], list[str]]]:
-    """Skip Syncthing history only at the Vault root. Path.walk lists symlinks as files."""
+    """Exclude source history and Syncthing copies from active records. Path.walk lists symlinks as files."""
 
     def fail(error: OSError) -> None:
         raise error
@@ -32,6 +32,8 @@ def walk_active(vault: Path) -> Iterator[tuple[Path, list[str], list[str]]]:
     for root, dirs, files in vault.walk(on_error=fail):
         if root == vault and ".stversions" in dirs:
             dirs.remove(".stversions")
+        if root == vault / "09 Архив" and "Версии" in dirs:
+            dirs.remove("Версии")
         yield root, dirs, files
 
 

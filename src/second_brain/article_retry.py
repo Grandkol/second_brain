@@ -15,9 +15,19 @@ from second_brain.vault import read_document
 
 def controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup | None:
     row = db.execute(
-        "SELECT choice,private,url,article_plan->>'source_kind' FROM article_jobs JOIN telegram_captures USING(note_id) WHERE note_id=%s",
+        "SELECT choice,private,url,article_plan->>'source_kind',content,partial,previous FROM article_jobs JOIN telegram_captures USING(note_id) WHERE note_id=%s",
         (identifier,),
     ).fetchone()
+    if (
+        row
+        and row[4]
+        and not row[5]
+        and not row[6]
+        and frontmatter(row[4].encode())[0].get("type") == "article"
+    ):
+        from second_brain.source_revisions import controls as revision_buttons
+
+        return revision_buttons(identifier)
     if not row or not row[0]:
         return None
     actions = [("auto", "Попробовать снова"), ("keep", "Оставить ссылку")]
@@ -31,7 +41,7 @@ def controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup | None:
         actions.pop()
     if identify(row[2]) != "article":
         actions.append(("format", "Изменить способ"))
-    return InlineKeyboardMarkup(
+    markup = InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
@@ -41,6 +51,11 @@ def controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup | None:
             for action, label in actions
         ]
     )
+    if row[4] and not row[5] and not row[6]:
+        from second_brain.source_revisions import controls as revision_buttons
+
+        markup.inline_keyboard.extend(revision_buttons(identifier).inline_keyboard)
+    return markup
 
 
 def choose(
