@@ -150,16 +150,31 @@ def reply_sources(
     include_private: bool = False,
 ) -> set[UUID] | None:
     sources: set[UUID] = set()
+    seen: set[UUID] = set()
     while reply_to is not None:
         row = db.execute(
-            """SELECT note_id,source_id,reply_to,article_plan
+            """SELECT note_id,source_id,reply_to,article_plan,batch IS NOT NULL,plan
             FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s
               AND pending_text IS NULL AND (NOT private OR %s)""",
             (bot_id, owner_id, reply_to, include_private),
         ).fetchone()
-        if not row or row[0] in sources or not isinstance(row[0], UUID):
+        if not row or row[0] in seen or not isinstance(row[0], UUID):
             return None
-        sources.add(row[0])
+        seen.add(row[0])
+        if row[4]:
+            # The batch UUID has no corresponding Markdown file.
+            batch = row[5]
+            if not isinstance(batch, dict):
+                return None
+            ids = batch.get("ids")
+            if not isinstance(ids, list) or not ids or batch.get("saved") != len(ids):
+                return None
+            try:
+                sources.update(UUID(str(value)) for value in ids)
+            except ValueError:
+                return None
+        else:
+            sources.add(row[0])
         if isinstance(row[1], UUID):
             sources.add(row[1])
         plan = row[3]

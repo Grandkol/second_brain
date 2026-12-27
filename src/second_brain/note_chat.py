@@ -16,6 +16,8 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
+from second_brain import note_analysis
+from second_brain.ai import AI
 from second_brain.material_actions import forward_actions
 from second_brain.note_reminders import (
     answer_time,
@@ -173,6 +175,8 @@ def page(
     else:
         if not note.forwarded and not article:
             rows.append([button("Исправить текст", "edit", identifier)])
+            if actions := note_analysis.controls(db, note):
+                rows.append(actions)
         rows.append([button("Сведения о файле", f"info{index}", identifier)])
         rows.append([button("Назад", "back", identifier)])
     title = (
@@ -186,6 +190,7 @@ def page(
 
 def initialize_edits(db: Connection) -> None:
     initialize_reminders(db)
+    note_analysis.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS note_edits (
         bot_id bigint NOT NULL, owner_id bigint NOT NULL, prompt_id bigint NOT NULL,
         note_id uuid NOT NULL, token uuid UNIQUE, version text, replacement text,
@@ -316,11 +321,18 @@ async def show_note(
     zone: str,
     *,
     back: str = "",
+    ai: AI | None = None,
 ) -> bool:
     view: View | None
     try:
         if isinstance(event, str):
-            view = await asyncio.to_thread(navigate, session, event, now, zone)
+            _, action, token = event.split(":")
+            if ai and action in ("structure", "develop", "apply", "discard"):
+                view = await asyncio.to_thread(
+                    note_analysis.analyze, ai, action, UUID(hex=token)
+                )
+            else:
+                view = await asyncio.to_thread(navigate, session, event, now, zone)
         else:
             view = await asyncio.to_thread(propose, session, event, now, zone)
         if not view:
@@ -328,6 +340,7 @@ async def show_note(
     except (
         ValueError,
         TypeError,
+        KeyError,
         YAMLError,
         RecursionError,
         OverflowError,

@@ -809,7 +809,7 @@ def create_dispatcher(
             await attachment_result.send(bot, owner_id, database)
             return
         if re.fullmatch(
-            "n:(remind|morning|evening|custom|confirm|abort|read[0-9]{0,9}|open[0-9]{0,9}|info[0-9]{0,9}|back|edit|save|cancel):[0-9a-f]{32}",
+            "n:(remind|morning|evening|custom|confirm|abort|read[0-9]{0,9}|open[0-9]{0,9}|info[0-9]{0,9}|back|edit|save|cancel|structure|develop|apply|discard):[0-9a-f]{32}",
             data,
         ):
             with suppress(TelegramAPIError, OSError):
@@ -821,6 +821,12 @@ def create_dispatcher(
                 clock(),
                 zone,
                 back=return_to(message) if data.startswith("n:read") else "",
+                ai=AI(
+                    TaskSession(database, vault, bot.id, owner_id),
+                    provider,
+                    clock,
+                    zone,
+                ),
             )
             return
         if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+[0-9]{0,6}", data):
@@ -904,7 +910,7 @@ def create_dispatcher(
                 await show_view(bot, data)
             return
         if not re.fullmatch(
-            "(create|edit[0-9]+|abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
+            "(create|notes|tasks|literal|drop[0-9]+|edit[0-9]+|abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
             data,
         ):
             return
@@ -1223,7 +1229,13 @@ def create_dispatcher(
                         speech.clean, database, bot.id, owner_id, clock()
                     )
                 if isinstance(outcome, BatchReceipt):
-                    await send_pages(bot, outcome.text)
+                    await send_pages(
+                        bot,
+                        outcome.text,
+                        note_buttons(outcome.note).inline_keyboard
+                        if outcome.note
+                        else None,
+                    )
                     if outcome.complete:
                         if outcome.events:
                             await warn_overlaps(bot, *outcome.events)
@@ -1512,6 +1524,16 @@ async def run_bot(
                 for update in updates:
                     if pending and update.message:
                         await register_update(pending, update)
+                    elif (
+                        pending
+                        and update.callback_query
+                        and (update.callback_query.data or "").startswith(
+                            ("n:structure:", "n:develop:")
+                        )
+                    ):
+                        # These buttons already identify a durable note version.
+                        # Keep accepting privacy commands during the model request.
+                        pending.create_task(dispatcher.feed_update(bot, update))
                     elif update.message or update.callback_query:
                         await dispatcher.feed_update(bot, update)
                     # Only the next getUpdates request acknowledges this update.
