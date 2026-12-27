@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 from second_brain.article_access import allowed, grant
 from second_brain.article_documents import Receipt, standalone
 from second_brain.articles import ACCEPTED, accept
+from second_brain.bulk import assign, grouped
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
 from second_brain.link_collections import (
@@ -399,6 +400,8 @@ def start_plan(
                 if not current_plan.private and not allowed(db, vault, identifier):
                     return store_plan(db, vault, identifier, current_plan)
                 return current_plan
+            if grouped(db, identifier) or stored.get("grouped"):
+                return Receipt("")
             if stored.get("receipt"):
                 return str(stored["receipt"])
             job = db.execute(
@@ -626,7 +629,7 @@ def choose_plan(
             return RESTRICTED
         if plan.rows and action not in ("note", "cancel"):
             if action == "save":
-                return enqueue(db, vault, identifier, plan, data)
+                return enqueue(db, vault, identifier, plan, data, now)
             edit(plan, action)
             return store_plan(db, vault, identifier, plan)
         if action in ("inline", "split", "standalone"):
@@ -701,7 +704,7 @@ def choose_plan(
                     "UPDATE article_jobs SET grant_token=%s WHERE note_id=%s",
                     (grant(db, vault, identifier), identifier),
                 )
-            return identifier
+            return None if assign(db, identifier, now) else identifier
     return standalone(database, vault, identifier, now)
 
 

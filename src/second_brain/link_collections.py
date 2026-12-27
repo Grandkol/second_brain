@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from second_brain.article_access import allowed, collection_access, grant
 from second_brain.article_documents import Receipt, confirmation
 from second_brain.article_retry import controls
+from second_brain.bulk import assign
 from second_brain.series import series_hint
 from second_brain.source_matches import CLOSED as NO_MATCH_ACCESS
 from second_brain.source_matches import match_receipt
@@ -214,9 +215,15 @@ def edit(plan: "Plan", action: str) -> None:
 
 
 def enqueue(
-    db: Connection, vault: Path, identifier: UUID, plan: "Plan", decision: str
-) -> str:
+    db: Connection,
+    vault: Path,
+    identifier: UUID,
+    plan: "Plan",
+    decision: str,
+    now: datetime,
+) -> str | None:
     """Commit all selected jobs together. Only the original input consumes privacy."""
+    silent = False
     for index, row in enumerate(plan.rows, 1):
         if not row["included"]:
             continue
@@ -242,6 +249,7 @@ def enqueue(
             "INSERT INTO article_jobs(note_id,url,scope,accepted) VALUES(%s,%s,%s,true)",
             (child, row["url"], row["scope"]),
         )
+        silent = assign(db, child, now)
         if row["scope"] in ("text", "images"):
             db.execute(
                 "UPDATE article_jobs SET grant_token=%s WHERE note_id=%s",
@@ -255,6 +263,7 @@ def enqueue(
             Jsonb(
                 {
                     "receipt": receipt,
+                    "grouped": silent,
                     "decision": decision,
                     "access": plan.access,
                     "task": bool(plan.task),
@@ -264,7 +273,7 @@ def enqueue(
             identifier,
         ),
     )
-    return receipt
+    return None if silent else receipt
 
 
 CLOSED = "🔒 Условия доступа изменились. Проверьте материалы в хранилище."

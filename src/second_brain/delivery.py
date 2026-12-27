@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
+from second_brain.bulk import initialize_bulk
 from second_brain.dates import Clarify, with_known_part
 from second_brain.intent import local_intent
 from second_brain.note_chat import initialize_edits
@@ -157,6 +158,7 @@ def initialize(database: str) -> None:
                 prompt_id bigint, separate boolean, done boolean NOT NULL DEFAULT false
             )
         """)
+        initialize_bulk(db)
         # Reserve the bottom of the bigint range. Telegram message IDs are positive,
         # and -1 is already used for an unknown reply source.
         db.execute("""CREATE SEQUENCE IF NOT EXISTS collection_messages
