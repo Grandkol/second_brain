@@ -207,13 +207,142 @@ def pending_undo(session: TaskSession, now: datetime) -> list[UUID]:
         return [
             row[0]
             for row in db.execute(
-                """SELECT item FROM capture_creations
+                """SELECT CASE WHEN state='restoring' THEN item ELSE operation END FROM capture_creations
             JOIN telegram_captures c ON operation=c.note_id
-            WHERE bot_id=%s AND chat_id=%s AND item=operation
-            AND state IN ('removing','restoring','cancelling')""",
-                (session.bot_id, session.owner_id),
+            WHERE bot_id=%s AND chat_id=%s AND (state='restoring'
+                   OR item=operation AND state IN ('removing','cancelling'))
+            UNION SELECT note_id FROM telegram_captures
+            WHERE bot_id=%s AND chat_id=%s AND plan->>'undo'='pending'""",
+                (session.bot_id, session.owner_id) * 2,
             )
         ]
+
+
+def locked_creations(db: Connection, operation: UUID) -> list[Creation]:
+    items = [
+        Creation(*row)
+        for row in db.execute(
+            """SELECT item,kind,path,version,state,target,trash,removed FROM capture_creations
+        WHERE operation=%s ORDER BY item""",
+            (operation,),
+        )
+    ]
+    for item in items:
+        db.execute("SELECT pg_advisory_lock(hashtextextended(%s,0))", (str(item.item),))
+    return items
+
+
+def check_creation(
+    db: Connection, session: TaskSession, item: Creation, own: set[Path], now: datetime
+) -> str:
+    verify_links(session.vault, item.item, own)
+    if item.kind == "task":
+        task = read_task(session.vault, item.path)
+        current = head(db, (session.bot_id, session.owner_id, item.item))
+        if (
+            task.id != item.item
+            or not current
+            or current.conflict
+            or current.path != item.name
+        ):
+            raise OSError("Uncertain version")
+        if current.version not in (item.version, item.target) or task.version not in (
+            item.version,
+            item.target,
+        ):
+            return task.card(now, feedback="Версия изменилась. Сверьте задачу.")
+    elif item.state == "created":
+        raw = read_document(session.vault, item.path)
+        if sha256(raw).hexdigest() != item.version:
+            fields, body = frontmatter(raw)
+            if str(fields.get("id")) != str(item.item):
+                raise OSError("Unexpected identity")
+            return "Заметка изменилась. Сверьте текст.\n" + body[:1000]
+    return ""
+
+
+def undo_batch(
+    db: Connection,
+    session: TaskSession,
+    operation: UUID,
+    now: datetime,
+    message: int,
+) -> Entry:
+    db.execute(
+        """UPDATE telegram_captures SET plan=plan||'{"undo":"pending"}'
+                   WHERE note_id=%s AND pending_text IS NOT NULL""",
+        (operation,),
+    )
+    # Wait for the current publisher, then validate the entire saved prefix before
+    # changing any version. Telegram retries use the same message lock.
+    db.execute(
+        "SELECT pg_advisory_lock(hashtextextended(%s,0))",
+        (f"{session.bot_id}:{session.owner_id}:{message}",),
+    )
+    row = db.execute(
+        "SELECT plan FROM telegram_captures WHERE note_id=%s", (operation,)
+    ).fetchone()
+    if not row:
+        raise ValueError
+    plan = row[0]
+    items = locked_creations(db, operation)
+    own = {item.path for item in items}
+    ids = plan["ids"]
+    if (
+        not isinstance(ids, list)
+        or len(items) != plan["saved"]
+        or {str(i.item) for i in items} != set(ids[: len(items)])
+    ):
+        raise OSError("Unknown batch membership")
+    tasks = [item for item in items if item.kind == "task"]
+    notes = [item for item in items if item.kind == "note"]
+    if (
+        len(notes) > 1
+        or len(notes) + len(tasks) != len(items)
+        or (notes and str(notes[0].item) != plan.get("note"))
+    ):
+        raise OSError("Unexpected batch composition")
+    cancelled = sum(i.state == "cancelled" for i in tasks)
+
+    def report(message: str) -> str:
+        return f"Задач отменено · {cancelled} из {len(tasks)}.\n" + message
+
+    if plan.get("undo") != "done":
+        for identifier in ids[len(items) :]:
+            verify_links(session.vault, UUID(identifier), set())
+        for item in items:
+            if warning := check_creation(db, session, item, own, now):
+                return Entry(report(warning))
+        db.execute(
+            """UPDATE telegram_captures SET plan=plan||'{"undo":"pending"}',answered=true,
+                   pending_text=NULL,batch='true' WHERE note_id=%s""",
+            (operation,),
+        )
+    note = Entry("")
+    try:
+        for item in tasks:
+            if item.state == "cancelled":
+                continue
+            verify_links(session.vault, item.item, own)
+            result = undo_task(db, session, item, now)
+            if not db.execute(
+                "SELECT 1 FROM capture_creations WHERE item=%s AND state='cancelled'",
+                (item.item,),
+            ).fetchone():
+                return Entry(report(result.text))
+            cancelled += 1
+        if notes:
+            verify_links(session.vault, notes[0].item, own)
+            note = undo_note(db, session.vault, notes[0], now, False)
+        db.execute(
+            """UPDATE telegram_captures SET plan=plan||'{"undo":"done"}' WHERE note_id=%s""",
+            (operation,),
+        )
+        return Entry(report(note.text), note.markup)
+    except (OSError, ValueError, YAMLError):
+        return Entry(
+            report("Не удалось завершить отмену. Сверьте версии в Obsidian и /tasks.")
+        )
 
 
 def undo(
@@ -225,11 +354,21 @@ def undo(
             db.execute(
                 "SELECT pg_advisory_lock(hashtextextended(%s,0))", (str(operation),)
             )
+            if not restore:
+                batch = db.execute(
+                    """SELECT message_id FROM telegram_captures c
+                    JOIN capture_privacy p ON p.bot_id=c.bot_id AND p.owner_id=c.chat_id
+                    WHERE c.bot_id=%s AND c.chat_id=%s AND c.note_id=%s AND batch IS NOT NULL AND plan ? 'ids'
+                    AND c.voice_mode=p.enabled""",
+                    (bot_id, owner_id, operation),
+                ).fetchone()
+                if batch:
+                    return undo_batch(db, session, operation, now, *batch)
             result = db.execute(
                 """SELECT item,d.kind,path,version,state,target,trash,removed FROM capture_creations d
                 JOIN telegram_captures c ON operation=c.note_id
                 JOIN capture_privacy p ON p.bot_id=c.bot_id AND p.owner_id=c.chat_id
-                WHERE c.bot_id=%s AND c.chat_id=%s AND item=%s AND (item=operation OR %s)
+                WHERE c.bot_id=%s AND c.chat_id=%s AND item=%s AND (item=operation OR %s OR state='restoring')
                 AND c.voice_mode=p.enabled""",
                 (bot_id, owner_id, operation, restore),
             ).fetchone()
@@ -240,7 +379,15 @@ def undo(
                 creation.state in ("created", "cancelling", "removing", "restoring")
                 or restore
             ):
-                verify_links(vault, creation.item, {creation.path})
+                own = {
+                    Path(row[0])
+                    for row in db.execute(
+                        """SELECT path FROM capture_creations WHERE operation=
+                            (SELECT operation FROM capture_creations WHERE item=%s)""",
+                        (creation.item,),
+                    )
+                }
+                verify_links(vault, creation.item, own)
             if creation.kind == "note":
                 return undo_note(db, vault, creation, now, restore)
             if restore:

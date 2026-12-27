@@ -50,6 +50,7 @@ from second_brain.task_batches import (
     mixed_parts,
     preview,
     publish,
+    unambiguous,
 )
 from second_brain.task_context import initialize_context
 from second_brain.task_planning import TaskTiming
@@ -655,12 +656,19 @@ def capture_message(
                 if voice_file and classify and not parts and needs_review(pending):
                     review_voice = True
                     parts = [pending]
-        if batch or parts:
+        if batch or parts or mixed:
             if (token and token != prompt) or (not token and prompt_ids):
+                return None
+            if plan and "undo" in plan:
                 return None
             if plan and pending is None:
                 return Progress(**plan).receipt(
-                    document_id, private, notify=not answered
+                    db,
+                    TaskSession(database, vault, key.bot_id, key.chat_id),
+                    document_id,
+                    private,
+                    now,
+                    notify=not answered,
                 )
             mode, _ = privacy_mode(db, key.bot_id, key.chat_id)
             if batch and not plan and mode != batch["mode"]:
@@ -681,32 +689,51 @@ def capture_message(
             entries = (
                 [Entry(**item) for item in batch["items"]]
                 if batch
-                else planning.entries(parts)
+                else planning.entries(parts, pending)
             )
             notice = ""
             if mixed:
                 entries.insert(0, Entry(mixed.note, mixed.note, {}, kind="note"))
-            if review_voice or mixed and mixed.ambiguous:
+            clear = not (review_voice or mixed and mixed.ambiguous)
+            if not clear:
                 notice = "Локальный разбор. Проверьте текст и связи."
                 if ai and ai.expires and not private:
                     if not analyzing(True):
                         return None
-                    notice = (
-                        mixed.clarify(ai, document_id, current_input)
-                        if mixed
-                        else compare(ai, document_id, pending, current_input)
-                    )
+                    if mixed:
+                        clear, notice = mixed.clarify(ai, document_id, current_input)
+                    else:
+                        notice = compare(ai, document_id, pending, current_input)
                     if not analyzing(False):
                         return None
                     if not current_input(db):
                         private = True
+                        clear = False
                         notice = "Доступ закрыт. Проверьте локальный разбор."
             is_mixed = bool(mixed or review_voice or batch and batch.get("mixed"))
             if not plan:
                 planning.check_deadlines(entries)
             editing = batch["editing"] if batch else None
+            focused = bool(batch and batch.get("focused"))
+            if (
+                registered_at
+                and not batch
+                and not voice_file
+                and not prompt
+                and clear
+                and (not parts or unambiguous(pending, entries))
+            ):
+                warnings = [i for i, row in enumerate(entries, 1) if row.warning]
+                if not warnings:
+                    choice = "create"
+                elif len(warnings) == 1:
+                    focused = True
+                    editing = warnings[0]
+            if focused and choice:
+                editing = None
+                focused = False
             if choice == "literal":
-                if not is_mixed or editing:
+                if editing:
                     return None
                 entries = [Entry(pending, pending, {}, kind="note")]
                 choice = "create"
@@ -725,12 +752,7 @@ def capture_message(
                 choice = "create"
             if choice and choice.startswith("drop"):
                 index = int(choice[4:])
-                if (
-                    not is_mixed
-                    or editing
-                    or len(entries) < 2
-                    or not 1 <= index <= len(entries)
-                ):
+                if editing or len(entries) < 2 or not 1 <= index <= len(entries):
                     return None
                 entries.pop(index - 1)
             elif choice and choice.startswith("edit"):
@@ -739,7 +761,15 @@ def capture_message(
                     return None
             elif correction and editing is not None:
                 entries[editing - 1] = planning.edit(entries[editing - 1], correction)
-                editing = None
+                if (
+                    focused
+                    and not any(row.warning for row in entries)
+                    and unambiguous(correction, entries)
+                ):
+                    choice = "create"
+                if not focused or choice or not entries[editing - 1].warning:
+                    editing = None
+                    focused = False
             elif choice == "resend":
                 if (
                     not batch
@@ -749,7 +779,9 @@ def capture_message(
                     or batch.get("voice_reply") != str(voice_reply)
                 ):
                     return None
-            elif plan or (
+            elif token and not selected_task and choice != "create":
+                return None
+            if plan or (
                 choice == "create"
                 and editing is None
                 and not any(row.warning for row in entries)
@@ -765,9 +797,8 @@ def capture_message(
                     now,
                     Progress(**plan) if plan else None,
                     original,
+                    mode,
                 )
-            elif token and not selected_task and choice != "create":
-                return None
             prompt, text, buttons = preview(
                 db,
                 document_id,
@@ -781,6 +812,7 @@ def capture_message(
                 is_mixed,
                 notice,
                 review_voice,
+                focused,
             )
             return Question(prompt, text, buttons=tuple(buttons))
         if choice and (

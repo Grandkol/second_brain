@@ -14,6 +14,7 @@ from second_brain.ai import Model, Provider
 from second_brain.voice import Speech
 from tests.integration.ai_stub import completed
 from tests.integration.scenario import Scenario, visible
+from tests.integration.test_task_batches import registered_plan
 from tests.integration.test_task_natural_dates import december
 from tests.integration.test_task_personal_time import answer
 from tests.integration.test_task_privacy import reply
@@ -37,7 +38,7 @@ def documents(vault: Path) -> dict[str, Any]:
 
 def test_confirm_mixed_plan_after_edit_and_interrupted_write(tmp_path: Path) -> None:
     app = december(tmp_path)
-    draft = app.message(MIXED)
+    draft = registered_plan(app, MIXED)
     assert MIXED in draft.text and "Заметка" in draft.text
     assert "20.12.2026" in draft.text and "21.12.2026" in draft.text
     assert "Связь" in draft.text and not documents(tmp_path)
@@ -87,7 +88,7 @@ def test_confirm_mixed_plan_after_edit_and_interrupted_write(tmp_path: Path) -> 
 @pytest.mark.parametrize("selection", ["notes", "tasks", "remove", "cancel"])
 def test_subset_recomputes_links(tmp_path: Path, selection: str) -> None:
     app = december(tmp_path)
-    draft = app.message(MIXED)
+    draft = registered_plan(app, MIXED)
     assert "Только задачи" in visible(draft) and "Только заметки" in visible(draft)
     if selection == "cancel":
         app.click(draft, "Отмена")
@@ -151,20 +152,27 @@ def test_model_can_only_reference_local_actions(tmp_path: Path, valid: bool) -> 
     assert (
         len(wire.bodies) == 1 and "3 примера" in wire.bodies[0]["input"][1]["content"]
     )
-    assert ("Предложение AI" if valid else "Неверный формат") in draft.text
     assert "Убрать" not in draft.text and "16:00" not in draft.text
-    assert "06.10.2026" in draft.text and not documents(tmp_path)
+    assert "06.10.2026" in draft.text
+    if valid:
+        assert len(documents(tmp_path)) == 3 and "Отменить всё" in visible(draft)
+    else:
+        assert "Неверный формат" in draft.text and not documents(tmp_path)
+        app.click(draft, "Отмена")
+        app.click(draft, "Создать всё")
+    saved = documents(tmp_path)
     app.restart()
     app.message(phrase)
-    app.click(draft, "Отмена")
-    app.click(draft, "Создать всё")
-    assert not documents(tmp_path)
+    assert documents(tmp_path) == saved
     assert "$14,97" in app.message("/budget", 4).text and len(wire.bodies) == 1
     app.message("/save_private", 5)
     closed = app.message(phrase, 6)
     assert "🔒" in closed.text and len(wire.bodies) == 1
     app.click(closed, "Сохранить оригинал")
-    assert app.read()["body"] == phrase and app.read()["private"]
+    assert (
+        documents(tmp_path)[phrase]["private"]
+        and len(documents(tmp_path)) == len(saved) + 1
+    )
 
 
 @pytest.mark.parametrize("keep", [True, False])
@@ -276,13 +284,12 @@ def test_private_mode_invalidates_saved_ai_action_even_after_exit(
 def test_reply_rechecks_each_published_plan_item(tmp_path: Path) -> None:
     wire = ProviderCapture({"note": 1, "tasks": [2]})
     app = Scenario(tmp_path, provider=wire.provider("Fast"))
-    draft = app.message(IDEA + " Завтра проверить документы")
-    app.click(draft, "Создать всё")
-    reply(app, "Выборка мала. Завтра проверить 5 примеров", 3, 2)
-    assert len(wire.bodies) == 1 and "Выборка" in wire.bodies[0]["input"][1]["content"]
-    task = next(
+    app.message(IDEA + " Завтра проверить документы")
+    (task,) = (
         path for path in tmp_path.rglob("*.md") if "type: task" in path.read_text()
     )
+    reply(app, "Выборка мала. Завтра проверить 5 примеров", 3, 2)
+    assert len(wire.bodies) == 1 and "Выборка" in wire.bodies[0]["input"][1]["content"]
     closed = tmp_path / "Закрыто"
     closed.mkdir()
     (closed / ".private").touch()
@@ -441,6 +448,7 @@ def test_mixed_voice_retains_only_selected_original(
         (audio,) = vault.rglob("*.ogg")
         assert audio.read_bytes() == AUDIO
         assert f"{IDEA}\n\n![[{audio.relative_to(vault)}]]" in files
+        app.click(app.messages[-1], "Подробнее")
         app.click(app.messages[-1], "Открыть заметку")
         assert IDEA in app.messages[-1].text
     else:

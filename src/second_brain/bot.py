@@ -101,6 +101,7 @@ from second_brain.task_actions import (
     remember_prompt,
 )
 from second_brain.task_batches import BatchReceipt
+from second_brain.task_batches import details as batch_details
 from second_brain.task_conflicts import repeat_choice
 from second_brain.task_context import context_request
 from second_brain.task_lists import (
@@ -733,6 +734,22 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if match := re.fullmatch(r"set:([0-9a-f]{32}):(\d{1,4})", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            session = TaskSession(database, vault, bot.id, owner_id)
+            batch_page = await asyncio.to_thread(
+                batch_details, session, UUID(match[1]), int(match[2]), clock()
+            )
+            if batch_page:
+                await bot.edit_message_text(
+                    batch_page.text,
+                    chat_id=owner_id,
+                    message_id=message.message_id,
+                    reply_markup=batch_page.markup,
+                    entities=heading(batch_page.text),
+                )
+            return
         if match := re.fullmatch(r"(undo|restore):([0-9a-f]{32})", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1339,9 +1356,7 @@ def create_dispatcher(
                     await send_pages(
                         bot,
                         outcome.text,
-                        note_buttons(outcome.note).inline_keyboard
-                        if outcome.note
-                        else None,
+                        outcome.markup.inline_keyboard if outcome.markup else None,
                         key=card,
                     )
                     if outcome.complete:

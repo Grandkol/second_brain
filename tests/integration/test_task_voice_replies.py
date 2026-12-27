@@ -17,7 +17,7 @@ from tests.test_capture import incoming
 
 pytestmark = pytest.mark.usefixtures("database")
 
-PLAN = "Завтра в 10 позвонить, в 14 забрать заказ, вечером купить продукты"
+PLAN = "Завтра в 10 позвонить, в 14 забрать заказ, вечером купить продукты или хлеб"
 
 
 def respond(app: Scenario, prompt: int, number: int = 4) -> None:
@@ -306,7 +306,7 @@ def test_first_part_of_long_voice_edit_prompt_keeps_the_same_draft(
     vault = tmp_path / "server"
     vault.mkdir()
     app = Scenario(vault, speech=Speech(tmp_path / "spool", lambda _: "В 15-0-0."))
-    preview = app.message("Купить хлеб, завтра в 14 забрать " + "т" * 3800)
+    preview = app.message("Купить хлеб или булочки, завтра в 14 забрать " + "т" * 3800)
     first = len(app.messages)
     app.click(preview, "Изменить 2")
     assert len(app.messages) > first + 1 and "Строка 2" in app.messages[first].text

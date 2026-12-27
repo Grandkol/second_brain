@@ -7,9 +7,10 @@ from unittest.mock import patch
 from uuid import UUID
 
 import pytest
+from aiogram.methods import SendMessage
 from ruamel.yaml import YAML
 
-from tests.integration.scenario import visible
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_natural_dates import december
 from tests.integration.test_task_obsidian import proof
 from tests.integration.test_task_personal_time import answer
@@ -21,11 +22,33 @@ pytestmark = pytest.mark.usefixtures("database")
 PLAN = "Завтра в 10 позвонить, в 14 забрать заказ, вечером купить продукты, а в пятницу оплатить интернет"
 
 
+def registered_plan(app: Scenario, text: str) -> SendMessage:
+    """Replay the first delivery of a pre-3.3.1 registration after restart."""
+    import psycopg
+
+    from second_brain.delivery import Capture, MessageKey, register_capture
+    from tests.integration.scenario import DB
+
+    command = text.startswith("/task ")
+    with psycopg.connect(DB) as db:
+        register_capture(
+            db,
+            MessageKey(app.bot.id, OWNER, 2),
+            Capture(
+                app.sent,
+                text.removeprefix("/task "),
+                "task" if command else "note",
+                classify=not command,
+            ),
+        )
+    return app.message(text)
+
+
 def test_list_preview_and_cancellation_leave_existing_schedule(tmp_path: Path) -> None:
     app = december(tmp_path)
     app.message("/task Завтра в 11 проверить сервер", 1)
     original = app.read()
-    preview = app.message(PLAN)
+    preview = registered_plan(app, PLAN)
     for expected in (
         "1. Завтра в 10 позвонить\nСрок · 20.12.2026 10:00",
         "2. в 14 забрать заказ\nСрок · 20.12.2026 14:00",
@@ -54,7 +77,7 @@ def test_edit_one_entry_through_restart_and_reject_stale_replies(
     tmp_path: Path,
 ) -> None:
     app = december(tmp_path)
-    initial = app.message("/task " + PLAN)
+    initial = registered_plan(app, "/task " + PLAN)
     app.click(initial, "Изменить 2")
     assert "Ответьте" in app.messages[-1].text
     app.restart()
@@ -89,7 +112,7 @@ def task_files(vault: Path) -> dict[str, dict[str, object]]:
 
 def test_confirm_preserves_original_and_delivers_independently(tmp_path: Path) -> None:
     app = december(tmp_path)
-    preview = app.message(PLAN)
+    preview = registered_plan(app, PLAN)
     app.click(preview, "Изменить 2")
     answer(app, "в 16:30 забрать посылку", 102)
     edited = app.messages[-1]
@@ -137,7 +160,7 @@ def test_resume_unfinished_rows_after_obsidian_edit(
     app.fast = fast
     app.restart()
     app.message(mode, 1)
-    preview = app.message(PLAN)
+    preview = registered_plan(app, PLAN)
     assert "🔒" in preview.text
     link = os.link
 
@@ -197,7 +220,7 @@ def test_private_draft_does_not_cross_mode_change(tmp_path: Path) -> None:
     app.fast = fast
     app.restart()
     app.message("/private_on", 1)
-    preview = app.message(PLAN)
+    preview = registered_plan(app, PLAN)
     app.click(preview, "Изменить 2")
     app.message("/private_off", 3)
     app.restart()
@@ -218,7 +241,7 @@ def test_signals_use_saved_preferences_and_expired_rows_require_correction(
     app = december(tmp_path)
     app.message("/settings напоминания звонок отключить", 1)
     text = "Сегодня в 17 позвонить, в 19 купить хлеб, напомни за 15 минут"
-    preview = app.message(text)
+    preview = registered_plan(app, text)
     assert "Без отдельного напоминания" in preview.text
     assert "Напоминание · 19.12.2026 18:45" in preview.text
     app.message("/settings напоминания звонок сбросить", 3)
@@ -243,7 +266,7 @@ def test_repeat_before_confirmation_keeps_buttons_and_literal_note(
     app = december(tmp_path)
     app.message("/note " + PLAN, 1)
     assert app.read()["body"] == PLAN
-    preview = app.message(PLAN)
+    preview = registered_plan(app, PLAN)
     app.message(PLAN)
     app.click(preview, "Создать все")
     assert len(list(tmp_path.rglob("*.md"))) == 5
@@ -257,7 +280,7 @@ def test_receipt_replay_drops_temporary_batch_contents(tmp_path: Path) -> None:
     app = december(tmp_path)
     app.message("/save_private", 1)
     phrase = "Купить Изумруд, позвонить"
-    preview = app.message(phrase)
+    preview = registered_plan(app, phrase)
     app.click(preview, "Создать все")
     receipt = app.messages[-1].text
     assert "Задачи сохранены" in receipt and "🔒" in receipt
@@ -274,7 +297,7 @@ def test_receipt_replay_drops_temporary_batch_contents(tmp_path: Path) -> None:
 def test_explicit_task_intent_previews_actions(tmp_path: Path, command: bool) -> None:
     app = december(tmp_path)
     if command:
-        app.message("/task Личные дела: купить хлеб, позвонить другу")
+        registered_plan(app, "/task Личные дела: купить хлеб, позвонить другу")
     else:
         choice = app.message("Купить хлеб, позвонить другу?")
         app.click(choice, "Создать задачу")
@@ -310,7 +333,7 @@ def test_correct_hour_preserves_task_details(
     tmp_path: Path, first: str, expected: dict[str, object]
 ) -> None:
     app = december(tmp_path)
-    preview = app.message(first + ", купить хлеб")
+    preview = registered_plan(app, first + ", купить хлеб")
     app.click(preview, "Изменить 1")
     answer(app, "в 15", 102)
     app.click(app.messages[-1], "Создать все")
@@ -324,7 +347,7 @@ def test_overlaps_after_batch_creation_only_once(
 ) -> None:
     app = december(tmp_path)
     phrase = "Завтра с 14 до 16 провести встречу, с 15 до 17 провести занятие"
-    preview = app.message(phrase)
+    preview = registered_plan(app, phrase)
     if interrupt:
         link = os.link
 
@@ -351,7 +374,7 @@ def test_long_preview_and_edit_survive_telegram_outage(tmp_path: Path) -> None:
     phrase = "Купить " + ("т" * 4000) + ", позвонить"
     with patch.object(app, "exchange", side_effect=OSError):
         with pytest.raises(OSError):
-            app.message(phrase)
+            registered_plan(app, phrase)
         app.restart()
     app.restart()
     assert phrase[:4007] in "".join(m.text for m in app.messages)
@@ -367,7 +390,7 @@ def test_large_batch_keeps_edit_buttons_reachable(tmp_path: Path) -> None:
     from aiogram.types import InlineKeyboardMarkup
 
     app = december(tmp_path)
-    app.message(", ".join(f"Купить вещь №{i}" for i in range(110)))
+    registered_plan(app, ", ".join(f"Купить вещь №{i}" for i in range(110)))
     controls = []
     for msg in app.messages:
         assert len(msg.text) <= 4096
@@ -392,7 +415,7 @@ def test_large_batch_keeps_edit_buttons_reachable(tmp_path: Path) -> None:
 def test_typo_in_batch_requires_day_before_confirmation(tmp_path: Path) -> None:
     app = december(tmp_path)
     first = "Завтрраа в 17:45 позвонить"
-    preview = app.message(first + ", купить хлеб")
+    preview = registered_plan(app, first + ", купить хлеб")
     assert "Уточните дату" in preview.text and not task_files(tmp_path)
     app.click(preview, "Изменить 1")
     answer(app, "завтра", 102)
