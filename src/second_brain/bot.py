@@ -81,6 +81,7 @@ from second_brain.reminders import interrupted, send_due
 from second_brain.series import series_hint
 from second_brain.source_matches import choose_match
 from second_brain.source_revisions import choose_revision
+from second_brain.summaries import configure_summaries, process_summary, summary_menu
 from second_brain.summary_pages import Entry, read_page
 from second_brain.task_actions import (
     DatePrompt,
@@ -705,6 +706,15 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if data.startswith("sm:"):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            page = await asyncio.to_thread(summary_menu, ai, data)
+            await page.send(bot, owner_id, database)
+            return
         if data.startswith("ai:"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1047,6 +1057,15 @@ def create_dispatcher(
                     await asyncio.to_thread(
                         speech.clean, database, bot.id, owner_id, clock()
                     )
+                await asyncio.to_thread(
+                    configure_summaries,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                )
                 ids = await asyncio.to_thread(unanswered, database, bot.id, owner_id)
                 tokens = await asyncio.to_thread(
                     pending_actions, database, bot.id, owner_id
@@ -1427,6 +1446,15 @@ async def run_bot(
                         await bot.send_message(owner_id, warning)
             await asyncio.sleep(1)
 
+    async def summaries() -> None:
+        await schedules_ready.wait()
+        ai = AI(TaskSession(database, vault, bot.id, owner_id), provider, clock)
+        while True:
+            with suppress(psycopg.OperationalError, TelegramAPIError, OSError):
+                if await process_summary(bot, ai):
+                    continue
+            await asyncio.sleep(1)
+
     async def articles() -> None:
         await schedules_ready.wait()
         while True:
@@ -1503,6 +1531,8 @@ async def run_bot(
             asyncio.create_task(reports()),
             asyncio.create_task(refresh()),
         ]
+        if provider:
+            jobs.append(asyncio.create_task(summaries()))
         if speech:
             jobs.append(asyncio.create_task(expire_voice()))
         try:

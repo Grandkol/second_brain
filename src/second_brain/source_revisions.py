@@ -124,8 +124,18 @@ def request_check(
     return Receipt("Проверю обновление и покажу разницу.")
 
 
+def summary_button(identifier: UUID) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text="Конспект", callback_data=f"sm:open:{identifier.hex}"
+    )
+
+
 def controls(identifier: UUID) -> InlineKeyboardMarkup:
-    return buttons(identifier, check="Проверить обновление", history="История версий")
+    options = buttons(
+        identifier, check="Проверить обновление", history="История версий"
+    )
+    options.inline_keyboard.append([summary_button(identifier)])
+    return options
 
 
 def original(db: Connection, note: Note) -> str:
@@ -747,7 +757,7 @@ def install(session: TaskSession, token: UUID) -> Receipt:
     try:
         with psycopg.connect(session.database) as db:
             row = db.execute(
-                """SELECT note_id,matched,permission,expected,candidate,updated,source_path,snapshot,evidence FROM source_revisions
+                """SELECT note_id,matched,permission,expected,candidate,updated,source_path,snapshot,evidence,scope FROM source_revisions
                 JOIN telegram_captures USING(note_id) WHERE token=%s AND bot_id=%s AND chat_id=%s AND state IN ('publishing','resume')
                 FOR UPDATE OF source_revisions""",
                 (token, session.bot_id, session.owner_id),
@@ -764,6 +774,7 @@ def install(session: TaskSession, token: UUID) -> Receipt:
                 path,
                 previous,
                 evidence,
+                scope,
             ) = row
             note = read_note(db, session, identifier, article=True)
             if matched and not pending_match(db, session, matched, identifier):
@@ -830,6 +841,10 @@ def install(session: TaskSession, token: UUID) -> Receipt:
                     "UPDATE article_jobs SET warning=%s,bookmark=false WHERE note_id=%s",
                     ("reason" in frontmatter(raw)[0], matched),
                 )
+            if not scope.startswith("restore"):
+                from second_brain.summaries import enqueue
+
+                receipt += enqueue(db, vault, identifier, matched)
             return finish(
                 db, token, matched, receipt, saved=note._replace(raw=raw), vault=vault
             )

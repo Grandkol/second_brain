@@ -1,0 +1,492 @@
+"""Durable per-edition summaries. Network waits never hold a transaction."""
+
+import asyncio
+import re
+from decimal import Decimal
+from pathlib import Path
+from uuid import UUID, uuid4, uuid5
+
+import psycopg
+from aiogram import Bot
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from psycopg.types.json import Jsonb
+
+from second_brain.ai import AI, STATES, dollars
+from second_brain.article_access import allowed
+from second_brain.article_documents import Receipt, check_identity
+from second_brain.bulk import grouped
+from second_brain.notes import button
+from second_brain.source_matches import INVALID
+from second_brain.summary_evidence import INSTRUCTIONS, checked, render
+from second_brain.summary_source import Source, chunks, source
+from second_brain.task_versions import Connection, TaskSession
+from second_brain.tasks import frontmatter
+from second_brain.vault import publish_file
+
+
+def initialize_summaries(db: Connection) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS summary_settings (
+            bot_id bigint,owner_id bigint,test boolean NOT NULL, available boolean NOT NULL,preview boolean NOT NULL DEFAULT false,
+            PRIMARY KEY(bot_id,owner_id)
+        );
+        CREATE TABLE IF NOT EXISTS source_summaries (
+            id uuid PRIMARY KEY, bot_id bigint,owner_id bigint,test boolean,
+            source_id uuid NOT NULL,origin uuid NOT NULL, version int NOT NULL,digest text NOT NULL,
+            state text NOT NULL DEFAULT 'waiting', base text,jobs uuid[] NOT NULL,
+            parts jsonb NOT NULL DEFAULT '[]', model text,direct boolean NOT NULL DEFAULT false,
+            position bigint GENERATED ALWAYS AS IDENTITY,
+            UNIQUE(bot_id,owner_id,test,source_id,version)
+        )
+    """)
+
+
+def configure_summaries(ai: AI) -> None:
+    with psycopg.connect(ai.session.database) as db:
+        state = ai.lock(db)
+        db.execute(
+            """INSERT INTO summary_settings VALUES (%s,%s,%s,%s)
+          ON CONFLICT(bot_id,owner_id) DO UPDATE SET test=excluded.test,available=excluded.available""",
+            (*ai.owner, ai.connected(state._replace(enabled=True, failure=""))),
+        )
+
+
+def enqueue(
+    db: Connection,
+    vault: Path,
+    identifier: UUID,
+    origin: UUID | None = None,
+    *,
+    direct: bool = False,
+) -> str:
+    row = db.execute(
+        """SELECT s.bot_id,s.owner_id,s.test FROM telegram_captures t
+        JOIN summary_settings s ON s.bot_id=t.bot_id AND s.owner_id=t.chat_id
+        JOIN ai_accounts a ON (a.bot_id,a.owner_id,a.test)=(s.bot_id,s.owner_id,s.test)
+        WHERE t.note_id=%s AND s.available AND a.enabled AND a.failure='' AND NOT t.private""",
+        (identifier,),
+    ).fetchone()
+    if not row:
+        return ""
+    try:
+        material = source(db, TaskSession("", vault, *row[:2]), identifier)
+    except INVALID:
+        return ""
+    if not material.blocks:
+        return "\nНет текста для конспекта."
+    key = uuid4()
+    db.execute(
+        """INSERT INTO source_summaries(id,bot_id,owner_id,test,source_id,origin,version,digest,jobs,direct)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (
+            key,
+            *row,
+            identifier,
+            origin or identifier,
+            material.version,
+            material.digest,
+            [uuid5(key, str(i)) for i, _ in enumerate(chunks(material.blocks))],
+            direct,
+        ),
+    )
+    return ""
+
+
+def write(db: Connection, ai: AI, key: UUID, material: Source, base: str) -> str:
+    vault = ai.session.vault
+    try:
+        check_identity(vault, material.path, key)
+        publish_file(vault, material.path, base.encode())
+        state = "ready"
+    except OSError:
+        state = "disk"
+    db.execute("UPDATE source_summaries SET state=%s WHERE id=%s", (state, key))
+    return state
+
+
+def run(ai: AI) -> Receipt | None:
+    with psycopg.connect(ai.session.database, autocommit=True) as db:
+        row = db.execute(
+            """SELECT id FROM source_summaries s JOIN article_jobs a ON a.note_id=s.origin
+            WHERE bot_id=%s AND owner_id=%s AND test=%s AND state IN ('waiting','running','publishing','paused')
+            AND a.notified ORDER BY direct DESC, a.period IS NOT NULL, position LIMIT 1""",
+            ai.owner,
+        ).fetchone()
+        if not row:
+            return None
+        key = row[0]
+        # Session lock survives commits, is released on disconnect and does not
+        # block cancellation, accounting or Telegram updates while waiting for AI.
+        locked = db.execute(
+            "SELECT pg_try_advisory_lock(hashtextextended(%s,0))", (key.hex,)
+        ).fetchone()
+        if not locked or not locked[0]:
+            return None
+        row = db.execute(
+            """SELECT source_id,digest,jobs,base,parts,model,direct,state,origin
+            FROM source_summaries WHERE id=%s AND state IN ('waiting','running','publishing','paused')""",
+            (key,),
+        ).fetchone()
+        if not row:
+            return None
+        identifier, digest, jobs, base, parts, model, direct, state, origin = row
+        if not direct and not base and ai.paused():
+            db.execute("UPDATE source_summaries SET state='paused' WHERE id=%s", (key,))
+            return None
+
+        def permitted(conn: Connection) -> bool:
+            return (
+                source(conn, ai.session, identifier).digest == str(digest)
+                and (origin == identifier or allowed(conn, ai.session.vault, origin))
+                and conn.execute(
+                    "SELECT 1 FROM source_summaries WHERE id=%s AND state <> 'cancelled'",
+                    (key,),
+                ).fetchone()
+                is not None
+            )
+
+        try:
+            material = source(db, ai.session, identifier)
+            if material.digest != digest:
+                raise ValueError("Changed source")
+            if not base:
+                with db.transaction():
+                    choice = ai.model(ai.lock(db), "summary")
+                if model and (not choice or model != choice.name):
+                    db.execute(
+                        "UPDATE source_summaries SET state='stale' WHERE id=%s", (key,)
+                    )
+                    return Receipt(STATUS["stale"])
+                if not db.execute(
+                    "UPDATE source_summaries SET state='running' WHERE id=%s AND state=%s",
+                    (key, state),
+                ).rowcount:
+                    return None
+                index = len(parts)
+                sections = chunks(material.blocks)
+                part = sections[index]
+                result = ai.ask(
+                    jobs[index],
+                    "summary",
+                    {"kind": material.kind, "blocks": part},
+                    INSTRUCTIONS,
+                    permitted,
+                    background=not direct,
+                )
+                if result.value is None:
+                    db.execute(
+                        "UPDATE source_summaries SET state=%s WHERE id=%s",
+                        (result.status, key),
+                    )
+                    if result.status == "running":
+                        return None
+                    return summary_menu(ai, f"sm:card:{key.hex}")
+                attempt = db.execute(
+                    "SELECT model FROM ai_attempts WHERE job=%s LIMIT 1", (jobs[index],)
+                ).fetchone()
+                assert attempt
+                if model and model != attempt[0] or not permitted(db):
+                    raise ValueError("Changed policy")
+                model = attempt[0]
+                parts.append(checked(result.value, part, material.blocks))
+                if len(parts) < len(jobs):
+                    db.execute(
+                        "UPDATE source_summaries SET state='waiting',parts=%s,model=%s WHERE id=%s",
+                        (Jsonb(parts), model, key),
+                    )
+                    return Receipt("")
+                if not any(p["claims"] for p in parts):
+                    db.execute(
+                        "UPDATE source_summaries SET state='invalid' WHERE id=%s",
+                        (key,),
+                    )
+                    return Receipt("Нужна проверка · нет подтверждённых утверждений.")
+                # Assembly is local and free. Persist exact proposed bytes before disk I/O.
+                base = render(ai, key, material, parts, model)
+                db.execute(
+                    "UPDATE source_summaries SET state='publishing',base=%s,parts='[]',model=%s WHERE id=%s",
+                    (base, model, key),
+                )
+            if not permitted(db):
+                raise ValueError("Changed source")
+            setting = db.execute(
+                "SELECT preview FROM summary_settings WHERE bot_id=%s AND owner_id=%s",
+                ai.owner[:2],
+            ).fetchone()
+            if setting and setting[0]:
+                db.execute(
+                    "UPDATE source_summaries SET state='preview' WHERE id=%s", (key,)
+                )
+            else:
+                if write(db, ai, key, material, base) == "ready" and grouped(
+                    db, origin
+                ):
+                    return Receipt("")
+        except INVALID:
+            db.execute("UPDATE source_summaries SET state='denied' WHERE id=%s", (key,))
+            return CLOSED
+    return summary_menu(ai, f"sm:card:{key.hex}")
+
+
+async def process_summary(bot: Bot, ai: AI) -> bool:
+    receipt = await asyncio.to_thread(run, ai)
+    if not receipt:
+        return False
+    await receipt.send(bot, ai.session.owner_id, ai.session.database)
+    return True
+
+
+def control(label: str, action: str, key: UUID) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=label, callback_data=f"sm:{action}:{key.hex}")
+
+
+STATUS = {
+    **STATES,
+    "disk": "Ошибка записи · проверьте свободное место и имя файла",
+    "preview": "Предпросмотр",
+    "publishing": "Запись",
+    "invalid": "Нужна проверка",
+    "ready": "Конспект готов",
+}
+CLOSED = Receipt("Проверьте доступ и версию материала.")
+
+
+def queue(db: Connection, ai: AI, start: int) -> Receipt:
+    lines = ["Конспекты"]
+    rows = []
+    for i, (key, identifier, digest, state) in enumerate(
+        db.execute(
+            """SELECT id,source_id,digest,state FROM source_summaries
+           WHERE bot_id=%s AND owner_id=%s AND test=%s ORDER BY position DESC LIMIT 11 OFFSET %s""",
+            (*ai.owner, start),
+        ),
+        start + 1,
+    ):
+        if i > start + 10:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="Далее", callback_data=f"sm:queue:{start + 10}"
+                    )
+                ]
+            )
+            break
+        try:
+            material = source(db, ai.session, identifier)
+        except INVALID:
+            continue
+        if material.digest != digest:
+            continue
+        lines.append(f"{i}. {material.title[:80]} · {STATUS[state]}")
+        rows.append([control(f"Открыть конспект {i}", "card", key)])
+    if start:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="Назад", callback_data=f"sm:queue:{max(0, start - 10)}"
+                )
+            ]
+        )
+    return Receipt(
+        "\n".join(lines) if rows else "Нет доступных конспектов.",
+        InlineKeyboardMarkup(inline_keyboard=rows) if rows else None,
+    )
+
+
+def summary_menu(ai: AI, data: str) -> Receipt:
+    with psycopg.connect(ai.session.database) as db:
+        if data in ("sm:preview:0", "sm:preview:1"):
+            db.execute(
+                "UPDATE summary_settings SET preview=%s WHERE bot_id=%s AND owner_id=%s",
+                (data.endswith("1"), *ai.owner[:2]),
+            )
+            return Receipt(
+                "Предпросмотр включён."
+                if data.endswith("1")
+                else "Предпросмотр выключен."
+            )
+        if browse := re.fullmatch(r"sm:queue(?::(\d{1,8}))?", data):
+            return queue(db, ai, int(browse[1] or "0"))
+        match = re.fullmatch(
+            r"sm:(card|read|cite|save|resume|cancel|open|start)([a-f0-9]{0,16}):([a-f0-9]{32})",
+            data,
+        )
+        if not match:
+            return CLOSED
+        action, key = match[1], UUID(match[3])
+        if action in ("open", "start"):
+            try:
+                subject = source(db, ai.session, key)
+            except INVALID:
+                return CLOSED
+            previous = db.execute(
+                """SELECT id FROM source_summaries WHERE bot_id=%s AND owner_id=%s AND test=%s
+               AND source_id=%s AND version=%s""",
+                (*ai.owner, key, subject.version),
+            ).fetchone()
+            if previous:
+                key = previous[0]
+                action = "card"
+            else:
+                if not subject.blocks:
+                    return Receipt("Нет текста для конспекта.")
+                if not ai.enabled():
+                    return Receipt("AI отключён.")
+                parts = chunks(subject.blocks)
+                price = ai.estimate("summary", {"blocks": parts[0]}, INSTRUCTIONS)
+                if price is None:
+                    return Receipt("Нет модели или тарифа.")
+                stamp = subject.digest[:16]
+                if action == "open":
+                    return Receipt(
+                        f"Версия {subject.version} · {subject.scope} · до {dollars(price * len(parts))}",
+                        InlineKeyboardMarkup(
+                            inline_keyboard=[
+                                [control("Создать конспект", "start" + stamp, key)]
+                            ]
+                        ),
+                    )
+                if match[2] != stamp:
+                    return CLOSED
+                enqueue(db, ai.session.vault, key, direct=True)
+                return Receipt("Конспект в очереди.")
+        row = db.execute(
+            """SELECT source_id,digest,jobs,base,state,jsonb_array_length(parts),origin FROM source_summaries
+           WHERE bot_id=%s AND owner_id=%s AND test=%s AND id=%s FOR UPDATE""",
+            (*ai.owner, key),
+        ).fetchone()
+        if not row:
+            return CLOSED
+        identifier, digest, jobs, base, state, count, origin = row
+        try:
+            material = source(db, ai.session, identifier)
+            if material.digest != digest or (
+                origin != identifier and not allowed(db, ai.session.vault, origin)
+            ):
+                return CLOSED
+            if state not in ("ready", "preview", "disk"):
+                options = []
+                if state in (
+                    "budget",
+                    "paused",
+                    "temporary",
+                    "key",
+                    "disabled",
+                    "unavailable",
+                    "approval",
+                ):
+                    if action == "resume":
+                        db.execute(
+                            "UPDATE source_summaries SET state='waiting',direct=true WHERE id=%s",
+                            (key,),
+                        )
+                        return Receipt("Конспект в очереди.")
+                    options.append([control("Продолжить конспект", "resume", key)])
+                if state in (
+                    "waiting",
+                    "paused",
+                    "budget",
+                    "approval",
+                    "temporary",
+                    "key",
+                ):
+                    if action == "cancel":
+                        db.execute(
+                            "UPDATE source_summaries SET state='cancelled' WHERE id=%s",
+                            (key,),
+                        )
+                        return Receipt("Конспект отменён.")
+                    options.append([control("Отменить конспект", "cancel", key)])
+                text = f"{material.title} · {STATUS[state]}\nОбработано частей — {count} из {len(jobs)}. Пропущены части {count + 1}–{len(jobs)}."
+                if state in ("temporary", "key", "approval"):
+                    text += "\nСначала откройте /ai → Очередь и проверьте попытку."
+                return Receipt(
+                    text,
+                    InlineKeyboardMarkup(inline_keyboard=options) if options else None,
+                )
+            if action == "save" and state in ("preview", "disk"):
+                if match[2] != material.note.version[:16]:
+                    return Receipt("Источник изменился. Откройте предпросмотр заново.")
+                state = write(db, ai, key, material, base)
+            return card(
+                db,
+                key,
+                material,
+                base,
+                state,
+                jobs,
+                action,
+                int(match[2] or 0) if action in ("read", "cite") else 0,
+            )
+        except INVALID:
+            return CLOSED
+
+
+def costs(db: Connection, jobs: list[UUID]) -> tuple[Decimal, Decimal]:
+    totals = db.execute(
+        """SELECT coalesce(sum(actual),0),coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0)
+        FROM ai_attempts WHERE job=ANY(%s)""",
+        (jobs,),
+    ).fetchone()
+    assert totals
+    return Decimal(totals[0]), Decimal(totals[1])
+
+
+def card(
+    db: Connection,
+    key: UUID,
+    material: Source,
+    base: str,
+    state: str,
+    jobs: list[UUID],
+    action: str,
+    index: int,
+) -> Receipt:
+    fields, body = frontmatter(base.encode())
+    evidence = fields["evidence"]
+    assert isinstance(evidence, list)
+    claim = evidence[0]
+    rows = [[control("К карточке", "card", key)]]
+    if action == "cite":
+        if index >= len(evidence):
+            return CLOSED
+        item = evidence[index]
+        paragraph = material.blocks[item["block"]]
+        start = max(0, paragraph.find(item["text"]) - 500)
+        text = (
+            f"Версия {material.version} · {item['block']}\n\n"
+            + paragraph[start : start + 1800]
+        )
+    elif action == "read":
+        pages = [body[i : i + 700] for i in range(0, len(body), 700)]
+        if index >= len(pages):
+            return CLOSED
+        text = f"{index + 1} из {len(pages)}\n\n" + pages[index]
+        if index:
+            rows.append([control("Назад", f"read{index - 1}", key)])
+        if index + 1 < len(pages):
+            rows.append([control("Далее", f"read{index + 1}", key)])
+        for i, item in enumerate(evidence):
+            if item["block"] in pages[index]:
+                rows.append([control(f"Фрагмент {i + 1}", f"cite{i}", key)])
+    else:
+        cost = costs(db, jobs)[0]
+        text = f"{material.title} · {STATUS[state]}\n\n{claim['text']}\n\nОграничение — {fields['limitation']}\nВерсия {material.version} · {material.scope} · {dollars(cost)}\n{fields['verification']}"
+        rows = [
+            [control("Читать конспект", "read", key)],
+            [control("Показать фрагмент", "cite", key)],
+            [button("Оригинал", "open", material.note.identifier)],
+        ]
+        if state in ("preview", "disk"):
+            rows.append(
+                [
+                    control(
+                        "Сохранить конспект"
+                        if state == "preview"
+                        else "Завершить запись",
+                        f"save{material.note.version[:16]}",
+                        key,
+                    )
+                ]
+            )
+    return Receipt(text, InlineKeyboardMarkup(inline_keyboard=rows))

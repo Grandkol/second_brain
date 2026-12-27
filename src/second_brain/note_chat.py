@@ -154,7 +154,7 @@ def page(
             )
         rows.append(pages)
     if article or note.forwarded:
-        from second_brain.source_revisions import buttons, controls
+        from second_brain.source_revisions import buttons, controls, summary_button
 
         versions = (
             controls(identifier)
@@ -162,6 +162,8 @@ def page(
             else buttons(identifier, history="История версий")
         )
         rows.extend(versions.inline_keyboard)
+        if note.forwarded:
+            rows.append([summary_button(identifier)])
     if note.forwarded:
         rows.extend(forward_actions(db, identifier))
     if not article:
