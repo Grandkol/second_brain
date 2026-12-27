@@ -177,7 +177,7 @@ def totals_for_summaries(
     return (
         (
             f"{title} · Готово — {ready} · Ожидают — {pending}\n"
-            f"Расходы на AI — {dollars(paid)} · Резерв — {dollars(reserved)}"
+            f"Расходы на AI — {dollars(paid, exact=True)} · Резерв — {dollars(reserved, exact=True)}"
         ),
         keys,
     )

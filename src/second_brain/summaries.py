@@ -34,7 +34,7 @@ def initialize_summaries(db: Connection) -> None:
             id uuid PRIMARY KEY, bot_id bigint,owner_id bigint,test boolean,
             source_id uuid NOT NULL,origin uuid NOT NULL, version int NOT NULL,digest text NOT NULL,
             state text NOT NULL DEFAULT 'waiting', base text,jobs uuid[] NOT NULL,
-            parts jsonb NOT NULL DEFAULT '[]', model text,direct boolean NOT NULL DEFAULT false,
+            access_epoch bigint NOT NULL, parts jsonb NOT NULL DEFAULT '[]', model text,direct boolean NOT NULL DEFAULT false,
             position bigint GENERATED ALWAYS AS IDENTITY,
             UNIQUE(bot_id,owner_id,test,source_id,version)
         )
@@ -60,14 +60,16 @@ def enqueue(
     direct: bool = False,
 ) -> str:
     row = db.execute(
-        """SELECT s.bot_id,s.owner_id,s.test FROM telegram_captures t
+        """SELECT s.bot_id,s.owner_id,s.test,a.access_epoch,j.bookmark FROM telegram_captures t JOIN article_jobs j USING(note_id)
         JOIN summary_settings s ON s.bot_id=t.bot_id AND s.owner_id=t.chat_id
         JOIN ai_accounts a ON (a.bot_id,a.owner_id,a.test)=(s.bot_id,s.owner_id,s.test)
         WHERE t.note_id=%s AND s.available AND a.enabled AND a.failure='' AND NOT t.private""",
         (identifier,),
     ).fetchone()
-    if not row:
+    if not row or (origin and not allowed(db, vault, origin)):
         return ""
+    if row[4]:
+        return "\nНет текста для конспекта."
     try:
         material = source(db, TaskSession("", vault, *row[:2]), identifier)
     except INVALID:
@@ -76,11 +78,11 @@ def enqueue(
         return "\nНет текста для конспекта."
     key = uuid4()
     db.execute(
-        """INSERT INTO source_summaries(id,bot_id,owner_id,test,source_id,origin,version,digest,jobs,direct)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+        """INSERT INTO source_summaries(id,bot_id,owner_id,test,access_epoch,source_id,origin,version,digest,jobs,direct)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
         (
             key,
-            *row,
+            *row[:4],
             identifier,
             origin or identifier,
             material.version,
@@ -109,7 +111,7 @@ def run(ai: AI) -> Receipt | None:
         row = db.execute(
             """SELECT id FROM source_summaries s JOIN article_jobs a ON a.note_id=s.origin
             WHERE bot_id=%s AND owner_id=%s AND test=%s AND state IN ('waiting','running','publishing','paused')
-            AND a.notified ORDER BY direct DESC, a.period IS NOT NULL, position LIMIT 1""",
+            AND (a.notified OR a.notify_failures>0) ORDER BY direct DESC, a.period IS NOT NULL, position LIMIT 1""",
             ai.owner,
         ).fetchone()
         if not row:
@@ -139,7 +141,8 @@ def run(ai: AI) -> Receipt | None:
                 source(conn, ai.session, identifier).digest == str(digest)
                 and (origin == identifier or allowed(conn, ai.session.vault, origin))
                 and conn.execute(
-                    "SELECT 1 FROM source_summaries WHERE id=%s AND state <> 'cancelled'",
+                    """SELECT 1 FROM source_summaries s JOIN ai_accounts a USING(bot_id,owner_id,test)
+                    WHERE id=%s AND state <> 'cancelled' AND s.access_epoch=a.access_epoch""",
                     (key,),
                 ).fetchone()
                 is not None
@@ -200,14 +203,14 @@ def run(ai: AI) -> Receipt | None:
                         "UPDATE source_summaries SET state='invalid' WHERE id=%s",
                         (key,),
                     )
-                    return Receipt("Нужна проверка · нет подтверждённых утверждений.")
+                    return summary_menu(ai, f"sm:card:{key.hex}")
                 # Assembly is local and free. Persist exact proposed bytes before disk I/O.
                 base = render(ai, key, material, parts, model)
                 db.execute(
                     "UPDATE source_summaries SET state='publishing',base=%s,parts='[]',model=%s WHERE id=%s",
                     (base, model, key),
                 )
-            if not permitted(db):
+            if not permitted(db) or not ai.current(jobs[-1]):
                 raise ValueError("Changed source")
             setting = db.execute(
                 "SELECT preview FROM summary_settings WHERE bot_id=%s AND owner_id=%s",
@@ -218,8 +221,10 @@ def run(ai: AI) -> Receipt | None:
                     "UPDATE source_summaries SET state='preview' WHERE id=%s", (key,)
                 )
             else:
-                if write(db, ai, key, material, base) == "ready" and grouped(
-                    db, origin
+                if (
+                    write(db, ai, key, material, base) == "ready"
+                    and not direct
+                    and grouped(db, origin)
                 ):
                     return Receipt("")
         except INVALID:
@@ -311,7 +316,9 @@ def summary_menu(ai: AI, data: str) -> Receipt:
             r"sm:(card|read|cite|save|resume|cancel|open|start)([a-f0-9]{0,16}):([a-f0-9]{32})",
             data,
         )
-        if not match:
+        if not match or (
+            match[1] in ("read", "cite") and match[2] and not match[2].isdigit()
+        ):
             return CLOSED
         action, key = match[1], UUID(match[3])
         if action in ("open", "start"):
@@ -336,10 +343,10 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                 price = ai.estimate("summary", {"blocks": parts[0]}, INSTRUCTIONS)
                 if price is None:
                     return Receipt("Нет модели или тарифа.")
-                stamp = subject.digest[:16]
+                stamp = uuid5(key, f"{subject.digest}:{price}").hex[:16]
                 if action == "open":
                     return Receipt(
-                        f"Версия {subject.version} · {subject.scope} · до {dollars(price * len(parts))}",
+                        f"Версия {subject.version} · {subject.scope} · до {dollars(price * len(parts), exact=True)}",
                         InlineKeyboardMarkup(
                             inline_keyboard=[
                                 [control("Создать конспект", "start" + stamp, key)]
@@ -364,6 +371,14 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                 origin != identifier and not allowed(db, ai.session.vault, origin)
             ):
                 return CLOSED
+            if state == "invalid":
+                spent, _ = costs(db, jobs)
+                return Receipt(
+                    f"Нужна проверка · нет подтверждённых утверждений. Версия {material.version} · {dollars(spent, exact=True)}",
+                    InlineKeyboardMarkup(
+                        inline_keyboard=[[button("Оригинал", "open", identifier)]]
+                    ),
+                )
             if state not in ("ready", "preview", "disk"):
                 options = []
                 if state in (
@@ -404,6 +419,8 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                     text,
                     InlineKeyboardMarkup(inline_keyboard=options) if options else None,
                 )
+            if state in ("preview", "disk") and not ai.current(jobs[-1]):
+                return CLOSED
             if action == "save" and state in ("preview", "disk"):
                 if match[2] != material.note.version[:16]:
                     return Receipt("Источник изменился. Откройте предпросмотр заново.")
@@ -471,7 +488,7 @@ def card(
                 rows.append([control(f"Фрагмент {i + 1}", f"cite{i}", key)])
     else:
         cost = costs(db, jobs)[0]
-        text = f"{material.title} · {STATUS[state]}\n\n{claim['text']}\n\nОграничение — {fields['limitation']}\nВерсия {material.version} · {material.scope} · {dollars(cost)}\n{fields['verification']}"
+        text = f"{material.title} · {STATUS[state]}\n\n{claim['text']}\n\nОграничение — {fields['limitation']}\nВерсия {material.version} · {material.scope} · {dollars(cost, exact=True)}\n{fields['verification']}"
         rows = [
             [control("Читать конспект", "read", key)],
             [control("Показать фрагмент", "cite", key)],

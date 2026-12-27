@@ -74,7 +74,16 @@ def source(
     ):
         raise ValueError("Unverified source")
     check_name(vault, path)
-    summary_file(vault, identifier, version, False)
+    summary = summary_file(vault, identifier, version, False)
+    published = db.execute(
+        """SELECT id FROM source_summaries WHERE bot_id=%s AND owner_id=%s
+        AND source_id=%s AND version=%s AND state='ready'""",
+        (session.bot_id, session.owner_id, identifier, version),
+    ).fetchone()
+    if published and (
+        not summary or frontmatter(summary)[0].get("id") != str(published[0])
+    ):
+        raise ValueError("Missing or displaced summary")
     check_files(vault, saved, body, identifier, False)
     kind = "telegram" if note.forwarded else str(saved.get("source_kind", "article"))
     scope = {

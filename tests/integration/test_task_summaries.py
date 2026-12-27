@@ -477,3 +477,108 @@ def test_replaced_edition_cannot_publish_late_result(tmp_path: Path) -> None:
         and "12 секунд" not in summary.read_text()
     )
     assert len(model.inputs) == 2 and not analyze(app)
+
+
+@pytest.mark.parametrize("stage", ["waiting", "partial", "preview", "folder", "denied"])
+def test_revocation_prevents_delivery_and_resume(tmp_path: Path, stage: str) -> None:
+    model = Analyst()
+    app = Scenario(tmp_path, provider=model.provider)
+    app.click(app.message("/ai", 1), "Включить предпросмотр")
+    if stage == "partial":
+        article(
+            app, response(f"<article><p>{FACT}</p><p>{'пример ' * 600}</p></article>")
+        )
+        assert analyze(app)
+    else:
+        article(app)
+    if stage == "preview":
+        assert analyze(app)
+        card = app.messages[-1]
+    if stage == "folder":
+        (tmp_path / "05 Конспекты").mkdir()
+        (tmp_path / "05 Конспекты/.private").touch()
+    elif stage == "denied":
+        model.release.clear()
+        with ThreadPoolExecutor() as pool:
+            worker = pool.submit(analyze, app)
+            try:
+                assert model.pending.wait(4)
+                (source,) = tmp_path.rglob("*.md")
+                (source.parent / ".private").touch()
+            finally:
+                model.release.set()
+            assert worker.result()
+        assert "$0,02" in app.message("/budget", 4).text
+    else:
+        app.message("/private_on", 5)
+        app.message("/private_off", 6)
+    app.restart()
+    if stage == "preview":
+        app.click(card, "Сохранить конспект")
+        assert FACT not in app.messages[-1].text
+    analyze(app)
+    assert len(model.inputs) == int(stage in ("partial", "preview", "denied"))
+    assert not list((tmp_path / "05 Конспекты").glob("*.md"))
+
+
+def test_bookmark_has_no_charge_until_content_then_match_stays_local(
+    tmp_path: Path,
+) -> None:
+    from tests.integration.article_site import process
+
+    model = Analyst()
+    app = Scenario(tmp_path, provider=model.provider)
+    article(app, response(status=503))
+    bookmark = app.messages[-1]
+    assert "Нет текста для конспекта" in bookmark.text
+    assert not analyze(app) and not model.inputs
+    app.click(bookmark, "Попробовать снова")
+    download(app, lambda _: PAGE)
+    assert analyze(app)
+    url = "http://example.test/notes"
+    app.message(url)
+    app.message(url, 6)
+    assert asyncio.run(process(app))
+    app.click(app.messages[-1], "Открыть материал")
+    assert not analyze(app) and len(model.inputs) == 1
+    assert len(list((tmp_path / "05 Конспекты").glob("*.md"))) == 1
+
+
+def test_unverified_answer_links_to_original_without_creating_file(
+    tmp_path: Path,
+) -> None:
+    class Invalid(Analyst):
+        def answer(self, blocks: dict[str, str]) -> dict[str, Any]:
+            return {
+                "claims": [
+                    {"block": next(iter(blocks)), "text": "40 документов за 12 минут."}
+                ]
+            }
+
+    model = Invalid()
+    app = Scenario(tmp_path, provider=model.provider)
+    article(app)
+    assert analyze(app)
+    card = app.messages[-1]
+    assert "Нужна проверка" in card.text and "12 минут" not in card.text
+    assert not list((tmp_path / "05 Конспекты").glob("*.md"))
+    app.click(card, "Оригинал")
+    assert FACT in app.messages[-1].text
+    assert len(model.inputs) == 1 and not analyze(app)
+
+
+def test_moved_summary_in_private_folder_blocks_saved_buttons(tmp_path: Path) -> None:
+    model = Analyst()
+    app = Scenario(tmp_path, provider=model.provider)
+    article(app)
+    assert analyze(app)
+    card = app.messages[-1]
+    (summary,) = (tmp_path / "05 Конспекты").glob("*.md")
+    closed = tmp_path / "Закрыто"
+    closed.mkdir()
+    (closed / ".private").touch()
+    summary.rename(closed / "Moved.md")
+    app.click(card, "Показать фрагмент")
+    assert FACT not in app.messages[-1].text
+    queue(app)
+    assert "Открыть конспект" not in visible(app.messages[-1])
