@@ -75,6 +75,7 @@ class Scenario:
                 chat_id=OWNER,
                 text=method.text,
                 entities=method.entities,
+                link_preview_options=method.link_preview_options,
                 reply_markup=method.reply_markup,
             )
         else:

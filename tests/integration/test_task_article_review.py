@@ -109,12 +109,11 @@ def test_edit_still_requires_one_task(tmp_path: Path) -> None:
 )
 def test_original_request_survives_scheduling(tmp_path: Path, wording: str) -> None:
     app = Scenario(tmp_path)
-    plan = app.message(f"{HTTP}\n{wording}")
-    app.click(plan, "Сохранить статью и задачу")
+    app.message(f"{HTTP}\n{wording}")
     download(app, illustrated)
     (task,) = (tmp_path / "04 Задачи").glob("*.md")
     assert wording in task.read_text()
-    assert "Прочитать статью завтра главу" not in plan.text
+    assert "Прочитать статью завтра главу" not in task.read_text()
 
 
 def test_private_task_only_receipt_on_redelivery(tmp_path: Path) -> None:

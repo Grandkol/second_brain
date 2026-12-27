@@ -15,7 +15,7 @@ from tests.integration.test_task_albums import part, photo
 from tests.integration.test_task_article_images import PNG, picture
 from tests.integration.test_task_article_plans import URL, read
 from tests.integration.test_task_forwards import HIDDEN
-from tests.integration.test_task_summaries import Analyst, FACT, LIMIT, analyze
+from tests.integration.test_task_summaries import FACT, LIMIT, Analyst, analyze
 from tests.test_capture import incoming
 
 pytestmark = pytest.mark.usefixtures("database", "offline_ai")
@@ -118,7 +118,7 @@ def test_material_capture(tmp_path: Path, number: str) -> None:
         ):
             assert marker not in payload
     else:
-        assert not reader.inputs and "404" in card.text
+        assert not reader.inputs and "Сайт отказал в выдаче страницы" in card.text
     for root in server, copytree(server, tmp_path / "desktop"):
         assert len(list(root.rglob("*.md"))) == 1 + task + summary
         (source,) = (root / "02 Материалы").rglob("*.md")
@@ -150,3 +150,213 @@ def test_material_capture(tmp_path: Path, number: str) -> None:
     signals = app.tick("2026-10-06T11:00+03:00", workers=2)
     assert len(signals) == int(task) and not app.tick("2026-10-06T11:00+03:00")
     assert ("$0,02" if summary else "$15,00") in app.message("/budget", 9).text
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_restore_source_and_owned_media(tmp_path: Path, shared: bool) -> None:
+    app = Scenario(tmp_path)
+    app.message(URL)
+    download(app, illustrated)
+    card = app.messages[-1]
+    (source,) = tmp_path.rglob("*.md")
+    (image,) = tmp_path.rglob("*.png")
+    original = source.read_bytes()
+    if shared:
+        (tmp_path / "Другая.md").write_text(f"![[{image.relative_to(tmp_path)}]]")
+    app.click(card, "Отменить")
+    assert not source.exists() and image.exists() is shared
+    app.restart()
+    app.message(URL)
+    assert not source.exists()
+    app.click(card, "Отменить")
+    app.click(app.messages[-1], "Восстановить")
+    assert source.read_bytes() == original and image.read_bytes() == PNG
+
+
+@pytest.mark.parametrize(
+    "stage", ["queued", "running", "published", "reading", "signal"]
+)
+def test_material_cancellation(tmp_path: Path, stage: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    model = Reader()
+    app = Scenario(tmp_path, provider=model.provider)
+    app.sent = app.now = datetime.fromisoformat("2026-10-05T18:00+03:00")
+    app.message(CASES["34"][0])
+    download(app, illustrated)
+    saved = app.messages[-1]
+    (source,) = (tmp_path / "02 Материалы").rglob("*.md")
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    (image,) = tmp_path.rglob("*.png")
+    original = source.read_bytes()
+    assert "прочитать статью" in visible(app.message("/tasks", 5)).lower()
+    if stage == "published":
+        assert analyze(app)
+        card = app.messages[-1]
+        assert "материал, задачу и конспект" in card.text
+        (summary,) = (tmp_path / "05 Конспекты").glob("*.md")
+        before = summary.read_bytes()
+        app.restart()
+        app.click(card, "Отменить всё")
+        assert not source.exists() and not image.exists() and not summary.exists()
+        assert read(task)["status"] == "cancelled"
+        app.restart()
+        app.click(card, "Отменить всё")
+        app.click(app.messages[-1], "Восстановить")
+        assert summary.read_bytes() == before and image.read_bytes() == PNG
+    else:
+        action = "Отменить чтение" if stage == "reading" else "Остановить анализ"
+        model.release.clear()
+        if stage == "queued":
+            app.restart()
+            app.click(saved, action)
+        else:
+            with ThreadPoolExecutor() as pool:
+                worker = pool.submit(analyze, app)
+                try:
+                    assert model.pending.wait(5)
+                    if stage == "signal":
+                        (alarm,) = app.tick("2026-10-06T11:00+03:00")
+                        assert "прочитать статью" in alarm.text.lower()
+                    app.click(saved, action)
+                    count = len(app.messages)
+                finally:
+                    model.release.set()
+                assert worker.result()
+            if stage != "reading":
+                assert len(app.messages) == count
+        app.restart()
+        app.click(saved, action)
+        assert image.read_bytes() == PNG
+        assert read(task)["status"] == ("cancelled" if stage == "reading" else "active")
+        assert bool(list((tmp_path / "05 Конспекты").glob("*.md"))) is (
+            stage == "reading"
+        )
+    assert source.read_bytes() == original and not analyze(app)
+    assert len(model.inputs) == int(stage != "queued")
+    assert ("$15,00" if stage == "queued" else "$14,98") in app.message(
+        "/budget", 6
+    ).text
+    assert len(app.tick("2026-10-06T11:00+03:00")) == int(
+        stage in ("queued", "running")
+    )
+    assert not app.tick("2026-10-06T11:01+03:00")
+
+
+@pytest.mark.parametrize("change", ["link", "article", "summary", "image", "due"])
+def test_undo_rechecks_whole_source_set(tmp_path: Path, change: str) -> None:
+    server = tmp_path / "server"
+    server.mkdir()
+    app = Scenario(server, provider=Reader().provider)
+    app.message(CASES["34"][0])
+    download(app, illustrated)
+    assert analyze(app)
+    card = app.messages[-1]
+    desktop = copytree(server, tmp_path / "desktop")
+    (article,) = (desktop / "02 Материалы").rglob("*.md")
+    if change == "link":
+        (desktop / "Другая.md").write_text(f"[[{article.stem}]]")
+    elif change == "image":
+        (image,) = desktop.rglob("*.png")
+        image.write_bytes(b"edited")
+    else:
+        (file,) = (
+            p
+            for p in desktop.rglob("*.md")
+            if read(p)["type"] == ("task" if change == "due" else change)
+        )
+        file.write_text(file.read_text().replace("11:00", "12:00") + "\nПравка")
+    copytree(desktop, server, dirs_exist_ok=True)
+    app.click(card, "Отменить всё")
+    assert "Сверьте" in app.messages[-1].text
+    assert all(
+        (server / p.relative_to(desktop)).read_bytes() == p.read_bytes()
+        for p in desktop.rglob("*")
+        if p.is_file()
+    )
+
+
+@pytest.mark.parametrize("categories", [False, True])
+def test_local_source_details(
+    tmp_path: Path, categories: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if categories:
+        monkeypatch.setenv("MATERIAL_CATEGORIES", "Обработка,Астрономия")
+    else:
+        monkeypatch.delenv("MATERIAL_CATEGORIES", raising=False)
+    model = Reader()
+    app = Scenario(tmp_path, provider=model.provider)
+    app.message(URL)
+    download(app, illustrated)
+    assert analyze(app)
+    card = app.messages[-1]
+    original = {p: p.read_bytes() for p in tmp_path.rglob("*.md")}
+    app.click(card, "Подробнее")
+    details = app.messages[-1]
+    assert ("Возможная категория · Обработка" in details.text) is categories
+    assert "Астрономия" not in details.text
+    app.click(details, "К карточке")
+    assert FACT in app.messages[-1].text and len(model.inputs) == 1
+    assert app.edits == [101] * 4
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.md")} == original
+
+
+def test_cancel_before_source_saved(tmp_path: Path) -> None:
+    from tests.integration.article_site import site
+
+    model = Reader()
+    app = Scenario(tmp_path, provider=model.provider)
+    first = app.message(CASES["34"][0])
+    app.message(CASES["34"][0])
+    assert len(app.messages) == 1
+
+    async def cancel() -> None:
+        gate = asyncio.Event()
+        async with asyncio.timeout(8), site(illustrated, gate=gate) as requests:
+            worker = asyncio.create_task(process(app))
+            while not requests:
+                await asyncio.sleep(0.01)
+            await asyncio.to_thread(app.click, first, "Отменить")
+            gate.set()
+            assert await worker
+            assert len(requests) == 1
+
+    asyncio.run(cancel())
+    app.restart()
+    app.message(CASES["34"][0])
+    assert not asyncio.run(process(app)) and not analyze(app)
+    assert not model.inputs and not list(tmp_path.rglob("*.md"))
+    assert not app.tick("2026-10-06T11:00+03:00")
+    assert "отмен" in app.messages[-1].text.lower()
+
+
+def test_source_undo_preserves_new_edition(tmp_path: Path) -> None:
+    from tests.integration.test_task_versions import CHECK, SAVE
+
+    app = Scenario(tmp_path)
+    app.message(URL)
+    download(app, illustrated)
+    saved = app.messages[-1]
+    app.click(saved, CHECK)
+    download(app, lambda _: response("<article>Вторая редакция</article>"))
+    app.click(app.messages[-1], SAVE)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert any(p.name == "v1.md" for p in before)
+    app.click(saved, "Отменить")
+    assert "Сверьте" in app.messages[-1].text
+    assert all(p.read_bytes() == data for p, data in before.items())
+
+
+def test_closed_source_blocks_old_material_buttons(tmp_path: Path) -> None:
+    app = Scenario(tmp_path, provider=Reader().provider)
+    app.message(CASES["34"][0])
+    download(app, illustrated)
+    assert analyze(app)
+    card = app.messages[-1]
+    (source,) = (tmp_path / "02 Материалы").rglob("*.md")
+    (source.parent / ".private").touch()
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.md")}
+    for label in ("Подробнее", "Отменить чтение", "Отменить всё"):
+        app.click(card, label)
+        assert FACT not in app.messages[-1].text
+        assert all(p.read_bytes() == raw for p, raw in before.items())

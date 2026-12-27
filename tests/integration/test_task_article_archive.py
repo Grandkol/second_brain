@@ -72,7 +72,7 @@ def test_archive_does_not_disambiguate_live_link(tmp_path: Path) -> None:
     history.mkdir(parents=True)
     (history / "тема.md").write_text("Архив")
     app = Scenario(tmp_path)
-    app.click(app.message(f"{HTTP}\nПрочитать завтра"), "Сохранить статью и задачу")
+    app.message(f"{HTTP}\nПрочитать завтра")
     download(app, illustrated)
     (task,) = (tmp_path / "04 Задачи").glob("*.md")
     assert read(task)["source_link"] == "[[02 Материалы/Статьи/Тема]]"
