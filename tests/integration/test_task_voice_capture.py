@@ -115,6 +115,7 @@ def test_voice_capture(tmp_path: Path, number: str) -> None:
             and "voice-file" not in str(request)
         )
     assert ("$14,97" if wire.bodies else "$15,00") in app.message("/budget", 4).text
+    app.verified(number, before, status, card, cents=3 * len(wire.bodies))
 
 
 CHANGES = {

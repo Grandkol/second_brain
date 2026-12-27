@@ -1309,3 +1309,4 @@ tests/integration/test_task_materials.py::test_local_source_details[True]
 tests/integration/test_task_materials.py::test_cancel_before_source_saved
 tests/integration/test_task_materials.py::test_source_undo_preserves_new_edition
 tests/integration/test_task_materials.py::test_closed_source_blocks_old_material_buttons
+tests/integration/test_task_materials.py::test_cancel_after_analysis_before_preview_publication

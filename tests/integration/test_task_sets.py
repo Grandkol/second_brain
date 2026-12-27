@@ -125,6 +125,7 @@ def test_set_capture(tmp_path: Path, number: str) -> None:
             assert due[-5:] in signal.text and not app.tick(due + "+03:00")
     assert len(wire.bodies) <= int(bool(case.note))
     assert ("$14,97" if wire.bodies else "$15,00") in app.message("/budget", 4).text
+    app.verified(number, start, card, card, cents=3 * len(wire.bodies))
 
 
 def test_set_details(tmp_path: Path) -> None:

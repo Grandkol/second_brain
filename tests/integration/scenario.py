@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime
+from math import ceil
 from pathlib import Path
+from time import monotonic
 from unittest.mock import patch
 
 from aiogram import Bot
@@ -12,6 +14,7 @@ from second_brain.ai import Provider
 from second_brain.bot import create_dispatcher
 from second_brain.recognition import Fast
 from second_brain.voice import Speech
+from tests.integration.automation import Result, results
 from tests.test_capture import DATABASE, OWNER, TOKEN, incoming
 
 DB = DATABASE + " dbname=recovery"
@@ -46,6 +49,7 @@ class Scenario:
         self.now = datetime.fromisoformat("2026-10-06T00:30+03:00")
         self.messages: list[SendMessage] = []
         self.edits: list[int] = []
+        self.attempted: dict[int, float] = {}
         self.ids: dict[int, int] = {}
         self.restart()
 
@@ -64,6 +68,7 @@ class Scenario:
             asyncio.run(self.dispatcher.emit_startup(bot=self.bot))
 
     async def exchange(self, bot: Bot, method: object, **kwargs: object) -> object:
+        attempted = monotonic()
         if isinstance(method, AnswerCallbackQuery):
             return True
         if isinstance(method, EditMessageText):
@@ -81,6 +86,7 @@ class Scenario:
         else:
             assert isinstance(method, SendMessage) and method.chat_id == OWNER
             message_id = 101 + len(self.messages)
+        self.attempted[id(method)] = attempted
         self.ids[id(method)] = message_id
         self.messages.append(method)
         return Message(
@@ -89,6 +95,22 @@ class Scenario:
             chat=Chat(id=OWNER, type="private"),
             text=method.text,
         )
+
+    def verified(
+        self,
+        number: str,
+        started: float,
+        first: SendMessage,
+        final: SendMessage,
+        *,
+        actions: int = 0,
+        cents: int = 0,
+    ) -> None:
+        first_ms = ceil((self.attempted[id(first)] - started) * 1000)
+        final_ms = ceil((self.attempted[id(final)] - started) * 1000)
+        assert 0 <= first_ms <= 1000 and first_ms <= final_ms
+        assert int(number) not in results
+        results[int(number)] = Result(first_ms, final_ms, actions, cents)
 
     def click(
         self,
