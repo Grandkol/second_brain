@@ -15,7 +15,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import LinkPreviewOptions
 
 from second_brain.article_access import allowed, grant
-from second_brain.article_content import Article, escape, extract
+from second_brain.article_content import Article, escape
 from second_brain.article_documents import (
     Progress,
     Receipt,
@@ -29,6 +29,7 @@ from second_brain.article_images import MISSING, collect, publish_images
 from second_brain.article_paths import ARTICLES, IMAGES
 from second_brain.article_retry import changed, controls, preserve
 from second_brain.delivery import Capture, MessageKey, register_capture
+from second_brain.sources import extract_source, request_url
 from second_brain.task_versions import Connection
 from second_brain.task_write import replace_document
 from second_brain.tasks import InvalidTask, frontmatter
@@ -100,6 +101,7 @@ class Job(NamedTuple):
     scope: str
     grant_token: UUID | None
     verified: list[str]
+    source_kind: str = "article"
 
 
 def pending_acceptance(database: str, bot_id: int, owner_id: int) -> list[UUID]:
@@ -130,7 +132,8 @@ def claim(db: Connection, bot_id: int, owner_id: int, now: datetime) -> Job | No
         return None
     with db.cursor(row_factory=psycopg.rows.class_row(Job)) as cursor:
         return cursor.execute(
-            """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token,verified
+            """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token,verified,
+            COALESCE(article_plan->>'source_kind','article') AS source_kind
             FROM article_jobs JOIN telegram_captures USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND accepted AND NOT notified
             AND (notify_after IS NULL OR notify_after <= %s) ORDER BY message_id LIMIT 1""",
@@ -160,9 +163,17 @@ async def process_article(
         receipt = job.receipt
         if not receipt:
             if not job.content:
-                article, reason = await download(db, vault, job)
+                redirects: list[str] = []
+                article, reason = await download(db, vault, job, redirects=redirects)
                 job = await asyncio.to_thread(
-                    prepare, db, vault, job, clock(), article, reason
+                    prepare,
+                    db,
+                    vault,
+                    job,
+                    clock(),
+                    article,
+                    reason,
+                    redirects[-1] if redirects else job.url,
                 )
             receipt = await asyncio.to_thread(publish, db, vault, job, clock())
         markup = await asyncio.to_thread(controls, db, job.identifier)
@@ -224,7 +235,9 @@ def authorized(
     )
 
 
-async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | None, str]:
+async def download(
+    db: Connection, vault: Path, job: Job, *, redirects: list[str] | None = None
+) -> tuple[Article | None, str]:
     if job.scope == "bookmark":
         return None, "Вы выбрали сохранение ссылки без загрузки."
 
@@ -249,8 +262,12 @@ async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | Non
     try:
         article = None
         async with asyncio.timeout(30):
-            page = await fetch(job.url, permitted)
-            article = await asyncio.to_thread(extract, page)
+            page = await fetch(
+                request_url(job.url, job.source_kind), permitted, redirects=redirects
+            )
+            article = await asyncio.to_thread(
+                extract_source, page, job.source_kind, job.url
+            )
             if job.scope != "text":
                 await collect(article, job.identifier, permitted)
             return article, ""
@@ -302,6 +319,7 @@ def prepare(
     now: datetime,
     article: Article | None,
     reason: str,
+    final_url: str | None = None,
 ) -> Job:
     private = (not job.previous and reason == PRIVATE) or not allowed(
         db, vault, job.identifier
@@ -309,6 +327,9 @@ def prepare(
     fields: dict[str, object] = {
         "id": str(job.identifier),
         "url": job.url,
+        "source_kind": job.source_kind,
+        "final_url": final_url or job.url,
+        "completeness": "Только ссылка",
         "type": "bookmark",
         "source": "telegram",
         "created": job.created.isoformat(),
@@ -318,6 +339,9 @@ def prepare(
     title = ""
     if article:
         summary = f"[[05 Конспекты/{job.identifier}-v1]]"
+        fields["completeness"] = (
+            "Текст" if job.scope == "text" else "Текст и доступные изображения"
+        )
         fields.update(article.fields)
         fields.update(
             type="article",

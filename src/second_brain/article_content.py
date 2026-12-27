@@ -140,7 +140,7 @@ def html_encoding(resource: Resource) -> str:
     return "utf-8"
 
 
-def extract(resource: Resource) -> Article:
+def parse_page(resource: Resource) -> html.HtmlElement:
     if resource.mime not in ("text/html", "application/xhtml+xml"):
         raise Unavailable("Сайт вернул документ другого формата.")
     try:
@@ -150,6 +150,11 @@ def extract(resource: Resource) -> Article:
         page = html.document_fromstring(resource.data, parser=parser)
     except (ValueError, LookupError, etree.LxmlError):
         raise Unavailable(NO_TEXT) from None
+    return page
+
+
+def extract(resource: Resource) -> Article:
+    page = parse_page(resource)
     password = any(
         node.get("type", "").lower() == "password" for node in page.iter("input")
     )
@@ -158,32 +163,7 @@ def extract(resource: Resource) -> Article:
         for m in page.iter("meta")
     }
     title = meta.get("og:title") or page.findtext(".//title", "")
-    for node in list(page.iterdescendants()):
-        if (
-            node.tag
-            in {
-                "head",
-                "script",
-                "style",
-                "nav",
-                "footer",
-                "aside",
-                "form",
-                "iframe",
-                "svg",
-                "noscript",
-                "template",
-                "button",
-                "audio",
-                "video",
-                "object",
-                "embed",
-            }
-            or node.get("hidden") is not None
-            or node.get("aria-hidden") == "true"
-            or NOISE.search(node.get("class", "") + " " + node.get("id", ""))
-        ):
-            node.drop_tree()
+    clean(page)
     main = next(
         (node for tag in ("article", "main", "body") for node in page.iter(tag)), page
     )
@@ -219,3 +199,32 @@ def extract(resource: Resource) -> Article:
         "final_url": resource.url,
     }
     return Article({k: v for k, v in fields.items() if v}, main)
+
+
+def clean(page: html.HtmlElement) -> None:
+    for node in list(page.iterdescendants()):
+        if (
+            node.tag
+            in {
+                "head",
+                "script",
+                "style",
+                "nav",
+                "footer",
+                "aside",
+                "form",
+                "iframe",
+                "svg",
+                "noscript",
+                "template",
+                "button",
+                "audio",
+                "video",
+                "object",
+                "embed",
+            }
+            or node.get("hidden") is not None
+            or node.get("aria-hidden") == "true"
+            or NOISE.search(node.get("class", "") + " " + node.get("id", ""))
+        ):
+            node.drop_tree()
