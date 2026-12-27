@@ -90,16 +90,24 @@ class Mixed(NamedTuple):
 
 
 def mixed_parts(text: str) -> Mixed | None:
+    explicit = bool(re.match(r"(?:идея|мысль|заметка)\b", normalized(text)))
     for boundary in re.finditer(r"(?<=[.!?])\s+|[;\n]+", text):
         note = text[: boundary.start()].strip()
-        if not note or local_intent(note) == "task":
+        # A line break alone may separate a date or negation from its action.
+        # Only split an implicit note after a complete, locally recognized statement.
+        if (
+            not note
+            or not explicit
+            and (
+                not note.endswith((".", "!"))
+                or local_intent(time_candidate(note) or note) != "note"
+            )
+        ):
             return None
         tail = text[boundary.end() :].strip()
         tasks = instructions(tail) or [tail]
         if all(local_intent(part) == "task" for part in tasks):
-            return Mixed(
-                note, tasks, not re.match(r"(?:идея|мысль|заметка)\b", normalized(note))
-            )
+            return Mixed(note, tasks, not explicit)
     return None
 
 
