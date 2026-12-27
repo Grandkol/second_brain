@@ -76,7 +76,7 @@ def source(
     check_name(vault, path)
     summary = summary_file(vault, identifier, version, False)
     published = db.execute(
-        """SELECT id FROM source_summaries WHERE bot_id=%s AND owner_id=%s
+        """SELECT coalesce(file_id,id) FROM source_summaries WHERE bot_id=%s AND owner_id=%s
         AND source_id=%s AND version=%s AND state='ready'""",
         (session.bot_id, session.owner_id, identifier, version),
     ).fetchone()
