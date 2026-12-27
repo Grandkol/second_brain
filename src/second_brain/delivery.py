@@ -43,12 +43,13 @@ from second_brain.task_batches import (
     Planning,
     Progress,
     instructions,
+    mixed_parts,
     preview,
     publish,
 )
 from second_brain.task_context import initialize_context
 from second_brain.task_planning import TaskTiming
-from second_brain.task_versions import Connection, remember
+from second_brain.task_versions import Connection, TaskSession, remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
 from second_brain.vault import (
     AmbiguousNote,
@@ -59,6 +60,7 @@ from second_brain.vault import (
     read_document,
     save_document,
 )
+from second_brain.voice_corrections import compare, needs_review
 
 
 class MessageKey(NamedTuple):
@@ -542,13 +544,32 @@ def capture_message(
         selected_task = bool(
             classify and prompt and token == prompt and choice == "task"
         )
+
+        def current_input(conn: Connection) -> bool:
+            return bool(
+                conn.execute(
+                    """SELECT 1 FROM telegram_captures WHERE note_id=%s AND pending_text=%s
+                AND NOT private AND plan IS NULL AND prompt IS NULL""",
+                    (document_id, pending),
+                ).fetchone()
+            ) and shareable(conn, vault, key.bot_id, key.chat_id, reply_to)
+
         parts = []
+        mixed = None
+        review_voice = False
         if pending and not batch and plan is None and source_id is None:
             task_input = kind == "task" or (
                 classify and local_intent(pending) == "task"
             )
-            if selected_task or (not prompt and task_input):
+            if classify and not prompt:
+                mixed = mixed_parts(pending)
+            if mixed:
+                parts = mixed.tasks
+            elif selected_task or (not prompt and task_input):
                 parts = instructions(pending)
+                if voice_file and classify and not parts and needs_review(pending):
+                    review_voice = True
+                    parts = [pending]
         if batch or parts:
             if (token and token != prompt) or (not token and prompt_ids):
                 return None
@@ -577,10 +598,55 @@ def capture_message(
                 if batch
                 else planning.entries(parts)
             )
+            notice = ""
+            if mixed:
+                entries.insert(0, Entry(mixed.note, mixed.note, {}, kind="note"))
+            if review_voice or mixed and mixed.ambiguous:
+                notice = "Локальный разбор. Проверьте текст и связи."
+                if ai and not private and not resume:
+                    if after_registration:
+                        after_registration()
+                    notice = (
+                        mixed.clarify(ai, document_id, current_input)
+                        if mixed
+                        else compare(ai, document_id, pending, current_input)
+                    )
+                    if not current_input(db):
+                        private = True
+                        notice = "Доступ закрыт. Проверьте локальный разбор."
+            is_mixed = bool(mixed or review_voice or batch and batch.get("mixed"))
             if not plan:
                 planning.check_deadlines(entries)
             editing = batch["editing"] if batch else None
-            if choice and choice.startswith("edit"):
+            if choice == "literal":
+                if not is_mixed or editing:
+                    return None
+                entries = [Entry(pending, pending, {}, kind="note")]
+                choice = "create"
+            elif choice in ("notes", "tasks"):
+                if (
+                    not is_mixed
+                    or editing
+                    or len(entries) < 2
+                    or entries[0].kind != "note"
+                ):
+                    return None
+                if choice == "notes":
+                    entries = entries[:1]
+                elif not any(row.warning for row in entries):
+                    entries = entries[1:]
+                choice = "create"
+            if choice and choice.startswith("drop"):
+                index = int(choice[4:])
+                if (
+                    not is_mixed
+                    or editing
+                    or len(entries) < 2
+                    or not 1 <= index <= len(entries)
+                ):
+                    return None
+                entries.pop(index - 1)
+            elif choice and choice.startswith("edit"):
                 editing = int(choice[4:])
                 if not 1 <= editing <= len(entries):
                     return None
@@ -603,8 +669,7 @@ def capture_message(
             ):
                 return publish(
                     db,
-                    vault,
-                    (key.bot_id, key.chat_id),
+                    TaskSession(database, vault, key.bot_id, key.chat_id),
                     document_id,
                     pending,
                     entries,
@@ -617,10 +682,24 @@ def capture_message(
             elif token and not selected_task and choice != "create":
                 return None
             prompt, text, buttons = preview(
-                db, document_id, entries, private, now, editing, mode, voice_reply
+                db,
+                document_id,
+                entries,
+                private,
+                now,
+                editing,
+                mode,
+                voice_reply,
+                pending,
+                is_mixed,
+                notice,
+                review_voice,
             )
             return Question(prompt, text, buttons=tuple(buttons))
-        if choice and (choice.startswith("edit") or choice == "create"):
+        if choice and (
+            choice.startswith(("edit", "drop"))
+            or choice in ("create", "notes", "tasks", "literal")
+        ):
             return None
         if (
             prompt
