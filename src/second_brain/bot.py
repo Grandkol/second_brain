@@ -669,13 +669,16 @@ def create_dispatcher(
             elif decision:
                 await send_plan(bot, owner_id, database, decision)
             return
-        if re.fullmatch("book:(?:auto|text|images|keep):[0-9a-f]{32}", data):
+        if re.fullmatch("book:(?:auto|text|images|keep|format):[0-9a-f]{32}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
-            await message.answer(
+            await send_plan(
+                bot,
+                owner_id,
+                database,
                 await asyncio.to_thread(
                     choose_article, database, vault, bot.id, owner_id, data
-                )
+                ),
             )
             return
         if speech and re.fullmatch("voice:[0-9a-f]{32}", data):

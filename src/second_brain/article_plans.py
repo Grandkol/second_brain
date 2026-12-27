@@ -26,10 +26,13 @@ from second_brain.notifications import heading
 from second_brain.preferences import read_preferences, reminder_preferences
 from second_brain.privacy import privacy_mode
 from second_brain.series import series_hint
+from second_brain.sources import FORMATS, METADATA_ONLY, identify
 from second_brain.task_batches import Planning, instructions
 from second_brain.task_planning import TaskTiming
 from second_brain.task_versions import Connection
 from second_brain.tasks import schedule
+
+RESTRICTED = "🔒 Условия доступа изменились. Проверьте материал в хранилище."
 
 SCOPES = {
     "bookmark": "Только ссылка",
@@ -55,10 +58,13 @@ class Plan:
     warning: str = ""
     known: str | None = None
     screen: str = "review"
+    source_kind: str = "article"
 
     @property
     def material(self) -> str:
-        return "закладку" if self.scope == "bookmark" else "статью"
+        if self.scope == "bookmark":
+            return "закладку"
+        return FORMATS[self.source_kind][1]
 
     @property
     def task_only(self) -> bool:
@@ -82,8 +88,20 @@ class Plan:
             for mode, label in SCOPES.items()
             if mode != self.scope and not (self.scope == "auto" and mode == "images")
         }
+        if self.source_kind in METADATA_ONLY:
+            scopes.pop("images", None)
+            if self.scope == "auto":
+                scopes.pop("text", None)
         if not self.url:
             buttons["note"] = "Сохранить заметку"
+        elif self.editing == "format":
+            kind = identify(self.url)
+            buttons.update(
+                special=FORMATS[kind][0],
+                ordinary="Обычная статья",
+                bookmark="Оставить ссылку",
+                back="Назад",
+            )
         elif self.editing:
             if self.editing == "edit":
                 if not self.task_only:
@@ -133,6 +151,8 @@ class Plan:
                         "В комментарий" if self.separate else "Отдельная заметка"
                     )
                 buttons.update(scopes)
+            if not self.task_only and identify(self.url) != "article":
+                buttons["format"] = "Изменить способ"
             buttons["edit"] = "Изменить план"
             if self.screen != "review":
                 buttons["back"] = "Назад"
@@ -145,6 +165,8 @@ class Plan:
                 ("🔒 " if self.private else "")
                 + "Не могу выделить один адрес и одно поручение. Сохраните весь текст как заметку или пришлите материал отдельно."
             )
+        if self.editing == "format":
+            return "Как сохранить материал?"
         if self.editing == "edit":
             return "Что изменить в плане?"
         if self.editing:
@@ -172,7 +194,13 @@ class Plan:
                 "Только задача со ссылкой. Без загрузки, статьи и комментария."
             )
         else:
-            lines.append(scope)
+            if identify(self.url) != "article":
+                lines.append(FORMATS[self.source_kind][0])
+            lines.append(
+                scope
+                if self.scope == "bookmark"
+                else METADATA_ONLY.get(self.source_kind, scope)
+            )
             if self.private and self.scope != "bookmark":
                 lines.append("Разрешение обратиться к сайту действует один раз.")
         if self.article_only:
@@ -261,7 +289,11 @@ def article_input(message: Message) -> SingleLink | ReviewInput | None:
     if not tail.strip().strip(".,;:!?…"):
         tail = ""
     extra = (head + tail).strip()
-    return ReviewInput(url, extra) if extra else SingleLink(url)
+    return (
+        ReviewInput(url, extra)
+        if extra or identify(url) != "article"
+        else SingleLink(url)
+    )
 
 
 def planner(
@@ -326,7 +358,10 @@ def start_plan(
             if not stored:
                 return "Ввод уже принят."
             if stored.get("token"):
-                return Plan(**stored)
+                current_plan = Plan(**stored)
+                if not current_plan.private and not allowed(db, vault, identifier):
+                    return store_plan(db, vault, identifier, current_plan)
+                return current_plan
             if stored.get("receipt"):
                 return str(stored["receipt"])
             job = db.execute(
@@ -334,6 +369,12 @@ def start_plan(
             ).fetchone()
             if job:
                 assert isinstance(identifier, UUID)
+                if (
+                    job[0]
+                    and not private
+                    and not allowed(db, vault, identifier, bookmark=True)
+                ):
+                    return RESTRICTED
                 return str(job[0]) if job[0] else identifier
             return "Проверьте результат записи задачи."
         planning = planner(db, key, payload, now)
@@ -368,6 +409,7 @@ def start_plan(
             str(uuid4()),
             scope="bookmark" if private else "auto",
             uncertain=uncertain,
+            source_kind=identify(url),
             warning=entry.warning,
             known=entry.known,
             screen="choose" if task and comments else "review",
@@ -449,7 +491,7 @@ def choose_plan(
         ).fetchone()
         if not row:
             previous = db.execute(
-                """SELECT COALESCE(receipt, article_plan->>'receipt')
+                """SELECT COALESCE(receipt, article_plan->>'receipt'),note_id,private,article_jobs.receipt IS NOT NULL
                    FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
                    WHERE bot_id=%s AND chat_id=%s AND article_plan->>'decision'=%s""",
                 (bot_id, owner_id, data),
@@ -457,6 +499,12 @@ def choose_plan(
             if not previous:
                 return None
             if previous[0]:
+                if (
+                    previous[3]
+                    and not previous[2]
+                    and not allowed(db, vault, previous[1], bookmark=True)
+                ):
+                    return PlanStatus(RESTRICTED)
                 return PlanStatus(str(previous[0])[:200])
             return PlanStatus(
                 "Задача принята. Проверьте результат записи."
@@ -479,6 +527,12 @@ def choose_plan(
             return store_plan(db, vault, identifier, plan)
         if action == "drop":
             plan.screen = "article"
+            return store_plan(db, vault, identifier, plan)
+        if action in ("special", "ordinary"):
+            plan.source_kind = identify(plan.url) if action == "special" else "article"
+            plan.editing = ""
+            if not plan.private and plan.scope == "bookmark":
+                plan.scope = "auto"
             return store_plan(db, vault, identifier, plan)
         if action in SCOPES:
             plan.editing = ""

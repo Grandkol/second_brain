@@ -954,3 +954,15 @@ tests/integration/test_task_notifications.py::test_snooze_card_uses_current_zone
 tests/integration/test_task_notifications.py::test_feedback_and_completed_cards_fit_telegram_limit
 tests/integration/test_task_day.py::test_morning_without_timed_tasks_links_to_both_groups
 tests/integration/test_task_notes.py::test_private_question_cannot_accept_reply_after_folder_opens
+tests/integration/test_task_sources.py::test_post_plan_and_offline_copies
+tests/integration/test_task_sources.py::test_repository_card[True]
+tests/integration/test_task_sources.py::test_repository_card[False]
+tests/integration/test_task_sources.py::test_video_metadata_only[True]
+tests/integration/test_task_sources.py::test_video_metadata_only[False]
+tests/integration/test_task_sources.py::test_scientific_publication[doi]
+tests/integration/test_task_sources.py::test_scientific_publication[arxiv]
+tests/integration/test_task_sources.py::test_scientific_publication[publisher]
+tests/integration/test_task_sources.py::test_unavailable_post_task_and_explicit_format_change
+tests/integration/test_task_sources.py::test_private_paper_redirect_never_requests_pdf
+tests/integration/test_task_sources.py::test_closed_parent_suppresses_stale_plan_and_receipt
+tests/integration/test_task_sources.py::test_malformed_player_data_keeps_safe_metadata
