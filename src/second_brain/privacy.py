@@ -66,6 +66,19 @@ def privacy_command(
         ).rowcount
         if changed and command == "/private_on":
             revoke_ai(db, bot_id, owner_id)
+            # A pending voice may not have an AI job yet. Protect it and its
+            # draft even when the owner switches back before a local retry.
+            db.execute(
+                """WITH closed AS (
+                    UPDATE telegram_captures SET private=true
+                    WHERE bot_id=%s AND chat_id=%s AND voice_file IS NOT NULL
+                      AND pending_text='' RETURNING reply_to
+                )
+                UPDATE telegram_captures SET private=true
+                WHERE bot_id=%s AND chat_id=%s AND prompt IS NOT NULL AND plan IS NULL
+                  AND EXISTS (SELECT FROM closed WHERE reply_to=ANY(prompt_ids))""",
+                (bot_id, owner_id, bot_id, owner_id),
+            )
         enabled, once = privacy_mode(db, bot_id, owner_id)
     status = (
         "🔒 Приватный режим включён. Для выхода отправьте /private_off."
