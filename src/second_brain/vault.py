@@ -80,6 +80,16 @@ def save_document(
             },
             text,
         )
+    elif properties and "original_message" in properties:
+        content = task_markdown(
+            {
+                "id": str(note_id),
+                "created": created.isoformat(),
+                "source": "telegram",
+                **properties,
+            },
+            text,
+        )
     else:
         content = note_markdown(
             note_id, created, text, (properties or {}).get("private") is True

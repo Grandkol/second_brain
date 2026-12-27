@@ -36,7 +36,11 @@ class Note(NamedTuple):
 
     @property
     def text(self) -> str:
-        return re.split(r"\n\n(?=!\[\[|## Связи(?:\n|$))", self.body, maxsplit=1)[0]
+        return re.split(
+            r"\n\n(?=!\[\[|## (?:Связи|Структура AI|Дополнения AI)(?:\n|$))",
+            self.body,
+            maxsplit=1,
+        )[0]
 
     @property
     def editable(self) -> bool:
@@ -81,15 +85,16 @@ def read_note(
     capture = db.execute(
         """SELECT private,EXISTS(SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id AND scope='forward')
         FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
-        AND pending_text IS NULL AND (
+        AND ((batch IS NOT NULL AND plan->>'note'=%s AND (plan->>'saved')::int>0) OR (pending_text IS NULL AND (
           (article_plan IS NULL AND ((kind='note' AND note_id=%s) OR source_id=%s)
            AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id AND scope<>'forward'))
           OR article_plan->>'separate'=%s OR (%s AND note_id=%s
             AND EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id))
-        )""",
+        )))""",
         (
             session.bot_id,
             session.owner_id,
+            str(identifier),
             identifier,
             identifier,
             str(identifier),
