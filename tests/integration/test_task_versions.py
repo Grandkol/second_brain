@@ -16,6 +16,47 @@ OLD = response("<article><h1>Планета</h1>Земля</article>")
 NEW = response("<article><h1>Спутник</h1>Луна</article>")
 
 
+@pytest.mark.usefixtures("legacy_web_images")
+def test_article_update_summarizes_many_images(tmp_path: Path) -> None:
+    from tests.integration.test_task_article_images import PNG, picture
+
+    app = Scenario(tmp_path)
+    app.message(HTTP)
+    download(app, lambda _: response("<article>Описание</article>"))
+    app.click(app.messages[-1], CHECK)
+    images = "".join(f'<img src="/image{i}">' for i in range(76))
+    page = response(f"<article>Описание{images}</article>")
+    download(app, lambda r: page if "/article " in r else picture(PNG))
+    preview = app.messages[-1]
+    counts = "Изображения · добавлено 20, пропущено 56"
+    assert preview.text == f"Обновить статью?\n\n{counts}"
+    assert "Подробнее" in visible(preview) and "Далее" not in visible(preview)
+    assert app.read()["version"] == 1
+    app.click(preview, SAVE)
+    assert app.messages[-1].text == f"Статья обновлена\n\n{counts}"
+    app.click(preview, SAVE)
+    assert app.messages[-1].text == f"Статья обновлена\n\n{counts}"
+    assert read(next((tmp_path / "02 Материалы").rglob("*.md")))["version"] == 2
+
+
+def test_article_update_distinguishes_links_and_line_endings(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    app.message(HTTP)
+
+    def page(address: str) -> bytes:
+        return response(f'<article><a href="/{address}">Пример</a></article>')
+
+    download(app, lambda _: page("previous"))
+    (source,) = tmp_path.rglob("*.md")
+    source.write_bytes(source.read_text().replace("\n", "\r\n").encode())
+    app.click(app.messages[-1], CHECK)
+    download(app, lambda _: page("next"))
+    preview = app.messages[-1]
+    assert preview.text == "Обновить статью?\n\nИзменения · ссылки"
+    app.click(preview, SAVE)
+    assert app.messages[-1].text == "Статья обновлена\n\nИзменения · ссылки"
+
+
 def test_matching_source_compares_before_saving_one_new_version(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     app.message(HTTP)
@@ -29,10 +70,14 @@ def test_matching_source_compares_before_saving_one_new_version(tmp_path: Path) 
     app.click(match, CHECK)
     assert len(download(app, lambda _: NEW)) == 1
     preview = app.messages[-1]
+    assert preview.text == "Обновить статью?\n\nИзменения · текст, название"
+    app.click(preview, "Подробнее")
+    preview = app.messages[-1]
     assert all(text in preview.text for text in ("Земля", "Луна", "Планета", "Спутник"))
     assert source.read_bytes() == before
     app.restart()
     app.click(preview, SAVE)
+    assert app.messages[-1].text == "Статья обновлена\n\nИзменения · текст, название"
     app.click(preview, SAVE)
     (archive,) = (tmp_path / "09 Архив").rglob("*.md")
     assert set(tmp_path.rglob("*.md")) == {archive, source}
@@ -40,10 +85,11 @@ def test_matching_source_compares_before_saving_one_new_version(tmp_path: Path) 
     assert old["id"] != active["id"] == old["source_id"]
     assert old["version"] == 1 and active["version"] == 2
     assert "Земля" in str(old["body"]) and "Луна" in str(active["body"])
-    assert "-v2]]" in str(active["body"])
+    assert "summary_link" not in active and "05 Конспекты" not in str(active["body"])
     assert not asyncio.run(process(app))
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_review_changes_in_second_copy_and_keep_linked_task(tmp_path: Path) -> None:
     from shutil import copytree
 
@@ -82,6 +128,9 @@ def test_review_changes_in_second_copy_and_keep_linked_task(tmp_path: Path) -> N
         preview = app.messages[-1]
         assert source.read_bytes() == original
         if status == "отмена":
+            assert "заменено 1" in preview.text and task.name not in preview.text
+            app.click(preview, "Подробнее")
+            preview = app.messages[-1]
             assert "заменено" in preview.text.lower() and "Задача" in preview.text
             app.click(preview, "Отмена")
             app.click(preview, SAVE)
@@ -99,6 +148,8 @@ def test_review_changes_in_second_copy_and_keep_linked_task(tmp_path: Path) -> N
                 and source.read_bytes() == copy.read_bytes()
             )
             app.click(app.messages[-1], "Сравнить заново")
+            assert "Есть ваши правки" in app.messages[-1].text
+            app.click(app.messages[-1], "Подробнее")
             assert (
                 "Моя правка" in app.messages[-1].text
                 and "custom" in app.messages[-1].text
@@ -116,6 +167,8 @@ def test_review_changes_in_second_copy_and_keep_linked_task(tmp_path: Path) -> N
     assert {file.read_bytes() for file in vault.rglob("*.png")} == {PNG, sample("PNG")}
 
 
+@pytest.mark.usefixtures("legacy_web_images")
+@pytest.mark.usefixtures("legacy_summaries")
 def test_restore_and_follow_exact_citation_from_renamed_history_offline(
     tmp_path: Path,
 ) -> None:
@@ -232,6 +285,7 @@ def test_late_album_part_is_reviewed_once_and_missing_retry_is_versioned(
 
 
 @pytest.mark.parametrize("stage", ["archive", "image", "markdown", "disk"])
+@pytest.mark.usefixtures("legacy_web_images")
 def test_restart_completes_confirmed_version_without_refetch(
     tmp_path: Path, stage: str
 ) -> None:
@@ -267,7 +321,7 @@ def test_restart_completes_confirmed_version_without_refetch(
     app.restart()
     assert not download(app, illustrated)
     app.click(preview, SAVE)
-    assert "версия 2" in app.messages[-1].text
+    assert "Статья обновлена" in app.messages[-1].text
     assert not asyncio.run(process(app))
     assert read(source)["version"] == 2
     assert (
@@ -276,6 +330,7 @@ def test_restart_completes_confirmed_version_without_refetch(
     )
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_private_bookmark_needs_new_scope_and_old_review_cannot_reopen(
     tmp_path: Path,
 ) -> None:
@@ -301,6 +356,7 @@ def test_private_bookmark_needs_new_scope_and_old_review_cannot_reopen(
     app.click(app.messages[-1], "Текст и изображения")
     assert len(download(app, illustrated)) == 2
     preview = app.messages[-1]
+    assert "текст и изображения" in preview.text
     app.message("/private_off", 3)
     app.click(preview, SAVE)
     assert app.read()["version"] == 1 and "Описание" not in app.messages[-1].text
@@ -324,6 +380,7 @@ def test_private_bookmark_needs_new_scope_and_old_review_cannot_reopen(
     )
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_review_all_pages_and_recheck_after_attachment_loss(tmp_path: Path) -> None:
     from tests.integration.test_task_article_images import PNG, illustrated
 
@@ -337,6 +394,8 @@ def test_review_all_pages_and_recheck_after_attachment_loss(tmp_path: Path) -> N
     download(
         app, lambda _: response("<article>" + "☀" * 3500 + "МеткаОбновления</article>")
     )
+    assert "МеткаОбновления" not in app.messages[-1].text
+    app.click(app.messages[-1], "Подробнее")
     page = app.messages[-1]
     assert len(page.text) <= 4096 and "Далее" in visible(page)
     app.click(page, "Далее")
@@ -450,6 +509,7 @@ def test_report_recounts_updated_bookmark_and_opens_history_without_another_tota
     assert sum("Сбор завершён" in m.text for m in app.messages) == 1
 
 
+@pytest.mark.usefixtures("legacy_summaries")
 def test_changed_summary_or_missing_archive_blocks_restore_and_shows_citations(
     tmp_path: Path,
 ) -> None:
@@ -468,6 +528,7 @@ def test_changed_summary_or_missing_archive_blocks_restore_and_shows_citations(
     )
     app.click(card, CHECK)
     download(app, lambda _: NEW)
+    app.click(app.messages[-1], "Подробнее")
     preview = app.messages[-1]
     assert "Цитаты" in preview.text and "Конспект" in preview.text
     summary.write_text(summary.read_text() + "\nДополнение")

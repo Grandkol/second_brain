@@ -205,8 +205,8 @@ def test_post_album_repository_and_video_report(tmp_path: Path) -> None:
     assert "Сбор завершён · 4 материала" in report.text
     assert "Сохранено — 3 · Совпадений — 1" in report.text
     assert "Ошибок — 0 · Нужен выбор — 0" in report.text
-    assert "Конспекты отключены · Готово — 0 · Ожидают — 0" in report.text
-    assert "Расходы на AI — $0" in report.text
+    assert "Конспекты" not in report.text
+    assert "Расходы на AI" not in report.text
     app.click(report, "Показать совпадения")
     assert "Совпадение" in app.messages[-1].text
     app.click(report, "Открыть материалы")

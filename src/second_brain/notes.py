@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID
 
+import psycopg
 from aiogram.types import (
     ForceReply,
     InlineKeyboardButton,
@@ -15,9 +16,10 @@ from aiogram.types import (
 from ruamel.yaml.error import YAMLError
 
 from second_brain.article_access import allowed
+from second_brain.article_http import Unavailable, check_url
 from second_brain.privacy import open_folder, open_sources, privacy_mode
 from second_brain.task_versions import Connection, TaskSession
-from second_brain.tasks import frontmatter
+from second_brain.tasks import Task, frontmatter
 from second_brain.vault import read_document, walk_active
 
 
@@ -199,6 +201,33 @@ def read_subject(db: Connection, session: TaskSession, identifier: UUID) -> Note
         is not None
     )
     return read_note(db, session, identifier, article=article)
+
+
+def task_source_url(session: TaskSession, task: Task) -> str:
+    """Resolve the live source with the same checks as opening it from the task."""
+    try:
+        identifier = UUID(str(task.properties["source_id"]))
+        with psycopg.connect(session.database) as db:
+            note = read_subject(db, session, identifier)
+            if not (note.article or note.forwarded):
+                return ""
+            fields, _ = frontmatter(note.raw)
+            url = fields.get("url")
+            if not isinstance(url, str) or re.search(r"[\s\x00-\x1f]", url):
+                return ""
+            check_url(url)
+            return url
+    except (
+        Unavailable,
+        ValueError,
+        TypeError,
+        KeyError,
+        OSError,
+        YAMLError,
+        OverflowError,
+        RecursionError,
+    ):
+        return ""
 
 
 def button(label: str, action: str, identifier: UUID) -> InlineKeyboardButton:

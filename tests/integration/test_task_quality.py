@@ -6,7 +6,7 @@ import pytest
 from tests.integration.scenario import Scenario
 from tests.integration.test_task_summaries import FACT, Analyst, analyze, article
 
-pytestmark = pytest.mark.usefixtures("offline_ai")
+pytestmark = pytest.mark.usefixtures("offline_ai", "legacy_summaries")
 database = pytest.mark.usefixtures("database")
 
 

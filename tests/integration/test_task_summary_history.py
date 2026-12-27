@@ -10,7 +10,7 @@ from tests.integration.test_task_article_plans import linked_plan, read
 from tests.integration.test_task_summaries import FACT, PAGE, Analyst, analyze
 from tests.integration.test_task_versions import CHECK, SAVE
 
-pytestmark = pytest.mark.usefixtures("database", "offline_ai")
+pytestmark = pytest.mark.usefixtures("database", "offline_ai", "legacy_summaries")
 
 NEW = FACT.replace("12", "9")
 EDIT = "Моя оценка [[Проект]]"

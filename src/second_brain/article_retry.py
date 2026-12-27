@@ -5,6 +5,7 @@ import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from ruamel.yaml.error import YAMLError
 
+from second_brain import material_policy
 from second_brain.article_access import allowed, collection_access, grant
 from second_brain.article_documents import Receipt
 from second_brain.sources import FORMATS, METADATA_ONLY, identify
@@ -37,7 +38,7 @@ def controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup | None:
             ("text", "Только текст"),
             ("images", "Текст и изображения"),
         ]
-    if row[3] in METADATA_ONLY and row[1]:
+    if row[1] and (not material_policy.WEB_IMAGES or row[3] in METADATA_ONLY):
         actions.pop()
     if identify(row[2]) != "article":
         actions.append(("format", "Изменить способ"))
@@ -99,9 +100,10 @@ def choose(
                 "UPDATE article_jobs SET choice=NULL WHERE note_id=%s", (identifier,)
             )
             return "Закладка оставлена без загрузки."
-        if (action == "images" and kind in METADATA_ONLY) or action not in (
-            ("text", "images") if private else ("auto",)
-        ):
+        if (
+            action == "images"
+            and (not material_policy.WEB_IMAGES or kind in METADATA_ONLY)
+        ) or action not in (("text", "images") if private else ("auto",)):
             return "Проверьте режим доступа."
         permission = (
             grant(db, vault, identifier, bookmark=True)

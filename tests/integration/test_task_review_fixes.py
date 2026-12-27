@@ -7,7 +7,7 @@ from second_brain.ai import Model, Provider
 from tests.integration.scenario import Scenario
 from tests.integration.test_task_summaries import Analyst, analyze, article
 
-pytestmark = pytest.mark.usefixtures("database", "offline_ai")
+pytestmark = pytest.mark.usefixtures("database", "offline_ai", "legacy_summaries")
 
 
 def test_manual_quote_expires_before_worker(tmp_path: Path) -> None:

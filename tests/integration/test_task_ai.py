@@ -105,7 +105,9 @@ def test_one_remaining_reservation_between_workers(tmp_path: Path) -> None:
 
     def compete(job: UUID) -> str:
         barrier.wait(4)
-        return ai.ask(job, "summary", {}, "JSON", lambda db: True, max_output=8).status
+        return ai.ask(
+            job, "structure", {}, "JSON", lambda db: True, max_output=8
+        ).status
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = {uuid4(), uuid4()}
@@ -121,13 +123,13 @@ def test_one_remaining_reservation_between_workers(tmp_path: Path) -> None:
             app.restart()
             assert (
                 account(app)
-                .ask(job, "summary", {}, "JSON", lambda db: True, max_output=8)
+                .ask(job, "structure", {}, "JSON", lambda db: True, max_output=8)
                 .value
                 is None
             )
             assert (
                 ai.ask(
-                    uuid4(), "summary", {}, "JSON", lambda db: True, max_output=8
+                    uuid4(), "structure", {}, "JSON", lambda db: True, max_output=8
                 ).status
                 == "budget"
             )
@@ -137,12 +139,12 @@ def test_one_remaining_reservation_between_workers(tmp_path: Path) -> None:
     assert "Остаток $0,07" in app.message("/budget").text
     assert (
         ai.ask(
-            requests[loser], "summary", {}, "JSON", lambda db: True, max_output=8
+            requests[loser], "structure", {}, "JSON", lambda db: True, max_output=8
         ).status
         == "budget"
     )
-    assert ai.ask(job, "summary", {}, "JSON", lambda db: True, max_output=8).value
-    assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).value
+    assert ai.ask(job, "structure", {}, "JSON", lambda db: True, max_output=8).value
+    assert ai.ask(uuid4(), "develop", {}, "JSON", lambda db: True).value
     assert "Остаток $0,00" in app.message("/budget").text
     assert calls == ["small", "medium", "large"]
 
@@ -320,7 +322,7 @@ def test_month_close_forecast_and_reconciliation(tmp_path: Path) -> None:
     assert "Недостаточно данных" in app.message("/budget").text
     app.now = datetime.fromisoformat("2026-10-31T20:55Z")
     job = uuid4()
-    assert ai.ask(job, "summary", {}, "JSON", lambda db: True).status == "review"
+    assert ai.ask(job, "structure", {}, "JSON", lambda db: True).status == "review"
     assert "Прогноз $3,10" in app.message("/budget").text
     app.message("/settings 10:00 Asia/Tokyo", 4)
     assert "Остаток $11,00" in app.message("/budget").text
@@ -369,7 +371,7 @@ def test_upgrade_cap_requires_current_quote(tmp_path: Path) -> None:
     def summary(job: UUID, cents: int) -> str:
         return ai.ask(
             job,
-            "summary",
+            "structure",
             {},
             "JSON",
             lambda db: True,
@@ -435,7 +437,7 @@ def test_budget_boundaries_with_held_funds_and_no_duplicate_alerts(
     def reserve(cents: int) -> None:
         assert (
             ai.ask(
-                uuid4(), "summary", {}, "JSON", lambda db: True, max_output=cents
+                uuid4(), "structure", {}, "JSON", lambda db: True, max_output=cents
             ).status
             == "review"
         )
@@ -457,16 +459,18 @@ def test_budget_boundaries_with_held_funds_and_no_duplicate_alerts(
     assert "Остаток $2,99" in app.message("/budget").text
     reserve(148)
     assert not ai.paused()
-    assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True, background=True).value
+    assert ai.ask(
+        uuid4(), "develop", {}, "JSON", lambda db: True, background=True
+    ).value
     assert ai.paused()
     assert "90%" in app.message("/budget").text
     assert (
-        ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True, background=True).status
+        ai.ask(uuid4(), "develop", {}, "JSON", lambda db: True, background=True).status
         == "paused"
     )
     reject = True
     before = len(calls)
-    assert not ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).value
+    assert not ai.ask(uuid4(), "develop", {}, "JSON", lambda db: True).value
     assert len(calls) == before + 1
     reject = False
     reserve(1)
@@ -476,9 +480,9 @@ def test_budget_boundaries_with_held_funds_and_no_duplicate_alerts(
     assert ai.paused()
     reserve(148)
     assert "Остаток $0,01" in app.message("/budget").text
-    assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).value
+    assert ai.ask(uuid4(), "develop", {}, "JSON", lambda db: True).value
     assert "100%" in app.message("/budget").text
-    assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).status == "budget"
+    assert ai.ask(uuid4(), "develop", {}, "JSON", lambda db: True).status == "budget"
     app.restart()
     budget = app.message("/budget").text
     assert "Остаток $0,00" in budget and "100%" not in budget
@@ -488,7 +492,7 @@ def test_budget_boundaries_with_held_funds_and_no_duplicate_alerts(
     assert "позвонить" in alarm.text
     assert not app.tick("2026-10-06T12:01Z")
     assert "Остаток $0,00" in app.message("/budget 14,99", 7).text
-    assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).status == "budget"
+    assert ai.ask(uuid4(), "develop", {}, "JSON", lambda db: True).status == "budget"
     assert "Остаток $5,00" in app.message("/budget 20", 8).text
     assert not ai.paused()
 
@@ -516,14 +520,14 @@ def test_unknown_tariff_non_token_price_and_overage(tmp_path: Path) -> None:
     )
     ai = account(app)
     assert ai.ask(uuid4(), "time", {}, "JSON", lambda db: True).status == "unavailable"
-    assert ai.ask(uuid4(), "summary", {}, "JSON", lambda db: True).value
-    assert ai.estimate("verify", {}, "JSON", 16) == Decimal("0.032")
+    assert ai.ask(uuid4(), "structure", {}, "JSON", lambda db: True).value
+    assert ai.estimate("develop", {}, "JSON", 16) == Decimal("0.032")
     assert (
-        ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True, max_output=16).status
+        ai.ask(uuid4(), "develop", {}, "JSON", lambda db: True, max_output=16).status
         == "review"
     )
     app.restart()
-    assert ai.ask(uuid4(), "summary", {}, "JSON", lambda db: True).status == "review"
+    assert ai.ask(uuid4(), "structure", {}, "JSON", lambda db: True).status == "review"
     budget = app.message("/budget").text
     assert "Потрачено $0,19" in budget and "сверк" in budget
 
@@ -573,12 +577,12 @@ def test_waiting_priority_pause_and_cancel(tmp_path: Path) -> None:
     )
     ai = account(app)
     first, second, urgent = uuid4(), uuid4(), uuid4()
-    assert ai.enqueue(first, "summary", lambda db: True, background=True)
-    assert ai.enqueue(second, "summary", lambda db: True, background=True)
-    assert ai.enqueue(urgent, "summary", lambda db: True)
+    assert ai.enqueue(first, "structure", lambda db: True, background=True)
+    assert ai.enqueue(second, "structure", lambda db: True, background=True)
+    assert ai.enqueue(urgent, "structure", lambda db: True)
     assert ai.next_job() == urgent
     assert (
-        ai.ask(first, "summary", {}, "JSON", lambda db: True, background=True).status
+        ai.ask(first, "structure", {}, "JSON", lambda db: True, background=True).status
         == "paused"
     )
     app.click(app.message("/ai"), "Пауза фоновой обработки")
@@ -586,7 +590,7 @@ def test_waiting_priority_pause_and_cancel(tmp_path: Path) -> None:
     ai = account(app)
     assert ai.next_job() == urgent
     assert ai.ask(
-        urgent, "summary", {}, "JSON", lambda db: True, interactive=True
+        urgent, "structure", {}, "JSON", lambda db: True, interactive=True
     ).value
     assert ai.next_job() is None
     app.click(app.message("/ai"), "Возобновить фон")
@@ -595,7 +599,7 @@ def test_waiting_priority_pause_and_cancel(tmp_path: Path) -> None:
     app.click(app.messages[-1], f"Отменить · {first.hex[:8]}")
     assert ai.next_job() == second
     assert (
-        ai.ask(first, "summary", {}, "JSON", lambda db: True, background=True).status
+        ai.ask(first, "structure", {}, "JSON", lambda db: True, background=True).status
         == "cancelled"
     )
     assert len(wire.bodies) == 1
@@ -805,7 +809,9 @@ def test_deferred_background_job_needs_explicit_retry(tmp_path: Path) -> None:
     job = uuid4()
     for _ in range(2):
         assert (
-            ai.ask(job, "summary", {}, "JSON", lambda db: True, background=True).status
+            ai.ask(
+                job, "structure", {}, "JSON", lambda db: True, background=True
+            ).status
             == "temporary"
         )
     assert len(calls) == 2 and ai.cost(job) == (Decimal(0), Decimal(0))
@@ -813,7 +819,7 @@ def test_deferred_background_job_needs_explicit_retry(tmp_path: Path) -> None:
     queue = app.messages[-1]
     app.click(queue, f"Возобновить · {job.hex[:8]}")
     assert ai.next_job() == job
-    assert ai.ask(job, "summary", {}, "JSON", lambda db: True, background=True).value
+    assert ai.ask(job, "structure", {}, "JSON", lambda db: True, background=True).value
     app.click(queue, f"Возобновить · {job.hex[:8]}")
     assert ai.next_job() is None and len(calls) == 3
 
@@ -855,26 +861,33 @@ def test_stale_or_blocked_job_yields_without_losing_priority(tmp_path: Path) -> 
     stale, denied, unknown, costly, small, bulk = (uuid4() for _ in range(6))
     assert (
         ai.ask(
-            stale, "summary", {}, "JSON", lambda db: True, validate=lambda v: v["good"]
+            stale,
+            "structure",
+            {},
+            "JSON",
+            lambda db: True,
+            validate=lambda v: v["good"],
         ).status
         == "approval"
     )
     app.click(app.message("/ai"), "Очередь")
     app.click(app.messages[-1], "Доплатить до $0,07")
     app.message("/budget 0,08", 3)
-    assert ai.ask(stale, "summary", {}, "JSON", lambda db: True).status == "stale"
+    assert ai.ask(stale, "structure", {}, "JSON", lambda db: True).status == "stale"
     assert ai.next_job() is None
-    assert ai.enqueue(denied, "summary", lambda db: True)
-    assert ai.ask(denied, "summary", {}, "JSON", lambda db: False).status == "denied"
+    assert ai.enqueue(denied, "structure", lambda db: True)
+    assert ai.ask(denied, "structure", {}, "JSON", lambda db: False).status == "denied"
     assert ai.enqueue(unknown, "time", lambda db: True)
-    assert ai.enqueue(costly, "verify", lambda db: True)
-    assert ai.enqueue(bulk, "summary", lambda db: True, bulk=True)
-    assert ai.enqueue(small, "summary", lambda db: True, background=True)
+    assert ai.enqueue(costly, "develop", lambda db: True)
+    assert ai.enqueue(bulk, "structure", lambda db: True, bulk=True)
+    assert ai.enqueue(small, "structure", lambda db: True, background=True)
     assert ai.next_job() == small
     app.message("/budget 0,10", 4)
     assert ai.next_job() == costly
     app.message("/budget 0,08", 5)
-    assert ai.ask(small, "summary", {}, "JSON", lambda db: True, background=True).value
+    assert ai.ask(
+        small, "structure", {}, "JSON", lambda db: True, background=True
+    ).value
     assert ai.next_job() == bulk
     app.now = datetime.fromisoformat("2026-11-02T03:01Z")
     assert ai.next_job() == costly
@@ -991,7 +1004,7 @@ def test_confirmation_displays_exact_subcent_upper_bound(tmp_path: Path) -> None
         assert (
             ai.ask(
                 uuid4(),
-                "summary",
+                "structure",
                 {},
                 "JSON",
                 lambda db: True,

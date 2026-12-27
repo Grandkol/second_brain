@@ -11,6 +11,7 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from psycopg.types.json import Jsonb
 
+from second_brain import material_policy
 from second_brain.ai import AI, STATES, dollars
 from second_brain.article_access import allowed
 from second_brain.article_documents import Receipt, check_identity
@@ -80,8 +81,27 @@ def configure_summaries(ai: AI) -> None:
         db.execute(
             """INSERT INTO summary_settings VALUES (%s,%s,%s,%s)
           ON CONFLICT(bot_id,owner_id) DO UPDATE SET test=excluded.test,available=excluded.available""",
-            (*ai.owner, ai.connected(state._replace(enabled=True, failure=""))),
+            (
+                *ai.owner,
+                material_policy.SOURCE_SUMMARIES
+                and ai.connected(state._replace(enabled=True, failure="")),
+            ),
         )
+
+        if not material_policy.SOURCE_SUMMARIES:
+            # Leave delivered files, unsettled attempts and their budget records intact.
+            db.execute(
+                """UPDATE source_summaries SET state='cancelled'
+                WHERE bot_id=%s AND owner_id=%s AND test=%s
+                AND state IN ('waiting','running','paused','temporary','key','approval','approved','budget','preview')""",
+                ai.owner,
+            )
+            db.execute(
+                """UPDATE ai_jobs SET state='cancelled',blocked=NULL
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND kind IN ('summary','verify')
+                AND state IN ('waiting','approval','approved','temporary','key')""",
+                ai.owner,
+            )
 
 
 def enqueue_after_save(
@@ -187,6 +207,8 @@ def write(db: Connection, ai: AI, key: UUID, material: Source, base: str) -> str
 
 
 def run(ai: AI) -> Receipt | None:
+    if not material_policy.SOURCE_SUMMARIES:
+        return None
     with psycopg.connect(ai.session.database, autocommit=True) as db:
         row = db.execute(
             """SELECT id FROM source_summaries s JOIN article_jobs a ON a.note_id=s.origin
@@ -436,6 +458,8 @@ def queue(db: Connection, ai: AI, start: int) -> Receipt:
 
 
 def summary_menu(ai: AI, data: str) -> Receipt:
+    if not material_policy.SOURCE_SUMMARIES:
+        return CLOSED
     with psycopg.connect(ai.session.database) as db:
         if data in ("sm:preview:0", "sm:preview:1"):
             db.execute(

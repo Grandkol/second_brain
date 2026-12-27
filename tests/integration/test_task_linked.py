@@ -170,7 +170,7 @@ def test_review_article_separately_and_read_from_alarm(tmp_path: Path) -> None:
         "Прочитать статью",
         "06.10.2026 15:30",
         "Напоминание в срок",
-        "Текст и изображения",
+        "Только текст",
         "Обычный",
     ):
         assert part in review.text

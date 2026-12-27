@@ -9,7 +9,7 @@ import pytest
 from tests.integration.article_site import download, response
 from tests.integration.scenario import Scenario
 
-pytestmark = pytest.mark.usefixtures("database")
+pytestmark = pytest.mark.usefixtures("database", "legacy_web_images")
 
 HTTP = "http://example.test/article"
 PNG = b64decode(

@@ -17,6 +17,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from second_brain import material_policy
 from second_brain.ai import dollars
 from second_brain.article_access import allowed
 from second_brain.article_documents import Receipt
@@ -140,6 +141,8 @@ FILTERS = {
 def totals_for_summaries(
     db: Connection, session: TaskSession, rows: list[Entry], private: bool
 ) -> tuple[str, dict[UUID, UUID]]:
+    if not material_policy.SOURCE_SUMMARIES:
+        return "", {}
     setting = db.execute(
         """SELECT s.test,s.available AND a.enabled FROM summary_settings s
         JOIN ai_accounts a USING(bot_id,owner_id,test) WHERE bot_id=%s AND owner_id=%s""",
@@ -229,7 +232,7 @@ def summary(
     for kind, (category, label) in FILTERS.items():
         if totals[category]:
             buttons.append(action(label, f"{kind}:{period}:{int(private)}:0"))
-    return Receipt(text, InlineKeyboardMarkup(inline_keyboard=buttons))
+    return Receipt(text.rstrip(), InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 def details(
@@ -247,7 +250,9 @@ def details(
         if kind == "all" or r.state == FILTERS[kind][0]
     ]
     totals, summaries = totals_for_summaries(db, session, rows, private)
-    lines = ["🔒 Материалы" if private else "Материалы", totals]
+    lines = ["🔒 Материалы" if private else "Материалы"]
+    if totals:
+        lines.append(totals)
     buttons = []
     for i, r in items[start : start + 5]:
         lines.append(f"{i}. {r.state} · {r.title[:180]}")

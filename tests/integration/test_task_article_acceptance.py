@@ -15,6 +15,7 @@ from tests.integration.test_task_privacy import Recognizer
 pytestmark = pytest.mark.usefixtures("database")
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_control_article_survives_restart_and_offline_copy(tmp_path: Path) -> None:
     vault = tmp_path / "server"
     vault.mkdir()
@@ -85,10 +86,7 @@ def test_control_article_survives_restart_and_offline_copy(tmp_path: Path) -> No
     ]
     positions = [body.index(block) for block in blocks]
     assert positions == sorted(positions)
-    assert (
-        body.count("![[") == 1
-        and f"![[05 Конспекты/{props['id']}-v1]]" in body.splitlines()
-    )
+    assert "![[" not in body and "05 Конспекты" not in body
     assert all(
         fragment not in body
         for fragment in ("Меню", "Реклама", "run()", "<img", "![[Включение", "![фото]")
@@ -105,6 +103,7 @@ def test_control_article_survives_restart_and_offline_copy(tmp_path: Path) -> No
     assert not fast.calls
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_no_dns_preview_or_ai_for_unconfirmed_and_private_inputs(
     tmp_path: Path,
 ) -> None:
@@ -275,6 +274,7 @@ def test_existing_commands_forwards_and_voice_keep_links_as_text(
 
 
 @pytest.mark.parametrize("hops", [5, 6])
+@pytest.mark.usefixtures("legacy_web_images")
 def test_redirect_limit_is_independent_for_each_image(
     tmp_path: Path, hops: int
 ) -> None:

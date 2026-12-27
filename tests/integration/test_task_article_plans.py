@@ -358,6 +358,7 @@ def test_corrected_task_is_linked_and_duplicate_returns_result(tmp_path: Path) -
     ],
     ids=["bookmark", "text", "images"],
 )
+@pytest.mark.usefixtures("legacy_web_images")
 def test_selected_download_mode_visible_before_confirmation(
     tmp_path: Path, private: bool, selection: str, requests: int
 ) -> None:

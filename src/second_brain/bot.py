@@ -30,7 +30,7 @@ from aiogram.types import (
     Update,
 )
 
-from second_brain import progress
+from second_brain import material_policy, progress
 from second_brain.ai import AI, BudgetWarning, Provider
 from second_brain.ai_menu import ai_menu
 from second_brain.ai_provider import configured_provider
@@ -78,7 +78,7 @@ from second_brain.material_actions import material_action
 from second_brain.material_card import material_choice
 from second_brain.note_chat import SAVED, show_note
 from second_brain.note_reminders import pending_reminders
-from second_brain.notes import button, note_buttons
+from second_brain.notes import button, note_buttons, task_source_url
 from second_brain.notifications import heading
 from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
@@ -89,7 +89,7 @@ from second_brain.reminders import interrupted, send_due
 from second_brain.series import series_hint
 from second_brain.source_matches import choose_match
 from second_brain.source_revisions import choose_revision
-from second_brain.summaries import configure_summaries, process_summary, summary_menu
+from second_brain.summaries import configure_summaries, summary_menu
 from second_brain.summary_pages import Entry, read_page
 from second_brain.summary_quality import clarification, quality_menu
 from second_brain.task_actions import (
@@ -119,6 +119,7 @@ from second_brain.tasks import (
     DEFAULT_ZONE,
     Clock,
     InvalidTask,
+    Task,
     read_task,
     schedule,
     task_title,
@@ -565,6 +566,12 @@ def create_dispatcher(
             await warn_overlaps(bot, *result.events)
         return True
 
+    async def source_url(bot: Bot, task: Task) -> str:
+        if not database or not task.properties.get("source_id"):
+            return ""
+        session = TaskSession(database, vault, bot.id, owner_id)
+        return await asyncio.to_thread(task_source_url, session, task)
+
     async def show_view(
         bot: Bot,
         text: str,
@@ -603,7 +610,12 @@ def create_dispatcher(
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, task
                 )
-                page = Entry(task.card(local, zone=current.zone), markup)
+                page = Entry(
+                    task.card(
+                        local, zone=current.zone, source_url=await source_url(bot, task)
+                    ),
+                    markup,
+                )
             else:
                 page = Entry("Активная задача не найдена.")
         await display(bot, owner_id, page, message, back)
@@ -830,6 +842,12 @@ def create_dispatcher(
             ai = AI(
                 TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
             )
+            if not material_policy.SOURCE_SUMMARIES:
+                await bot.send_message(
+                    owner_id,
+                    "Создание конспектов отключено. Оригиналы доступны в хранилище.",
+                )
+                return
             page = await asyncio.to_thread(
                 quality_menu if data.startswith("qc:") else summary_menu, ai, data
             )
@@ -1164,6 +1182,7 @@ def create_dispatcher(
                             None if opened else now,
                             zone=current.zone,
                             feedback=opened.feedback if opened else "",
+                            source_url=await source_url(bot, task_card),
                         )
                         await display(bot, owner_id, Entry(card, markup), target, back)
                         target = None
@@ -1674,15 +1693,6 @@ async def run_bot(
                         await send_part(bot, owner_id, warning.text, None, warning)
             await asyncio.sleep(1)
 
-    async def summaries() -> None:
-        await schedules_ready.wait()
-        ai = AI(TaskSession(database, vault, bot.id, owner_id), provider, clock)
-        while True:
-            with suppress(psycopg.DatabaseError, TelegramAPIError, OSError):
-                if await process_summary(bot, ai):
-                    continue
-            await asyncio.sleep(1)
-
     async def articles() -> None:
         await schedules_ready.wait()
         while True:
@@ -1774,8 +1784,6 @@ async def run_bot(
             asyncio.create_task(reports()),
             asyncio.create_task(refresh()),
         ]
-        if provider:
-            jobs.append(asyncio.create_task(summaries()))
         if speech:
             jobs.append(asyncio.create_task(expire_voice()))
         try:

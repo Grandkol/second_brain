@@ -10,6 +10,7 @@ import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from psycopg.types.json import Jsonb
 
+from second_brain import material_policy
 from second_brain.article_access import allowed, collection_access, grant
 from second_brain.article_documents import Receipt, confirmation
 from second_brain.article_retry import controls
@@ -119,7 +120,9 @@ def review(plan: "Plan") -> str:
             if row["scope"] == "bookmark"
             else METADATA_ONLY.get(
                 kind,
-                "Только текст" if row["scope"] == "text" else "Текст и изображения",
+                "Только текст"
+                if material_policy.text_only(row["scope"])
+                else "Текст и изображения",
             )
         )
         status = "" if row["included"] else "Исключено · "
@@ -156,7 +159,7 @@ def choices(plan: "Plan") -> dict[str, str]:
             buttons["special"] = FORMATS[identify(row["url"])][0]
             buttons["ordinary"] = "Обычная статья"
         buttons["text"] = "Только текст"
-        if row["kind"] not in METADATA_ONLY:
+        if material_policy.WEB_IMAGES and row["kind"] not in METADATA_ONLY:
             buttons["images"] = "Текст и изображения"
         buttons.update(bookmark="Оставить ссылку", back="Назад", cancel="Отмена")
         return buttons

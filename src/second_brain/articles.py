@@ -12,6 +12,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
+from second_brain import material_policy
 from second_brain.article_access import allowed, grant
 from second_brain.article_content import Article, escape
 from second_brain.article_documents import (
@@ -430,7 +431,10 @@ async def retrieve(
         async with asyncio.timeout(30):
             page = await fetch(request_url(url, kind), permitted, redirects=redirects)
             article = await asyncio.to_thread(extract_source, page, kind, url)
-            if scope != "text":
+            if material_policy.text_only(scope):
+                for image in list(article.root.iter("img")):
+                    image.drop_tree()
+            else:
                 await collect(article, identifier, permitted)
             return article, ""
     except TimeoutError:
@@ -475,9 +479,10 @@ def prepare(
     }
     title = ""
     if article:
-        summary = f"[[05 Конспекты/{job.identifier}-v1]]"
         fields["completeness"] = (
-            "Текст" if job.scope == "text" else "Текст и доступные изображения"
+            "Текст"
+            if material_policy.text_only(job.scope)
+            else "Текст и доступные изображения"
         )
         fields.update(article.fields)
         fields.update(article.fingerprints())
@@ -488,18 +493,23 @@ def prepare(
         fields.update(
             type="article",
             version=1,
-            summary_link=summary,
         )
         title = article.fields.get("title", "")
         body = (f"# {escape(title)}\n\n" if title else "") + article.body
-        body += f"\n\n!{summary}"
+        if material_policy.SOURCE_SUMMARIES:
+            fields["summary_link"] = f"[[05 Конспекты/{job.identifier}-v1]]"
+            body += f"\n\n!{fields['summary_link']}"
     else:
         body = reason
         fields["reason"] = reason
+    source_length = len(body)
     if job.previous:
         body = preserve(job.previous, fields, body)
     else:
         body = with_comment(db, job.identifier, body)
+    if article and not material_policy.SOURCE_SUMMARIES and len(body) > source_length:
+        # A later refresh must replace only the captured page, never the owner’s text.
+        fields["source_length"] = source_length
     content = task_markdown(fields, body)
     folder = source_folder(job.source_kind)
     path = job.path or str(
@@ -612,9 +622,10 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
                     job.identifier,
                 ),
             )
-            from second_brain.summaries import enqueue_after_save
+            if material_policy.SOURCE_SUMMARIES:
+                from second_brain.summaries import enqueue_after_save
 
-            receipt = enqueue_after_save(db, vault, job.identifier, receipt)
+                receipt = enqueue_after_save(db, vault, job.identifier, receipt)
     except (OSError, InvalidTask):
         receipt = "\n".join(
             [

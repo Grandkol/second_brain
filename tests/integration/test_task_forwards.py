@@ -251,6 +251,7 @@ def test_forward_reminder_survives_restart_and_returns_to_source(
         a for a in app.tick("2026-10-07T07:00Z", workers=2) if "Сейчас" in a.text
     ]
     app.click(alarm, "Открыть задачу")
+    assert "https://t.me/cosmos/345" in app.messages[-1].text
     app.click(app.messages[-1], "Читать материал")
     assert "Часы на башне" in app.messages[-1].text
     app.click(app.messages[-1], "К задаче")

@@ -40,6 +40,7 @@ def test_recover_unsent_draft_once(tmp_path: Path) -> None:
     assert "отменён" in app.messages[-1].text
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_failed_task_sync_rechecks_plan_on_restart(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     app.click(app.message(MESSAGE), "Статья и отдельная заметка")
@@ -90,6 +91,7 @@ def stop_after(prefix: str) -> Iterator[None]:
 @pytest.mark.parametrize(
     "target", ["1.png", "Тема.md", "Заметка "], ids=["image", "source", "note"]
 )
+@pytest.mark.usefixtures("legacy_web_images")
 def test_removed_confirmed_file_is_not_recreated(tmp_path: Path, target: str) -> None:
     app = Scenario(tmp_path)
     app.click(app.message(MESSAGE), "Статья и отдельная заметка")
@@ -104,6 +106,7 @@ def test_removed_confirmed_file_is_not_recreated(tmp_path: Path, target: str) ->
     assert not app.tick("2026-10-06T17:00Z")
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_close_plan_after_first_image(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     app.click(app.message(MESSAGE), "Статья и отдельная заметка")
@@ -149,6 +152,7 @@ def test_ambiguous_source_blocks_task(tmp_path: Path, conflict: str) -> None:
     assert not app.tick("2026-10-06T17:00Z")
 
 
+@pytest.mark.usefixtures("legacy_web_images")
 def test_retry_after_interrupted_download_keeps_edits_and_completed_task(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -209,6 +213,7 @@ def test_retry_after_interrupted_download_keeps_edits_and_completed_task(
 
 
 @pytest.mark.parametrize("stage", ["accepted", "image", "material", "task", "receipt"])
+@pytest.mark.usefixtures("legacy_web_images")
 def test_restart_completes_confirmed_plan_once(tmp_path: Path, stage: str) -> None:
     from datetime import datetime
 
@@ -306,6 +311,7 @@ def test_task_folder_symlink_stops_plan_and_signals(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("when", ["queue", "page", "restart", "allow"])
+@pytest.mark.usefixtures("legacy_web_images")
 def test_private_plan_uses_one_current_grant(tmp_path: Path, when: str) -> None:
     app = Scenario(tmp_path)
     app.message("/save_private", 1)
@@ -356,6 +362,7 @@ def test_private_plan_uses_one_current_grant(tmp_path: Path, when: str) -> None:
     [("Выполнено", "completed"), ("Отменить задачу", "cancelled")],
     ids=["done", "cancel"],
 )
+@pytest.mark.usefixtures("legacy_web_images")
 def test_offline_changes_after_recovery_preserve_images(
     tmp_path: Path, button: str, status: str
 ) -> None:
