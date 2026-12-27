@@ -1,8 +1,8 @@
 # Автоматическая проверка ввода в Telegram
 
-[Этап 3.3.1](../specs/03-3-1-ai-automation.md#5-проверки-и-критерии-приёмки) · 27 декабря 2026 года · ревизия `1e7a68a0403bd85a2aff16a62359f7ceb8882d8d`.
+[Этап 3.3.1](../specs/03-3-1-ai-automation.md#5-проверки-и-критерии-приёмки) · 27 декабря 2026 года · ревизия `67265dbfe4b313ee15659b8f70b07f63919eb2cf`.
 
-**38 из 40 обращений (95%) завершились без второго действия.** В двух остальных случаях бот уточнил день или действие. Каждый вопрос потребовал одного ответа. До ответа задач не было. После него оба поручения получили правильную дату. У AC-12 осталось ограничение по проверке смысловых связей.
+**38 из 40 обращений (95%) завершились без второго действия.** В двух остальных случаях бот уточнил день или действие. Каждый вопрос потребовал одного ответа. До ответа задач не было. После него оба поручения получили правильную дату.
 
 ## Контрольная выборка
 
@@ -10,14 +10,14 @@
 
 | Группа | Принято | Верно завершено | Отменено | Без итога | Вопросы / действия | Ответ, мс | Итог, мс | Условно, $ |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Заметки | 6 | 6 | 0 | 0 | 0 / 0 | 18–21 | 18–21 | 0,00 |
-| Задачи | 10 | 10 | 0 | 0 | 0 / 0 | 27–30 | 27–30 | 0,00 |
-| Списки | 4 | 4 | 0 | 0 | 0 / 0 | 36–48 | 36–48 | 0,00 |
-| Смешанные | 6 | 6 | 0 | 0 | 0 / 0 | 37–96 | 37–96 | 0,03 |
-| Голос | 6 | 6 | 0 | 0 | 0 / 0 | 11–13 | 82–106 | 0,03 |
-| Материалы | 6 | 6 | 0 | 0 | 0 / 0 | 10–13 | 59–302 | 0,10 |
-| Уточнения | 2 | 2 | 0 | 0 | 2 / 2 | 9–9 | 73–100 | 0,00 |
-| **Итого** | **40** | **40** | **0** | **0** | **2 / 2** | **9–96** | **18–302** | **0,16** |
+| Заметки | 6 | 6 | 0 | 0 | 0 / 0 | 22–34 | 22–34 | 0,00 |
+| Задачи | 10 | 10 | 0 | 0 | 0 / 0 | 31–34 | 31–34 | 0,00 |
+| Списки | 4 | 4 | 0 | 0 | 0 / 0 | 41–54 | 41–54 | 0,00 |
+| Смешанные | 6 | 6 | 0 | 0 | 0 / 0 | 46–102 | 46–102 | 0,03 |
+| Голос | 6 | 6 | 0 | 0 | 0 / 0 | 12–13 | 86–113 | 0,03 |
+| Материалы | 6 | 6 | 0 | 0 | 0 / 0 | 10–15 | 61–321 | 0,10 |
+| Уточнения | 2 | 2 | 0 | 0 | 2 / 2 | 12–13 | 76–93 | 0,00 |
+| **Итого** | **40** | **40** | **0** | **0** | **2 / 2** | **10–102** | **22–321** | **0,16** |
 
 В столбцах «Ответ» и «Итог» указано время от подачи обновления до первой попытки ответить и до отправки итоговой карточки через адаптер Telegram. Приведены минимум и максимум по монотонным часам с округлением вверх. Каждый первый ответ проверен отдельно. Время до итога включает немедленный ответ на вопрос в тесте. Для пересылки и альбома модельные часы переведены на четыре секунды вперёд без реального ожидания. Доставка до телефона и время на решение владельца не измерялись.
 
@@ -32,33 +32,43 @@
 | Критерий | Проверки |
 |---|---|
 | AC-01 | [Чужой отправитель](../../tests/integration/test_task_ai_acceptance.py#L56), [группа и чужая кнопка](../../tests/integration/test_task_single.py#L129), [повтор и разовая приватность](../../tests/integration/test_task_single.py#L228) |
-| AC-02 | [Заметки, явные команды, даты и сигналы](../../tests/integration/test_task_single.py#L55) |
+| AC-02 | [Заметки, явные команды, даты и сигналы](../../tests/integration/test_task_single.py#L55), [предметы одной покупки](../../tests/integration/test_task_intent.py#L256) |
 | AC-03 | [Списки, смешанный ввод, связи и две копии](../../tests/integration/test_task_sets.py#L77) |
 | AC-04 | [Цикл приёма](../../tests/integration/test_task_background.py#L228) обработал команду на второй секунде и сигнал на третьей до ответа на восьмой |
-| AC-05 | [Одна карточка при модельной задержке 999, 1 000 и 1 001 мс](../../tests/integration/test_task_background.py#L48), [отказ регистрации](../../tests/integration/test_recovery.py#L79) |
-| AC-06 | [Два обязательных вопроса, пустой Vault и список задач до ответа](../../tests/integration/test_task_single.py#L55), [повтор и отменённый вопрос](../../tests/integration/test_task_single.py#L241) |
+| AC-05 | [Одна карточка при модельной задержке 999, 1 000 и 1 001 мс](../../tests/integration/test_task_background.py#L48), [отказ регистрации](../../tests/integration/test_recovery.py#L80) |
+| AC-06 | [Два обязательных вопроса, пустой Vault и список задач до ответа](../../tests/integration/test_task_single.py#L55), [повтор и отменённый вопрос](../../tests/integration/test_task_single.py#L241), [неясное действие при известном времени](../../tests/integration/test_task_intent.py#L263) |
 | AC-07 | [Подмена состава](../../tests/integration/test_task_sets.py#L263), [срока и цели](../../tests/integration/test_task_mixed.py#L136), [отрицание](../../tests/integration/test_task_sets.py#L388), [исключение строк и связей](../../tests/integration/test_task_mixed.py#L89) |
-| AC-08 | [Полночь и смена времени вечера](../../tests/integration/test_task_background.py#L228), [граница 30 секунд и поздний ответ](../../tests/integration/test_task_ai.py#L189), [ранний сигнал](../../tests/integration/test_task_background.py#L153) |
+| AC-08 | [Полночь и смена времени вечера](../../tests/integration/test_task_background.py#L228), [граница 30 секунд и поздний ответ](../../tests/integration/test_task_ai.py#L189), [ранний сигнал](../../tests/integration/test_task_background.py#L153), [близкий сигнал в смешанном вводе](../../tests/integration/test_task_sets.py#L415) |
 | AC-09 | [Серия с настройками](../../tests/integration/test_task_single.py#L55) и [без них](../../tests/integration/test_task_series.py#L19), [выбор задачи и групповой перенос](../../tests/integration/test_task_context.py#L12) |
-| AC-10 | [Статус до загрузки и безопасная правка](../../tests/integration/test_task_voice_capture.py#L41), [сравнение при смене смысла](../../tests/integration/test_task_voice_capture.py#L137), [аудио](../../tests/integration/test_task_voice_capture.py#L238) |
+| AC-10 | [Статус до загрузки и безопасная правка](../../tests/integration/test_task_voice_capture.py#L41), [сравнение при смене смысла](../../tests/integration/test_task_voice_capture.py#L137), [аудио](../../tests/integration/test_task_voice_capture.py#L238), [исправление списка](../../tests/integration/test_task_voice_capture.py#L376) |
 | AC-11 | [Статья, поручение, отказ сайта и команды в публикации](../../tests/integration/test_task_materials.py#L55), [сигнал до конспекта](../../tests/integration/test_task_summaries.py#L70), [задача при отключённом AI](../../tests/integration/test_task_article_plans.py#L35) |
-| AC-12 | [Подсказки категорий с заданным и пустым словарём](../../tests/integration/test_task_materials.py#L283), [структура мысли](../../tests/integration/test_task_sets.py#L245), [ручная правка](../../tests/integration/test_task_summary_history.py#L28), [предпросмотр](../../tests/integration/test_task_summaries.py#L238). Отдельно не подтверждён показ предложения о смысловой связи |
+| AC-12 | [Подсказки категорий с заданным и пустым словарём](../../tests/integration/test_task_materials.py#L289), [структура мысли](../../tests/integration/test_task_sets.py#L245), [ручная правка](../../tests/integration/test_task_summary_history.py#L28), [предпросмотр](../../tests/integration/test_task_summaries.py#L238), [подсказка о близких фрагментах](../../tests/integration/test_task_materials.py#L437) без изменения Markdown |
 | AC-13 | [Ручной и тихий сбор, обновление подробностей](../../tests/integration/test_task_summaries.py#L347), [дубликат без повторной оплаты](../../tests/integration/test_task_summaries.py#L523) |
-| AC-14 | [Отмена в очереди и во время запроса](../../tests/integration/test_task_materials.py#L182), [после анализа до записи и устаревшая кнопка](../../tests/integration/test_task_materials.py#L368) |
-| AC-15 | [Отмена набора и восстановление](../../tests/integration/test_task_sets.py#L150), [общие вложения](../../tests/integration/test_task_materials.py#L159), [остановка анализа и отмена чтения](../../tests/integration/test_task_materials.py#L182) |
-| AC-16 | [Новые связи, изменения во второй копии и конфликт](../../tests/integration/test_task_single.py#L175), [отмена во время доставки](../../tests/integration/test_task_single.py#L272) |
+| AC-14 | [Отмена в очереди и во время запроса](../../tests/integration/test_task_materials.py#L182), [после анализа до записи и устаревшая кнопка](../../tests/integration/test_task_materials.py#L374), [отмена после ответа модели](../../tests/integration/test_task_background.py#L332), [отмена голосовой правки](../../tests/integration/test_task_voice_replies.py#L404) |
+| AC-15 | [Отмена набора и восстановление](../../tests/integration/test_task_sets.py#L150), [общие вложения](../../tests/integration/test_task_materials.py#L159), [остановка анализа и отмена чтения](../../tests/integration/test_task_materials.py#L182), [отмена пары «Создать оба»](../../tests/integration/test_task_intent.py#L271) |
+| AC-16 | [Новые связи, изменения во второй копии и конфликт](../../tests/integration/test_task_single.py#L175), [отмена во время доставки](../../tests/integration/test_task_single.py#L272), [ссылки Markdown на общее вложение](../../tests/integration/test_task_materials.py#L396) |
 | AC-17 | [Приватность альбома и его предков](../../tests/integration/test_task_ai_acceptance.py#L20), [голосовой ответ](../../tests/integration/test_task_mixed.py#L179), [отдельное разрешение сайту](../../tests/integration/test_task_ai_acceptance.py#L89) |
-| AC-18 | Отзыв доступа [в очереди и после отправки](../../tests/integration/test_task_summaries.py#L482), [при расшифровке](../../tests/integration/test_task_mixed.py#L488) и [перед повтором](../../tests/integration/test_task_ai_acceptance.py#L110) |
+| AC-18 | Отзыв доступа [в очереди и после отправки](../../tests/integration/test_task_summaries.py#L482), [при расшифровке](../../tests/integration/test_task_mixed.py#L488), [перед повтором](../../tests/integration/test_task_ai_acceptance.py#L110) и [отключение и возврат AI](../../tests/integration/test_task_voice_capture.py#L302) |
 | AC-19 | [Прежняя форма с HTTP 400 и исправленный запрос срока](../../tests/integration/test_task_background.py#L22). Форма запросов [плана](../../tests/integration/test_task_sets.py#L263), [речи](../../tests/integration/test_task_voice_capture.py#L41) и [конспекта](../../tests/integration/test_task_materials.py#L35) проверена на транспорте |
-| AC-20 | [Ключ, неверный ответ, неизвестное списание](../../tests/integration/test_task_ai.py#L232), [временный отказ и освобождение резерва](../../tests/integration/test_task_ai.py#L189), [локальный итог без AI](../../tests/integration/test_task_voice_capture.py#L292) |
+| AC-20 | [Ключ, неверный ответ, неизвестное списание](../../tests/integration/test_task_ai.py#L232), [временный отказ и освобождение резерва](../../tests/integration/test_task_ai.py#L189), [локальный итог без AI](../../tests/integration/test_task_voice_capture.py#L302) |
 | AC-21 | [Пауза](../../tests/integration/test_task_ai.py#L566), [один остаток на двух обработчиков](../../tests/integration/test_task_ai.py#L72), [изменение цены](../../tests/integration/test_task_ai.py#L338), [пороги 80%, 90% и 100%](../../tests/integration/test_task_ai.py#L401) |
-| AC-22 | [Два обработчика и частичная запись](../../tests/integration/test_task_sets.py#L345), [потеря ответа](../../tests/integration/test_recovery.py#L220), [сбой отмены](../../tests/integration/test_task_single.py#L209), [занятое имя](../../tests/integration/test_task_single.py#L260), [символическая ссылка](../../tests/integration/test_task_single.py#L175) |
-| AC-23 | [Запрет редактирования, неизвестный исход отправки и редактирования](../../tests/integration/test_task_background.py#L165). Проверено число попыток, включая неудачные |
+| AC-22 | [Два обработчика и частичная запись](../../tests/integration/test_task_sets.py#L345), [явный отказ Telegram](../../tests/integration/test_recovery.py#L221), [сбой отмены](../../tests/integration/test_task_single.py#L209), [занятое имя](../../tests/integration/test_task_single.py#L260), [символическая ссылка](../../tests/integration/test_task_single.py#L175), [продолжение отмены и восстановления](../../tests/integration/test_task_materials.py#L408) |
+| AC-23 | [Запрет редактирования, неизвестный исход отправки и редактирования](../../tests/integration/test_task_background.py#L165), [потеря подтверждения быстрого ответа](../../tests/integration/test_task_background.py#L387). Проверено число попыток, включая неудачные |
 | AC-24 | [Нумерованные результаты](../../tests/integration/scenario.py), [порог и отрицательный контроль](../../tests/integration/automation.py) |
 | AC-25 | [Обязательные сценарии](../../tests/conftest.py), [отсутствие, падение и неполная выборка](../../tests/test_automation.py), [диагностика](../../tests/integration/test_task_ai.py#L232) |
 
+## Проверка соответствия спецификации
+
+Закрыты все восемь замечаний к ревизии `7373c36`. Устранены шесть ошибок при отзыве доступа, выделении поручений, отмене после ответа AI, обработке близкого сигнала, потере подтверждения Telegram и возобновлении отмены материала. Завершены два сценария с голосовым списком и общей отменой результата «Создать оба». При явном отказе Telegram сохранили проверку повтора после перезапуска. При неопределённом исходе отдельно проверили отсутствие повторной отправки.
+
+Для AC-12 бот показывает в подробностях одну возможную связь по общей фразе из двух слов в разных фрагментах одного разрешённого материала. Это локальная подсказка без поиска по Vault, записи связи или дополнительного запроса к модели.
+
+## Проверка соблюдения правил проекта
+
+Исправлены четыре нарушения. При отмене учитываются ссылки Markdown на материал и общие вложения. Отменённая голосовая правка не меняет расписание. После сбоя бот продолжает прерванную отмену или восстановление. Если действие неясно, бот уточняет намерение. Учтена одна рекомендация по коду — удалены два повторных запроса о результате отмены задачи. Всего добавлено 16 обязательных проверок.
+
 ## Воспроизведение и ограничения
 
-Запуск [`make check`](check.md#первый-запуск) из корня проекта завершился с кодом 0. Все десять шагов прошли. Ruff и mypy проверили 148 файлов. Успешны все 1 406 обязательных проверок без дублей и пропусков. Из них 66 локальных, одна для pgvector, 27 для приёма сообщений и 1 312 для задач и материалов. После очистки не осталось контейнеров, сети, томов и тега образа клиента этого запуска.
+Запуск [`make check`](check.md#первый-запуск) из корня проекта завершился с кодом 0. Все десять шагов прошли. Ruff и mypy проверили 148 файлов. Прошли все 1 422 обязательные проверки без дублей и пропусков. Из них 66 локальных, одна для pgvector, 27 для приёма сообщений и 1 328 для задач и материалов. После очистки не осталось контейнеров, сети, томов и тега образа клиента этого запуска.
 
 [Штатный диспетчер](../../tests/integration/scenario.py) и изолированная PostgreSQL с pgvector работали с синтетическими данными. Подменены Telegram, распознавание речи, DNS, сайты и транспорт AI. [Ограничение сети](../../tests/integration/conftest.py) выявляет неожиданные подключения в сценариях выборки. Обмен файлами имитирует синхронизацию. Проверка не оценивает качество реальных моделей, долю успеха в личной переписке, работу устройств, VPS или Syncthing. Платных вызовов и публикации в GitHub не было.
