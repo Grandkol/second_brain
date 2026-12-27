@@ -140,6 +140,8 @@ def source(
 
 
 def clean(text: str) -> str:
+    # Undo the article writer's numeric Markdown escapes before matching paths.
+    text = re.sub(r"(?<!\\)\\([$%])", r"\1", text)
     text = re.sub(r"!?\[\[.*?\]\]|!\[[^\]]*\]\([^)]*\)", " ", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
     text = re.sub(

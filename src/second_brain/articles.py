@@ -578,14 +578,9 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
                     job.identifier,
                 ),
             )
-            from second_brain.summaries import enqueue
+            from second_brain.summaries import enqueue_after_save
 
-            if reason := enqueue(db, vault, job.identifier):
-                receipt += reason
-                db.execute(
-                    "UPDATE article_jobs SET receipt=%s WHERE note_id=%s",
-                    (receipt, job.identifier),
-                )
+            receipt = enqueue_after_save(db, vault, job.identifier, receipt)
     except (OSError, InvalidTask):
         receipt = "\n".join(
             [

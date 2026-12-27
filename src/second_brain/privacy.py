@@ -51,6 +51,12 @@ def privacy_command(
     database: str, bot_id: int, owner_id: int, message_id: int, command: str
 ) -> str:
     with psycopg.connect(database) as db:
+        if command == "/private_on":
+            # Use the same order as AI workers checking source access.
+            db.execute(
+                "SELECT 1 FROM ai_accounts WHERE bot_id=%s AND owner_id=%s ORDER BY test FOR UPDATE",
+                (bot_id, owner_id),
+            )
         enabled, once = privacy_mode(db, bot_id, owner_id)
         changed = db.execute(
             """UPDATE capture_privacy SET last_command=%s,enabled=%s,once=%s

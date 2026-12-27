@@ -1,6 +1,7 @@
 """Responses API boundary. No redirects, SDK retries, tools or payload logging."""
 
 import json
+import math
 import os
 import re
 from collections.abc import Callable
@@ -54,6 +55,19 @@ class Model:
             + rate * cached
             + self.output_rate * outputs
         )
+
+
+def storable(value: object, depth: int = 0) -> bool:
+    """Reject JSON values PostgreSQL cannot represent before settling the charge."""
+    if depth > 64:
+        return False
+    if isinstance(value, dict):
+        return all(storable(k) and storable(v, depth + 1) for k, v in value.items())
+    if isinstance(value, list):
+        return all(storable(item, depth + 1) for item in value)
+    if isinstance(value, str):
+        return "\0" not in value and not re.search(r"[\ud800-\udfff]", value)
+    return not isinstance(value, float) or math.isfinite(value)
 
 
 class Reply(NamedTuple):
@@ -130,7 +144,7 @@ class Provider:
                     and len(part["text"].encode()) <= max_output * 128
                 ):
                     value = json.loads(part["text"])
-                    if isinstance(value, dict):
+                    if isinstance(value, dict) and storable(value):
                         return Reply("ready", cost, value)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             return Reply("invalid", cost)

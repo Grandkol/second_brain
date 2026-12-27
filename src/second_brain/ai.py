@@ -50,6 +50,7 @@ KINDS = {
 
 
 PRIVATE_REFERENCE = re.compile(
+    r"(?<![\w:/])(?:[\w.-]+\.[a-z]{2,}\S*\?|[\w.-]+[\\/]\S+\.[\w-]+\b)|"
     r"https?://\S*\?|file:/|(?<![\w:/])//\S|(?<![\w/])(?:[a-z]:[\\/]|\\\\|(?:~|\.{1,2})[\\/]|/(?!/))\S",
     re.IGNORECASE,
 )
@@ -150,6 +151,7 @@ STATES = {
     "approved": "Доплата разрешена",
     "ready": "Готово",
     "settled": "Сверено",
+    "overrun": "Подтвердите перерасход",
     "disabled": "AI отключён",
     "denied": "Доступ закрыт",
     "budget": "Недостаточно средств AI",
@@ -237,15 +239,17 @@ class AI:
     def current(self, identifier: UUID) -> bool:
         """Check connection and revocation immediately before using a previously issued answer."""
         with psycopg.connect(self.session.database) as db:
-            state = self.lock(db)
-            return self.connected(state) and bool(
-                db.execute(
-                    """SELECT 1 FROM ai_jobs
+            return self.current_locked(db, self.lock(db), identifier)
+
+    def current_locked(self, db: Connection, state: Account, identifier: UUID) -> bool:
+        return self.connected(state) and bool(
+            db.execute(
+                """SELECT 1 FROM ai_jobs
                 WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s
                 AND state='ready' AND access_epoch=%s""",
-                    (*self.owner, identifier, state.access_epoch),
-                ).fetchone()
-            )
+                (*self.owner, identifier, state.access_epoch),
+            ).fetchone()
+        )
 
     def paused(self) -> bool:
         with psycopg.connect(self.session.database) as db:
@@ -298,41 +302,52 @@ class AI:
         )
         return day
 
-    def reconcile(self, identifier: UUID, actual: Decimal) -> bool:
+    def reconcile(
+        self, identifier: UUID, actual: Decimal, *, confirm: bool = False
+    ) -> str:
         with psycopg.connect(self.session.database) as db:
             self.lock(db)
             key = (*self.owner, identifier)
-            if actual < 0 or not actual.is_finite():
-                return False
             row = db.execute(
-                """UPDATE ai_jobs SET state='settled' WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s
-                AND state='review' RETURNING job""",
+                """SELECT attempt,actual,upper_bound,blocked FROM ai_attempts
+                JOIN ai_jobs USING(bot_id,owner_id,test,job)
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s
+                AND state='review' AND (actual IS NULL OR actual>upper_bound)""",
                 key,
             ).fetchone()
-            if not row:
-                return False
-            changed = db.execute(
-                """UPDATE ai_attempts SET actual=%s WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s
-                AND actual IS NULL RETURNING upper_bound""",
-                (actual, *key),
-            ).fetchone()
-            if changed and actual > changed[0]:
+            if not row or not actual.is_finite() or actual < 0:
+                return "missing"
+            attempt, known, upper, blocked = row
+            if (blocked == "overrun") != confirm or (
+                known is not None and known != actual
+            ):
+                return "mismatch"
+            if known is None:
                 db.execute(
-                    "UPDATE ai_accounts SET failure='review',revision=revision+1 WHERE bot_id=%s AND owner_id=%s AND test=%s",
-                    self.owner,
+                    "UPDATE ai_attempts SET actual=%s WHERE attempt=%s",
+                    (actual, attempt),
                 )
-                db.execute(
-                    "UPDATE ai_jobs SET state='review' WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s",
-                    key,
-                )
-            elif not changed:
-                db.execute(
-                    """UPDATE ai_accounts SET failure='',revision=revision+1 WHERE bot_id=%s AND owner_id=%s AND test=%s
-                    AND failure='review' AND NOT EXISTS(SELECT FROM ai_jobs JOIN ai_attempts USING(bot_id,owner_id,test,job)
-                    WHERE bot_id=%s AND owner_id=%s AND test=%s AND state='review' AND actual>upper_bound)""",
-                    (*self.owner, *self.owner),
-                )
-            return True
+                if actual > upper:
+                    db.execute(
+                        "UPDATE ai_accounts SET failure='review',revision=revision+1 WHERE bot_id=%s AND owner_id=%s AND test=%s",
+                        self.owner,
+                    )
+                    db.execute(
+                        "UPDATE ai_jobs SET blocked='overrun' WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s",
+                        key,
+                    )
+                    return "overrun"
+            db.execute(
+                "UPDATE ai_jobs SET state='settled',blocked=NULL WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s",
+                key,
+            )
+            db.execute(
+                """UPDATE ai_accounts SET failure='',revision=revision+1 WHERE bot_id=%s AND owner_id=%s AND test=%s
+                AND failure='review' AND NOT EXISTS(SELECT FROM ai_jobs JOIN ai_attempts USING(bot_id,owner_id,test,job)
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND state='review' AND actual>upper_bound)""",
+                (*self.owner, *self.owner),
+            )
+            return "settled"
 
     def totals(self, db: Connection, day: date) -> tuple[Decimal, Decimal]:
         row = db.execute(
@@ -523,7 +538,9 @@ class AI:
                 state.paused or (price and used * 10 >= state.monthly * 9)
             ):
                 reason = "paused"
-            elif first is None:
+            # An approved upgrade waits for the owner to reopen the original
+            # action. It is visible in the queue but cannot preempt a worker.
+            elif first is None and (status != "approved" or before == 4):
                 first = UUID(str(job))
             if reason != old:
                 db.execute(

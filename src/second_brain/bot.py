@@ -1506,7 +1506,7 @@ async def run_bot(
         await schedules_ready.wait()
         ai = AI(TaskSession(database, vault, bot.id, owner_id), provider, clock)
         while True:
-            with suppress(psycopg.OperationalError, TelegramAPIError, OSError):
+            with suppress(psycopg.DatabaseError, TelegramAPIError, OSError):
                 if await process_summary(bot, ai):
                     continue
             await asyncio.sleep(1)

@@ -4,6 +4,7 @@ import re
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
+from textwrap import indent
 from typing import NamedTuple
 from uuid import UUID, uuid4, uuid5
 
@@ -104,7 +105,10 @@ def compare(
         if not isinstance(earlier, list) or not isinstance(previous_claims, list):
             raise TypeError("Invalid history")
         fields["earlier_evidence"] = list(
-            {item["block"]: item for item in earlier + previous_claims}.values()
+            {
+                (item["block"], item["text"]): item
+                for item in earlier + previous_claims
+            }.values()
         )
         proposed = task_markdown(fields, new)
     fields.update(
@@ -152,6 +156,11 @@ def compare(
             (material.note.version, material.path, old, owner, archived, proposed)
         ).encode()
     ).hexdigest()[:16]
+    if props:
+        header = (
+            owner.decode("utf-8-sig").replace("\r\n", "\n")[4:].split("\n---\n", 1)[0]
+        )
+        live = "Мои свойства YAML\n\n" + indent(header, "    ") + "\n\n" + live
     both = task_markdown(
         fields, new + f"\n\n## Моя редакция · версия {previous}\n\n" + live
     )
@@ -232,6 +241,14 @@ def regenerate(
     return Receipt("Конспект в очереди.")
 
 
+class ReviewState(NamedTuple):
+    parent: UUID | None
+    token: str | None
+    snapshot: str | None
+    previous: str | None
+    writing: str | None
+
+
 def review(
     db: Connection,
     vault: Path,
@@ -240,11 +257,9 @@ def review(
     comparison: Comparison,
     action: str,
     value: str,
-    token: str | None,
-    snapshot: str | None,
-    writing: str | None,
-    parent: UUID | None,
+    state: ReviewState,
 ) -> Receipt | None:
+    parent, token, snapshot, _, writing = state
     stamp, text, merged, proposed, both, owner = comparison
     stale = Receipt(
         "Сравнение устарело.",

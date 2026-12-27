@@ -6,6 +6,7 @@ from uuid import UUID
 
 from second_brain.ai import AI
 from second_brain.article_content import escape
+from second_brain.source_versions import claim_id
 from second_brain.summary_source import Source, clean
 from second_brain.vault import task_markdown
 
@@ -53,6 +54,12 @@ def plain(value: object) -> bool:
 
 MEASUREMENT = re.compile(
     r"[+−-]?\d+(?:[.,:/-]\d+)*(?:\s*(?:%|°[CF]|(?:ms|s|sec|seconds?|min|minutes?|hours?|kg|g|m|km|cm|mm|Hz|MB|GB|секунд[аы]?|минут[аы]?|час(?:а|ов)?)\b))?"
+)
+
+
+# Preserve even unfamiliar unit names, currencies and clock designators.
+TRANSLATED_MEASUREMENT = re.compile(
+    r"[+−-]?[$€₽£]?[+−-]?\d+(?:[.,:/-]\d+)*(?:\s*(?:[%$€₽£]|°?[^\W\d_]+(?:/[^\W\d_]+)?))?"
 )
 
 
@@ -163,7 +170,8 @@ def checked(
                 not isinstance(translation, str)
                 or not plain(translation)
                 or not re.search("[А-Яа-яЁё]", translation)
-                or MEASUREMENT.findall(translation) != MEASUREMENT.findall(text)
+                or TRANSLATED_MEASUREMENT.findall(translation)
+                != TRANSLATED_MEASUREMENT.findall(text)
             ):
                 issues.append(
                     {
@@ -203,6 +211,8 @@ def render(
     verification = (
         "Нужна проверка · часть утверждений не подтверждена фрагментами"
         if disputed
+        else "Цитаты проверены · перевод AI требует проверки"
+        if any("translation" in claim for part in parts for claim in part["claims"])
         else "Цитаты проверены"
     )
     limit = next(
@@ -221,7 +231,7 @@ def render(
             if item["text"] in seen:
                 continue
             seen.add(item["text"])
-            claims.append(item)
+            claims.append({**item, "citation": claim_id(item["block"], item["text"])})
             if "translation" in item:
                 body.append(f"Перевод AI · {escape(item['translation'])}")
             body.append(

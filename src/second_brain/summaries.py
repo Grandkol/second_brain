@@ -20,6 +20,7 @@ from second_brain.source_matches import INVALID
 from second_brain.summary_evidence import INSTRUCTIONS, checked, problems, render
 from second_brain.summary_quality import alternative, current, passage, quality_button
 from second_brain.summary_review import (
+    ReviewState,
     compare,
     control,
     linked,
@@ -64,8 +65,10 @@ def initialize_summaries(db: Connection) -> None:
             ADD COLUMN IF NOT EXISTS snapshot text,
             ADD COLUMN IF NOT EXISTS previous text,
             ADD COLUMN IF NOT EXISTS writing text;
-        CREATE UNIQUE INDEX IF NOT EXISTS first_summary
-            ON source_summaries(bot_id,owner_id,test,source_id,version) WHERE parent IS NULL
+        CREATE UNIQUE INDEX IF NOT EXISTS active_first_summary
+            ON source_summaries(bot_id,owner_id,test,source_id,version)
+            WHERE parent IS NULL AND state NOT IN ('cancelled','stale');
+        DROP INDEX IF EXISTS first_summary
     """)
 
 
@@ -79,13 +82,26 @@ def configure_summaries(ai: AI) -> None:
         )
 
 
+def enqueue_after_save(
+    db: Connection, vault: Path, identifier: UUID, receipt: str
+) -> str:
+    if reason := enqueue(db, vault, identifier):
+        receipt += reason
+        db.execute(
+            "UPDATE article_jobs SET receipt=%s WHERE note_id=%s",
+            (receipt, identifier),
+        )
+    return receipt
+
+
 def enqueue(
     db: Connection,
     vault: Path,
     identifier: UUID,
     origin: UUID | None = None,
     *,
-    direct: bool = False,
+    quote: tuple[int, str] | None = None,
+    expected: str | None = None,
 ) -> str:
     row = db.execute(
         """SELECT s.bot_id,s.owner_id,s.test,a.access_epoch,j.bookmark FROM telegram_captures t JOIN article_jobs j USING(note_id)
@@ -95,19 +111,30 @@ def enqueue(
         (identifier,),
     ).fetchone()
     if not row or (origin and not allowed(db, vault, origin)):
-        return ""
+        return CLOSED.text if quote else ""
     if row[4]:
         return "\nНет текста для конспекта."
     try:
         material = source(db, TaskSession("", vault, *row[:2]), identifier)
     except INVALID:
+        return CLOSED.text if quote else ""
+    if expected and material.digest != expected:
+        return CLOSED.text
+    if (
+        not quote
+        and db.execute(
+            """SELECT 1 FROM source_summaries WHERE bot_id=%s AND owner_id=%s AND test=%s
+        AND source_id=%s AND version=%s""",
+            (*row[:3], identifier, material.version),
+        ).fetchone()
+    ):
         return ""
     if not material.blocks:
         return "\nНет текста для конспекта."
     key = uuid4()
     db.execute(
-        """INSERT INTO source_summaries(id,bot_id,owner_id,test,access_epoch,source_id,origin,version,digest,jobs,direct)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+        """INSERT INTO source_summaries(id,bot_id,owner_id,test,access_epoch,source_id,origin,version,digest,jobs,direct,quote_revision,model)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
         (
             key,
             *row[:4],
@@ -116,7 +143,8 @@ def enqueue(
             material.version,
             material.digest,
             [uuid5(key, str(i)) for i, _ in enumerate(chunks(material.blocks))],
-            direct,
+            quote is not None,
+            *(quote or (None, None)),
         ),
     )
     return ""
@@ -231,7 +259,7 @@ def run(ai: AI) -> Receipt | None:
                         "UPDATE source_summaries SET state=%s WHERE id=%s",
                         (result.status, key),
                     )
-                    if result.status == "running":
+                    if result.status in ("running", "paused"):
                         return None
                     return summary_menu(ai, f"sm:card:{key.hex}")
                 attempt = db.execute(
@@ -379,32 +407,39 @@ def summary_menu(ai: AI, data: str) -> Receipt:
         ):
             return CLOSED
         action, key = match[1], UUID(match[3])
+        account = ai.lock(db)
         if action in ("open", "start"):
             try:
                 subject = source(db, ai.session, key)
             except INVALID:
                 return CLOSED
             previous = db.execute(
-                """SELECT id FROM source_summaries WHERE bot_id=%s AND owner_id=%s AND test=%s
+                """SELECT id,state,origin FROM source_summaries WHERE bot_id=%s AND owner_id=%s AND test=%s
                AND source_id=%s AND version=%s ORDER BY (state='ready') DESC, position DESC LIMIT 1""",
                 (*ai.owner, key, subject.version),
             ).fetchone()
-            if previous:
+            if previous and previous[1] not in ("cancelled", "stale"):
                 key = previous[0]
                 action = "card"
             else:
+                origin = previous[2] if previous else key
+                if origin != key and not allowed(db, ai.session.vault, origin):
+                    return CLOSED
                 if not subject.blocks:
                     return Receipt("Нет текста для конспекта.")
-                if not ai.enabled():
+                if not ai.connected(account):
                     return Receipt("AI отключён.")
                 parts = chunks(subject.blocks)
-                price = ai.estimate("summary", {"blocks": parts[0]}, INSTRUCTIONS)
-                if price is None:
+                model = ai.model(account, "summary")
+                if not model or (price := model.price(model.max_input, 1024)) is None:
                     return Receipt("Нет модели или тарифа.")
-                stamp = uuid5(key, f"{subject.digest}:{price}").hex[:16]
+                quote = account.revision, model.name
+                stamp = uuid5(key, repr((quote, subject.digest, price, previous))).hex[
+                    :16
+                ]
                 if action == "open":
                     return Receipt(
-                        f"Версия {subject.version} · {subject.scope} · до {dollars(price * len(parts), exact=True)}",
+                        f"Версия {subject.version} · {subject.scope} · {model.name} · до {dollars(price * len(parts), exact=True)}",
                         InlineKeyboardMarkup(
                             inline_keyboard=[
                                 [control("Создать конспект", "start" + stamp, key)]
@@ -413,8 +448,15 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                     )
                 if match[2] != stamp:
                     return CLOSED
-                enqueue(db, ai.session.vault, key, direct=True)
-                return Receipt("Конспект в очереди.")
+                reason = enqueue(
+                    db,
+                    ai.session.vault,
+                    key,
+                    origin,
+                    quote=quote,
+                    expected=subject.digest,
+                )
+                return Receipt(reason or "Конспект в очереди.")
         row = db.execute(
             """SELECT source_id,digest,jobs,base,state,parts,origin,parent,review,snapshot,previous,writing FROM source_summaries
            WHERE bot_id=%s AND owner_id=%s AND test=%s AND id=%s FOR UPDATE""",
@@ -430,12 +472,8 @@ def summary_menu(ai: AI, data: str) -> Receipt:
             state,
             parts,
             origin,
-            parent,
-            token,
-            snapshot,
-            previous,
-            writing,
-        ) = row
+        ) = row[:7]
+        saved = ReviewState(*row[7:])
         count = len(parts)
         try:
             material = source(db, ai.session, identifier)
@@ -496,12 +534,21 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                     text,
                     InlineKeyboardMarkup(inline_keyboard=options) if options else None,
                 )
-            if state in ("preview", "disk") and not ai.current(jobs[-1]):
+            if state in ("preview", "disk") and not ai.current_locked(
+                db, account, jobs[-1]
+            ):
                 return CLOSED
             if state == "ready" and action in ("again", "pay"):
                 return regenerate(db, ai, key, material, origin, action, match[2])
             comparison = (
-                compare(db, ai, material, base, parent, previous if writing else None)
+                compare(
+                    db,
+                    ai,
+                    material,
+                    base,
+                    saved.parent,
+                    saved.previous if saved.writing else None,
+                )
                 if state == "preview"
                 else None
             )
@@ -523,15 +570,12 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                     comparison,
                     action,
                     match[2],
-                    token,
-                    snapshot,
-                    writing,
-                    parent,
+                    saved,
                 )
                 if response:
                     return response
                 db.commit()
-                return summary_menu(ai, f"sm:finish{token}:{key.hex}")
+                return summary_menu(ai, f"sm:finish{saved.token}:{key.hex}")
             if action == "save" and state in ("preview", "disk"):
                 if match[2] != material.note.version[:16]:
                     return Receipt("Источник изменился. Откройте предпросмотр заново.")
@@ -547,7 +591,7 @@ def summary_menu(ai: AI, data: str) -> Receipt:
                 action,
                 int(match[2] or 0) if action in ("read", "cite", "issue") else 0,
                 bool(comparison),
-                token if writing else None,
+                saved.token if saved.writing else None,
             )
         except INVALID:
             return CLOSED
@@ -609,10 +653,10 @@ def card(
     def citation(label: str, i: int) -> InlineKeyboardButton:
         if state != "ready":
             return control(label, f"cite{i}", key)
-        block = evidence[i]["block"]
+        address = evidence[i].get("citation", evidence[i]["block"])
         return InlineKeyboardButton(
             text=label,
-            callback_data=f"ver:{material.note.identifier.hex}:ref{material.version}-{block}",
+            callback_data=f"ver:{material.note.identifier.hex}:ref{material.version}-{address}",
         )
 
     claim = evidence[0]
