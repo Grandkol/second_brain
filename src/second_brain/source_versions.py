@@ -328,7 +328,7 @@ def summary_file(
         return None
     if not private and not open_folder(vault, path.parent):
         raise ValueError("Restricted summary")
-    if raw.startswith((b"---\n", b"---\r\n")):
+    if raw.removeprefix(b"\xef\xbb\xbf").startswith((b"---\n", b"---\r\n")):
         fields, _ = frontmatter(raw)
         if (
             str(fields.get("source_id", identifier)) != str(identifier)
