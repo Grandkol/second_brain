@@ -44,10 +44,16 @@ def spoken_correction(transcript: str) -> str | None:
     return None
 
 
+def repaired(text: str) -> str:
+    # Whitelist the split counted noun. No general space deletion across words.
+    return re.sub(r"(?<=\d) +от +ч([её])тов\b", r" отч\1тов", text)
+
+
 def needs_review(text: str) -> bool:
     words = normalized(text)
     return bool(
         re.search(r"\b(?:не|нет|ни|неразборчиво)\b", words)
+        or repaired(text) != text
         or time_candidate(text)
         or re.search(r"\b\d+\s+или\s+\d+\b", words)
     )
@@ -55,8 +61,7 @@ def needs_review(text: str) -> bool:
 
 def compare(
     ai: AI, identifier: UUID, text: str, allowed: Callable[[Connection], bool]
-) -> str:
-    # A corrected transcript is display-only, never an executable task.
+) -> tuple[str | None, str]:
     result = ai.ask(
         identifier,
         "speech",
@@ -77,9 +82,5 @@ def compare(
     )
     if not result.value or not ai.current(identifier):
         status = "denied" if result.value else result.status
-        return STATES[status] + ". Проверьте расшифровку вручную."
-    return (
-        "Вариант AI · не применён\n"
-        + str(result.value["correction"])
-        + "\nСверьте имена, числа, отрицания и смысл. Для изменения введите текст сами."
-    )
+        return None, STATES[status] + ". Проверьте расшифровку вручную."
+    return result.value["correction"].strip(), ""

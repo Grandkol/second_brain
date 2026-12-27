@@ -311,7 +311,7 @@ def read_audio(folder: int, name: str) -> bytes:
         return stream.read()
 
 
-def store_audio(folder: int, name: str, data: bytes) -> None:
+def store_audio(folder: int, name: str, data: bytes) -> bool:
     fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=folder)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
@@ -319,13 +319,18 @@ def store_audio(folder: int, name: str, data: bytes) -> None:
         os.fsync(fd)
         try:
             os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=folder)
+            created = True
         except FileExistsError:
+            created = False
             if read_audio(folder, name) != data:
                 raise OSError("Conflicting audio file") from None
         os.fsync(folder)
+        return created
 
 
-def attach_audio(vault: Path, spool: Path | None, identifier: UUID) -> str:
+def attach_audio(
+    vault: Path, spool: Path | None, identifier: UUID
+) -> tuple[Path, bytes | None]:
     name = identifier.hex + ".ogg"
     if spool is None:
         raise WriteFailure(OSError("Missing voice configuration"))
@@ -334,14 +339,14 @@ def attach_audio(vault: Path, spool: Path | None, identifier: UUID) -> str:
             data = read_audio(folder, name)
         with private_directory(vault / "Голос") as target:
             store_audio(target, ".private", b"")
-            store_audio(target, name, data)
+            created = store_audio(target, name, data)
             with private_directory(vault / "Голос") as current:
                 if (
                     not os.path.sameopenfile(target, current)
                     or read_audio(current, name) != data
                 ):
                     raise OSError("Audio directory changed")
-        return f"[[Голос/{name}]]"
+        return Path("Голос") / name, data if created else None
     except OSError as error:
         raise WriteFailure(error) from error
 

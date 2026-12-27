@@ -56,7 +56,7 @@ from second_brain.task_context import initialize_context
 from second_brain.task_planning import TaskTiming
 from second_brain.task_versions import Connection, TaskSession, remember
 from second_brain.tasks import DEFAULT_ZONE, InvalidTask, read_task, schedule
-from second_brain.undo import initialize_undo, record_creation
+from second_brain.undo import initialize_undo, record_attachment, record_creation
 from second_brain.vault import (
     AmbiguousNote,
     DocumentKind,
@@ -66,7 +66,7 @@ from second_brain.vault import (
     read_document,
     save_document,
 )
-from second_brain.voice_corrections import compare, needs_review
+from second_brain.voice_corrections import compare, needs_review, repaired
 
 
 class MessageKey(NamedTuple):
@@ -583,14 +583,18 @@ def capture_message(
         ):
             return None
 
-        def original(note: bool) -> str | None:
+        def original(note: bool, *, standalone: bool = False) -> str | None:
             if not voice_file:
                 return None
             retention = voice_retention(
                 db, key.bot_id, key.chat_id, created, key.message_id
             )
             if retention == "всегда" or (note and retention == "заметки"):
-                return attach_audio(vault, spool, document_id)
+                path, audio_data = attach_audio(vault, spool, document_id)
+                # Task history keeps its audio, including shared recordings.
+                if standalone and audio_data:
+                    record_attachment(db, document_id, path, audio_data)
+                return f"[[{path}]]"
             return None
 
         timing = TaskTiming(
@@ -694,22 +698,60 @@ def capture_message(
             notice = ""
             if mixed:
                 entries.insert(0, Entry(mixed.note, mixed.note, {}, kind="note"))
+            proposal_text = None
+            if review_voice and re.search(r"\bнеразборчиво\b", normalized(pending)):
+                entries[0].warning = "Уточните неразборчивую часть. Сигнал не назначен."
             clear = not (review_voice or mixed and mixed.ambiguous)
             if not clear:
                 notice = "Локальный разбор. Проверьте текст и связи."
-                if ai and ai.expires and not private:
+                urgent = review_voice and (
+                    entries[0].warning
+                    or any(
+                        at <= now + timedelta(seconds=30)
+                        for at, _ in schedule(entries[0].plan).signals()
+                    )
+                )
+                if ai and ai.expires and not private and not urgent:
                     if not analyzing(True):
                         return None
                     if mixed:
                         clear, notice = mixed.clarify(ai, document_id, current_input)
                     else:
-                        notice = compare(ai, document_id, pending, current_input)
+                        proposal_text, notice = compare(
+                            ai, document_id, pending, current_input
+                        )
                     if not analyzing(False):
                         return None
                     if not current_input(db):
                         private = True
                         clear = False
+                        proposal_text = None
                         notice = "Доступ закрыт. Проверьте локальный разбор."
+            if review_voice:
+                working = repaired(pending)
+                if proposal_text in (working, pending):
+                    proposal_text = None
+                if proposal_text:
+                    notice = "Вариант AI · не применён\n" + proposal_text
+                elif working != pending:
+                    entries[0].text = working
+                    clear = True
+            if batch and batch.get("review_voice"):
+                review_voice = True
+                if choice == "speech":
+                    if not batch.get("proposal") or batch["editing"] is not None:
+                        return None
+                    if private or not ai or not ai.current(document_id):
+                        notice = (
+                            "Исправление недоступно. Проверьте исходную расшифровку."
+                        )
+                        choice = None
+                    else:
+                        entry = planning.parse(batch["proposal"], None)
+                        entry.original = pending
+                        entries = [entry]
+                        choice = "create"
+                        review_voice = False
             is_mixed = bool(mixed or review_voice or batch and batch.get("mixed"))
             if not plan:
                 planning.check_deadlines(entries)
@@ -718,7 +760,6 @@ def capture_message(
             if (
                 registered_at
                 and not batch
-                and not voice_file
                 and not prompt
                 and clear
                 and (not parts or unambiguous(pending, entries))
@@ -761,10 +802,8 @@ def capture_message(
                     return None
             elif correction and editing is not None:
                 entries[editing - 1] = planning.edit(entries[editing - 1], correction)
-                if (
-                    focused
-                    and not any(row.warning for row in entries)
-                    and unambiguous(correction, entries)
+                if not any(row.warning for row in entries) and (
+                    review_voice or focused and unambiguous(correction, entries)
                 ):
                     choice = "create"
                 if not focused or choice or not entries[editing - 1].warning:
@@ -812,12 +851,13 @@ def capture_message(
                 is_mixed,
                 notice,
                 review_voice,
+                proposal_text,
                 focused,
             )
             return Question(prompt, text, buttons=tuple(buttons))
         if choice and (
             choice.startswith(("edit", "drop"))
-            or choice in ("create", "notes", "tasks", "literal")
+            or choice in ("create", "speech", "notes", "tasks", "literal")
         ):
             return None
         if (
@@ -1140,7 +1180,9 @@ def capture_message(
             )
         if private:
             properties["private"] = True
-        audio = original(kind == "note" or source_id is not None)
+        audio = original(
+            kind == "note" or source_id is not None, standalone=kind == "note"
+        )
         if audio:
             if kind == "task":
                 properties["audio_link"] = audio
