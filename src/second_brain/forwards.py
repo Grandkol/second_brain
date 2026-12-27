@@ -14,11 +14,18 @@ from ruamel.yaml.error import YAMLError
 
 from second_brain.article_access import allowed
 from second_brain.article_content import escape
-from second_brain.article_documents import Progress, check_identity, material_name
+from second_brain.article_documents import (
+    Progress,
+    check_identity,
+    material_name,
+    restrict_prepared,
+)
 from second_brain.article_paths import TELEGRAM
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forward_content import forwarded_post
 from second_brain.forward_files import UNAVAILABLE, attachment, publish_files, receive
+from second_brain.material_actions import action_button
+from second_brain.notes import button
 from second_brain.privacy import privacy_mode
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.task_write import replace_document
@@ -41,11 +48,11 @@ def register_forward(session: TaskSession, message: Message, zone: str) -> str:
             db, key, Capture(message.date, post["text"], "note", zone, reply_to=reply)
         )
         row = db.execute(
-            "SELECT note_id,receipt FROM telegram_captures LEFT JOIN article_jobs USING(note_id) WHERE bot_id=%s AND chat_id=%s AND message_id=%s",
+            "SELECT note_id,receipt,path,partial FROM telegram_captures LEFT JOIN article_jobs USING(note_id) WHERE bot_id=%s AND chat_id=%s AND message_id=%s",
             key,
         ).fetchone()
         assert row
-        identifier, receipt = row
+        identifier, receipt, path, partial = row
         if not repeat:
             db.execute(
                 "INSERT INTO article_jobs(note_id,url,scope,accepted) VALUES(%s,%s,'forward',true)",
@@ -60,13 +67,17 @@ def register_forward(session: TaskSession, message: Message, zone: str) -> str:
                     Jsonb(media) if (media := attachment(message)) else None,
                 ),
             )
-        private = not allowed(db, session.vault, identifier)
+        private = not allowed(db, session.vault, identifier, bookmark=bool(receipt))
         if private and not repeat:
             db.execute(
                 "UPDATE telegram_captures SET private=true WHERE note_id=%s",
                 (identifier,),
             )
         if private:
+            if receipt and path and not partial:
+                return "🔒 Приватная пересылка сохранена."
+            if receipt:
+                return "🔒 Не удалось завершить сохранение. Проверьте приватный режим."
             return "🔒 Приватная пересылка принята."
         return receipt or "Пересылка принята"
 
@@ -160,17 +171,20 @@ def publish_forward(
                 (private, identifier),
             )
     try:
-        if private and not frontmatter(content.encode())[0]["private"]:
-            raise OSError("Access changed")
-        check_identity(vault, Path(path), identifier)
+        raw = content.encode()
+        properties, body_text = frontmatter(raw)
+        target = Path(path)
+        if private and not properties["private"]:
+            target, raw = restrict_prepared(progress, target, properties, body_text)
+        check_identity(vault, target, identifier)
         publish_files(progress, private)
         if not private and not allowed(db, vault, identifier):
             raise OSError("Access changed")
-        progress.publish(Path(path), content.encode())
+        progress.publish(target, raw)
         receipt = (
             ("🔒 " if private else "")
             + "Пересылка сохранена на сервере\n"
-            + Path(path).name
+            + target.name
             + "".join("\n" + item for item in missing)
         )
         with db.transaction():
@@ -197,7 +211,7 @@ def publish_forward(
 async def process_forward(
     bot: Bot, db: Connection, vault: Path, identifier: UUID, now: datetime
 ) -> str:
-    await receive(bot, db, identifier)
+    await receive(bot, db, vault, identifier)
     preview = await asyncio.to_thread(retry_preview, db, identifier)
     if preview:
         return preview
@@ -231,25 +245,40 @@ def retry_preview(db: Connection, identifier: UUID) -> str | None:
 
 def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup | None:
     row = db.execute(
-        "SELECT choice,previous FROM article_jobs WHERE note_id=%s", (identifier,)
+        "SELECT choice,previous,path,partial FROM article_jobs WHERE note_id=%s",
+        (identifier,),
     ).fetchone()
-    if not row or not row[0]:
+    if not row or row[3]:
         return None
-    actions = (
-        [("add", "Добавить вложения"), ("no", "Отмена")]
-        if row[1]
-        else [("retry", "Повторить вложения")]
-    )
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+    rows = []
+    if row[2]:
+        rows.append(
             [
-                InlineKeyboardButton(
-                    text=label, callback_data=f"fw:{action}:{row[0].hex}"
-                )
+                button("Открыть материал", "open", identifier),
+                button("Напомнить", "remind", identifier),
             ]
-            for action, label in actions
-        ]
-    )
+        )
+        rows.append(
+            [
+                action_button("Добавить мысль", "thought", identifier),
+                action_button("Связать с проектом", "projects0", identifier),
+            ]
+        )
+    if row[0]:
+        actions = (
+            [("add", "Добавить вложения"), ("no", "Отмена")]
+            if row[1]
+            else [("retry", "Повторить вложения")]
+        )
+        for action, label in actions:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=label, callback_data=f"fw:{action}:{row[0].hex}"
+                    )
+                ]
+            )
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
 def choose_attachment(session: TaskSession, data: str) -> str:

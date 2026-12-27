@@ -133,6 +133,13 @@ def initialize(database: str) -> None:
                 PRIMARY KEY (note_id,message_id)
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS material_actions (
+                token uuid PRIMARY KEY, note_id uuid REFERENCES article_jobs(note_id),
+                version text NOT NULL, project uuid, project_version text,
+                prompt_id bigint, separate boolean, done boolean NOT NULL DEFAULT false
+            )
+        """)
         # A previous dispatcher's private choice never authorizes fresh requests.
         db.execute(
             "UPDATE article_jobs SET grant_token=NULL WHERE grant_token IS NOT NULL AND NOT started"

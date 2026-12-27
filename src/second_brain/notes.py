@@ -26,6 +26,7 @@ class Note(NamedTuple):
     raw: bytes
     body: str
     private: bool
+    forwarded: bool = False
 
     @property
     def version(self) -> str:
@@ -71,10 +72,11 @@ def read_note(
     db: Connection, session: TaskSession, identifier: UUID, *, article: bool = False
 ) -> Note:
     capture = db.execute(
-        """SELECT private FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
+        """SELECT private,EXISTS(SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id AND scope='forward')
+        FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
         AND pending_text IS NULL AND (
           (article_plan IS NULL AND ((kind='note' AND note_id=%s) OR source_id=%s)
-           AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id))
+           AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id AND scope<>'forward'))
           OR article_plan->>'separate'=%s OR (%s AND note_id=%s
             AND EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id))
         )""",
@@ -90,6 +92,7 @@ def read_note(
     ).fetchone()
     if not capture:
         raise ValueError("Unknown note")
+    forwarded = bool(capture[1])
     found = None
     for folder, dirs, names in walk_active(session.vault):
         if folder == session.vault and ".trash" in dirs:
@@ -108,7 +111,13 @@ def read_note(
                 found
                 or ".sync-conflict-" in name.lower()
                 or fields.get("type", "note")
-                not in (("article", "bookmark") if article else ("note",))
+                not in (
+                    ("forward",)
+                    if forwarded
+                    else ("article", "bookmark")
+                    if article
+                    else ("note",)
+                )
                 or fields.get("source") != "telegram"
                 or not isinstance(fields.get("private", False), bool)
             ):
@@ -136,9 +145,15 @@ def read_note(
                     OverflowError,
                 ):
                     private = True
-            if article:
+            if (
+                forwarded
+                and private
+                and not privacy_mode(db, session.bot_id, session.owner_id)[0]
+            ):
+                raise ValueError("Private material requires private mode")
+            if article and not forwarded:
                 body = f"{fields.get('url', '')}\n\n{body}"
-            found = Note(identifier, path, raw, body, bool(private))
+            found = Note(identifier, path, raw, body, bool(private), forwarded)
     if not found:
         raise ValueError("Missing note")
     return found

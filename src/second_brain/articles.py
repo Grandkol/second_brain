@@ -20,6 +20,7 @@ from second_brain.article_documents import (
     confirmation,
     material_name,
     publish_results,
+    restrict_prepared,
     with_comment,
 )
 from second_brain.article_http import BLOCKED, PRIVATE, Unavailable, fetch
@@ -337,35 +338,6 @@ def prepare(
             (private, job.identifier),
         )
     return job._replace(content=content, path=path)
-
-
-def restrict_prepared(
-    progress: Progress, path: Path, fields: dict[str, object], body: str
-) -> tuple[Path, bytes]:
-    """Close a staged document only while it is still unpublished."""
-    if str(path) in progress.verified:
-        raise OSError("Access changed after publication")
-    try:
-        read_document(progress.vault, path)
-    except FileNotFoundError:
-        pass
-    else:
-        raise OSError("Cannot replace a published document")
-    fields["private"] = True
-    content = task_markdown(fields, body)
-    label = "Статья" if fields["type"] == "article" else "Закладка"
-    path = ARTICLES / material_name(progress.vault, progress.identifier, "", label)
-    check_identity(progress.vault, path, progress.identifier)
-    with progress.db.transaction():
-        progress.db.execute(
-            "UPDATE article_jobs SET path=%s, content=%s WHERE note_id=%s",
-            (str(path), content, progress.identifier),
-        )
-        progress.db.execute(
-            "UPDATE telegram_captures SET private=true WHERE note_id=%s",
-            (progress.identifier,),
-        )
-    return path, content.encode()
 
 
 def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:

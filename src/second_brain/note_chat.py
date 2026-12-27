@@ -111,7 +111,7 @@ def source_view(db: Connection, session: TaskSession, token: UUID, index: int) -
             "Источник недоступен или задача изменилась. Проверьте файл в Obsidian.",
             InlineKeyboardMarkup(inline_keyboard=[[back_to_task(token)]]),
         )
-    return page(note, index, token, article)
+    return page(note, index, token, article and not note.forwarded)
 
 
 def back_to_task(token: UUID) -> InlineKeyboardButton:
@@ -146,10 +146,13 @@ def page(
     if task_token:
         rows.append([back_to_task(task_token)])
     else:
-        rows.append([button("Исправить текст", "edit", identifier)])
+        if not note.forwarded:
+            rows.append([button("Исправить текст", "edit", identifier)])
         rows.append([button("Сведения о файле", f"info{index}", identifier)])
         rows.append([button("Назад", "back", identifier)])
-    title = "📄 Статья" if article else "📝 Заметка"
+    title = (
+        "📄 Пересылка" if note.forwarded else "📄 Статья" if article else "📝 Заметка"
+    )
     return View(
         f"{note.lock}{title}{position}\n\n{chunks[index]}",
         InlineKeyboardMarkup(inline_keyboard=rows),

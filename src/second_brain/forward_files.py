@@ -8,12 +8,16 @@ from pathlib import Path
 from uuid import UUID
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError
+from aiohttp import ClientError
 from aiogram.types import Message
 
+from second_brain.article_access import allowed
 from second_brain.article_documents import Progress
 from second_brain.article_http import Resource
 from second_brain.article_images import FORMATS, extension
 from second_brain.article_paths import TELEGRAM_FILES
+from second_brain.privacy import privacy_mode
 from second_brain.task_versions import Connection
 
 
@@ -108,13 +112,26 @@ async def download_file(
         return b"", "", UNSAFE
     except Overflow:
         return b"", "", TOO_LARGE if limit.limit == MAX_FILE else TOTAL
-    except (
-        Exception
-    ):  # Telegram errors may contain file identifiers and bot credentials.
+    except (TelegramAPIError, ClientError, OSError, ValueError, TypeError):
         return b"", "", UNAVAILABLE
 
 
-async def receive(bot: Bot, db: Connection, identifier: UUID) -> None:
+def can_receive(db: Connection, vault: Path, identifier: UUID) -> bool:
+    row = db.execute(
+        """SELECT private,previous,bot_id,chat_id FROM telegram_captures
+        JOIN article_jobs USING(note_id) WHERE note_id=%s""",
+        (identifier,),
+    ).fetchone()
+    if not row:
+        return False
+    private, previous, bot_id, owner_id = row
+    if private:
+        # Private Telegram attachments need no permission to visit a website.
+        return not previous or privacy_mode(db, bot_id, owner_id)[0]
+    return allowed(db, vault, identifier, bookmark=bool(previous))
+
+
+async def receive(bot: Bot, db: Connection, vault: Path, identifier: UUID) -> None:
     rows = await asyncio.to_thread(
         lambda: db.execute(
             """SELECT message_id,attachment,path,size,reason FROM forward_parts
@@ -130,6 +147,8 @@ async def receive(bot: Bot, db: Connection, identifier: UUID) -> None:
             reason = "В публикации больше 20 файлов."
         elif remaining <= 0:
             reason = TOTAL
+        elif not await asyncio.to_thread(can_receive, db, vault, identifier):
+            reason = "Изменился доступ. Получение остановлено."
         else:
             # Unknown download outcome after interruption requires explicit owner retry.
             await asyncio.to_thread(

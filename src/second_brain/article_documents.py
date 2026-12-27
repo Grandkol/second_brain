@@ -151,6 +151,39 @@ class Progress:
             )
 
 
+def restrict_prepared(
+    progress: Progress, path: Path, fields: dict[str, object], body: str
+) -> tuple[Path, bytes]:
+    """Close a staged document only while it is still unpublished."""
+    if str(path) in progress.verified:
+        raise OSError("Access changed after publication")
+    try:
+        read_document(progress.vault, path)
+    except FileNotFoundError:
+        pass
+    else:
+        raise OSError("Cannot replace a published document")
+    fields["private"] = True
+    content = task_markdown(fields, body)
+    label = {"article": "Статья", "forward": "Пересылка"}.get(
+        str(fields["type"]), "Закладка"
+    )
+    path = path.parent / material_name(
+        progress.vault, progress.identifier, "", label, path.parent
+    )
+    check_identity(progress.vault, path, progress.identifier)
+    with progress.db.transaction():
+        progress.db.execute(
+            "UPDATE article_jobs SET path=%s, content=%s WHERE note_id=%s",
+            (str(path), content, progress.identifier),
+        )
+        progress.db.execute(
+            "UPDATE telegram_captures SET private=true WHERE note_id=%s",
+            (progress.identifier,),
+        )
+    return path, content.encode()
+
+
 def publish_results(
     progress: Progress,
     path: Path | None,
