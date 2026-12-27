@@ -74,6 +74,7 @@ def test_single_capture(tmp_path: Path, number: str) -> None:
     card = app.message(case.text, 5)
     assert monotonic() - before <= 1
     assert len(app.messages) == start + 1
+    actions = 0
     if case.answer:
         assert not list(server.rglob("*.md"))
         assert "Нет задач" in app.message("/tasks", 6).text
@@ -86,6 +87,7 @@ def test_single_capture(tmp_path: Path, number: str) -> None:
         else:
             assert "О чём напомнить" in card.text and "9 октября" in card.text
             reply(app, case.answer, 7, app.ids[id(card)])
+        actions += 1
         card = app.messages[-1]
     documents = [p for p in server.rglob("*.md") if p.name != "Задачи.md"]
     (document,) = documents
@@ -121,6 +123,7 @@ def test_single_capture(tmp_path: Path, number: str) -> None:
         assert not app.tick(case.due + "+03:00")
     assert not wire.bodies and "$15,00" in app.message("/budget", 8).text
     assert "Изменить" in visible(card) and "Отменить" in visible(card)
+    app.verified(number, before, app.messages[start], card, actions=actions)
 
 
 def test_undo_one_of_two_identical_tasks(tmp_path: Path) -> None:

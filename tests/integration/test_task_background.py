@@ -184,7 +184,10 @@ def test_failed_card_delivery_respects_uncertainty(
     app.now = app.sent = START
     telegram = app.exchange
 
+    attempts = []
+
     async def fail(bot: Bot, method: object, **kwargs: object) -> object:
+        attempts.append(type(method))
         if isinstance(method, SendMessage) and not release.is_set():
             release.set()
             if failure == "unknown-send":
@@ -202,6 +205,14 @@ def test_failed_card_delivery_respects_uncertainty(
 
         app.feed(incoming(text=PHRASE, date=START))
     app.restart()
+    assert (
+        attempts
+        == {
+            "cannot-edit": [SendMessage, EditMessageText, SendMessage],
+            "unknown-edit": [SendMessage, EditMessageText],
+            "unknown-send": [SendMessage],
+        }[failure]
+    )
     if failure == "cannot-edit":
         assert len(app.messages) == 2
     else:

@@ -149,7 +149,10 @@ def test_material_capture(tmp_path: Path, number: str) -> None:
             assert fields["reason"] and str(fields["reason"]) in card.text
     signals = app.tick("2026-10-06T11:00+03:00", workers=2)
     assert len(signals) == int(task) and not app.tick("2026-10-06T11:00+03:00")
-    assert ("$0,02" if summary else "$15,00") in app.message("/budget", 9).text
+    budget = app.message("/budget", 9).text
+    assert ("$0,02" if summary else "$15,00") in budget
+    assert ("$14,98" if summary else "$15,00") in budget
+    app.verified(number, start, accepted, card, cents=2 * len(reader.inputs))
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -360,3 +363,25 @@ def test_closed_source_blocks_old_material_buttons(tmp_path: Path) -> None:
         app.click(card, label)
         assert FACT not in app.messages[-1].text
         assert all(p.read_bytes() == raw for p, raw in before.items())
+
+
+def test_cancel_after_analysis_before_preview_publication(tmp_path: Path) -> None:
+    model = Reader()
+    app = Scenario(tmp_path, provider=model.provider)
+    app.click(app.message("/ai", 1), "Включить предпросмотр")
+    app.message(CASES["34"][0])
+    download(app, illustrated)
+    assert analyze(app)
+    preview = app.messages[-1]
+    assert "Сохранить конспект" in visible(preview)
+    assert not list((tmp_path / "05 Конспекты").glob("*.md"))
+    app.click(preview, "Отменить всё")
+    app.restart()
+    app.click(preview, "Отменить всё")
+    app.click(preview, "Сохранить конспект")
+    assert not analyze(app) and len(model.inputs) == 1
+    assert not list((tmp_path / "05 Конспекты").glob("*.md"))
+    assert not list((tmp_path / "02 Материалы").rglob("*.md"))
+    assert app.read()["status"] == "cancelled"
+    assert not app.tick("2026-10-06T11:00+03:00")
+    assert "Резерв $0,00 · Остаток $14,98" in app.message("/budget", 7).text

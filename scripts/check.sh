@@ -71,7 +71,7 @@ check "PostgreSQL + capture" "Check required delivery and restart tests." \
 
 check "PostgreSQL + tasks" "Check task deadlines, retries and reminder delivery." \
     compose run --rm --no-deps -T client .venv/bin/python -m pytest -v --tb=no -rN \
-    tests/integration/test_task*.py --required-tests=tests/required/tasks.txt
+    tests/integration/test_task*.py --required-tests=tests/required/tasks.txt --automation
 
 if [ "$image_built" = yes ]; then
     blocked_by=
