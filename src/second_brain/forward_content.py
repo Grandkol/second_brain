@@ -13,6 +13,7 @@ from aiogram.types import (
 from aiogram.utils.text_decorations import MarkdownDecoration
 
 from second_brain.article_content import link
+from second_brain.link_collections import extract_links
 
 
 class PostMarkdown(MarkdownDecoration):
@@ -69,6 +70,7 @@ def forwarded_post(message: Message) -> dict[str, str]:
     elif isinstance(origin, MessageOriginChat):
         author = origin.author_signature or origin.sender_chat.title or ""
     text = message.text or message.caption or ""
+    entities = message.entities or message.caption_entities
     return {
         **fields,
         "author": author,
@@ -76,7 +78,6 @@ def forwarded_post(message: Message) -> dict[str, str]:
         "published": date.isoformat() if date else "",
         "created": message.date.isoformat(),
         "text": text,
-        "markdown": PostMarkdown().render(
-            text, message.entities or message.caption_entities
-        ),
+        "links": "\n".join(extract_links(text, entities).urls),
+        "markdown": PostMarkdown().render(text, entities),
     }

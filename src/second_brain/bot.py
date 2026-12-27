@@ -29,6 +29,7 @@ from second_brain.article_plans import (
     answer_plan,
     article_input,
     choose_plan,
+    forward_plan,
     pending_previews,
     send_plan,
     start_plan,
@@ -59,6 +60,7 @@ from second_brain.digest_file import update_file
 from second_brain.digests import refresh_digest_file
 from second_brain.event_choices import EventNotice, MovedEvent, event_notices
 from second_brain.forwards import choose_attachment, register_forward
+from second_brain.link_collections import Links, page_result
 from second_brain.material_actions import material_action
 from second_brain.note_chat import SAVED, show_note
 from second_brain.note_reminders import pending_reminders
@@ -391,7 +393,7 @@ def create_dispatcher(
                 else None,
             )
             try:
-                if isinstance(parts, ReviewInput):
+                if isinstance(parts, (ReviewInput, Links)):
                     result = await asyncio.to_thread(
                         start_plan,
                         database,
@@ -659,6 +661,27 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch(r"links:[0-9a-f]{32}:[0-9]{1,6}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            page = await asyncio.to_thread(
+                page_result,
+                TaskSession(database, vault, bot.id, owner_id),
+                data,
+                clock(),
+            )
+            await page.send(bot, owner_id, database)
+            return
+        if re.fullmatch(r"mat:links:[0-9a-f]{32}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            links = await asyncio.to_thread(
+                forward_plan,
+                TaskSession(database, vault, bot.id, owner_id),
+                UUID(hex=data[10:]),
+            )
+            await send_plan(bot, owner_id, database, links)
+            return
         if re.fullmatch(
             r"mat:(projects[0-9]{1,6}|bind|thought|comment|separate):[0-9a-f]{32}", data
         ):
@@ -693,7 +716,7 @@ def create_dispatcher(
                 back=return_to(message) if data.startswith("n:read") else "",
             )
             return
-        if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+", data):
+        if re.fullmatch(r"plan:[0-9a-f]{32}:[a-z]+[0-9]{0,6}", data):
             decision = await asyncio.to_thread(
                 choose_plan, database, vault, bot.id, owner_id, data, clock()
             )
@@ -925,7 +948,7 @@ def create_dispatcher(
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
             for preview in await asyncio.to_thread(
-                pending_previews, database, bot.id, owner_id
+                pending_previews, database, bot.id, owner_id, vault
             ):
                 await send_plan(bot, owner_id, database, preview)
             for identifier in await asyncio.to_thread(

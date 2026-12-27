@@ -5,7 +5,7 @@ import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from ruamel.yaml.error import YAMLError
 
-from second_brain.article_access import allowed, grant
+from second_brain.article_access import allowed, collection_access, grant
 from second_brain.article_documents import Receipt
 from second_brain.sources import FORMATS, METADATA_ONLY, identify
 from second_brain.task_versions import Connection
@@ -50,14 +50,19 @@ def choose(
     with psycopg.connect(database) as db:
         row = db.execute(
             """
-            SELECT note_id, path, private, url, article_plan->>'source_kind' FROM article_jobs JOIN telegram_captures USING(note_id)
+            SELECT note_id, path, private, url, article_plan->>'source_kind',collection_id FROM article_jobs JOIN telegram_captures USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND choice=%s AND scope<>'forward' AND notified FOR UPDATE
         """,
             (bot_id, owner_id, UUID(token)),
         ).fetchone()
         if not row:
             return "Выбор уже обработан."
-        identifier, path, private, url, kind = row
+        identifier, path, private, url, kind, parent = row
+        if parent and (
+            not collection_access(db, vault, parent)
+            or (not private and not allowed(db, vault, identifier, bookmark=True))
+        ):
+            return "🔒 Условия доступа изменились. Проверьте материал в хранилище."
         if action == "format" and kind and identify(url) != "article":
             kind = identify(url) if kind == "article" else "article"
             db.execute(
