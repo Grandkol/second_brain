@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass, field
+from hashlib import sha256
 from html import escape as escape_html
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -22,9 +23,35 @@ class Article:
     root: html.HtmlElement
     images: dict[str, tuple[str, bytes]] = field(default_factory=dict)
 
+    source_text: str | None = None
+
+    def fingerprints(self) -> dict[str, object]:
+        text = (
+            self.source_text
+            if self.source_text is not None
+            else self.root.text_content()
+        )
+        digests = {
+            url: sha256(data).hexdigest() for url, (_, data) in self.images.items()
+        }
+        return {
+            "source_digest": text_digest(text),
+            "attachment_digests": [
+                digests.get(image_url(node, self.fields["final_url"]), "")
+                for node in self.root.iter("img")
+                if not any(
+                    parent.tag in {"pre", "code"} for parent in node.iterancestors()
+                )
+            ],
+        }
+
     @property
     def body(self) -> str:
         return markdown(self.root, self).strip()
+
+
+def text_digest(text: str) -> str:
+    return sha256(text.strip().encode()).hexdigest() if text.strip() else ""
 
 
 def image_url(node: html.HtmlElement, base: str) -> str:

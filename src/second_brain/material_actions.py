@@ -152,6 +152,21 @@ def bind(db: Connection, session: TaskSession, token: UUID) -> View:
     return STALE
 
 
+def thought_options(note: Note) -> View:
+    identifier = note.identifier
+    return View(
+        note.lock + "Где сохранить мысль?",
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    action_button("Комментарий", "comment", identifier),
+                    action_button("Отдельная заметка", "separate", identifier),
+                ]
+            ]
+        ),
+    )
+
+
 def decide(session: TaskSession, data: str) -> View:
     _, action, raw = data.split(":")
     identifier = UUID(raw)
@@ -160,17 +175,7 @@ def decide(session: TaskSession, data: str) -> View:
             return bind(db, session, identifier)
         note = read_note(db, session, identifier, article=True)
         if action == "thought":
-            return View(
-                note.lock + "Где сохранить мысль?",
-                InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            action_button("Комментарий", "comment", identifier),
-                            action_button("Отдельная заметка", "separate", identifier),
-                        ]
-                    ]
-                ),
-            )
+            return thought_options(note)
         if action in ("comment", "separate"):
             prompt = (
                 "Ответьте на это сообщение текстом отдельной заметки."

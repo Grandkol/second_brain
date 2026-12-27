@@ -14,6 +14,8 @@ from second_brain.article_access import allowed, collection_access, grant
 from second_brain.article_documents import Receipt, confirmation
 from second_brain.article_retry import controls
 from second_brain.series import series_hint
+from second_brain.source_matches import CLOSED as NO_MATCH_ACCESS
+from second_brain.source_matches import match_receipt
 from second_brain.sources import FORMATS, METADATA_ONLY, identify
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import schedule
@@ -291,8 +293,8 @@ def result(
     page: int = 0,
 ) -> Receipt | None:
     rows = db.execute(
-        """SELECT note_id, article_plan->>'position',receipt,notified,article_plan->>'task',partial
-           FROM telegram_captures JOIN article_jobs USING(note_id)
+        """SELECT note_id, article_plan->>'position',receipt,notified,article_plan->>'task',partial,token
+           FROM telegram_captures JOIN article_jobs USING(note_id) LEFT JOIN source_matches USING(note_id)
            WHERE collection_id=%s ORDER BY message_id""",
         (parent,),
     ).fetchall()
@@ -308,7 +310,23 @@ def result(
     buttons = []
     task = None
     start = page * PAGE
-    for child, position, receipt, _, has_task, partial in rows[start : start + PAGE]:
+    for child, position, receipt, _, has_task, partial, token in rows[
+        start : start + PAGE
+    ]:
+        if token and (match := match_receipt(db, vault, child)):
+            if match == NO_MATCH_ACCESS:
+                continue
+            lines.append(f"{position}. {match.text[:310]}")
+            if match.markup:
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"{position}. Выбрать действие",
+                            callback_data=f"match:{token.hex}:review",
+                        )
+                    ]
+                )
+            continue
         if not private and not allowed(db, vault, child, bookmark=not partial):
             continue
         detail = receipt if len(receipt) <= 310 else receipt[:309] + "…"

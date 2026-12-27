@@ -18,7 +18,7 @@ from second_brain.notes import (
     button,
     note_buttons,
     private_reply,
-    read_note,
+    read_subject,
     valid_reply,
 )
 from second_brain.preferences import read_preferences
@@ -42,7 +42,7 @@ def initialize_reminders(db: Connection) -> None:
 
 
 def title(note: Note) -> str:
-    if note.forwarded:
+    if note.forwarded or note.article:
         return f"Прочитать материал «{note.path.stem}»"
     subject = " ".join(note.text.split())[:120]
     return "Вернуться к заметке" + (" «" + subject + "»" if subject else "")
@@ -107,7 +107,7 @@ def answer_time(
         return View(
             "Уточните одно будущее время без крайнего срока, повторов и дополнительных напоминаний. Ответьте ещё раз на исходный вопрос."
         )
-    note = read_note(db, session, note_id)
+    note = read_subject(db, session, note_id)
     private = private_reply(db, session, message) or private or note.private
     db.execute(
         """UPDATE note_reminders SET state='review',zone=%s,due=%s,private=%s,version=%s,original_text=%s WHERE token=%s""",
@@ -153,7 +153,7 @@ def reminder(
 ) -> View:
     owner = session.bot_id, session.owner_id
     if action == "remind":
-        note = read_note(db, session, identifier)
+        note = read_subject(db, session, identifier)
         zone = read_preferences(db, *owner, zone).zone
         token = uuid4()
         private = private_task(db, session, note)
@@ -204,7 +204,7 @@ def reminder(
             ),
             reminder=identifier,
         )
-    note = read_note(db, session, note_id)
+    note = read_subject(db, session, note_id)
     if note.version != version or (not private and private_task(db, session, note)):
         db.execute(
             "UPDATE note_reminders SET state='closed',original_text=NULL WHERE token=%s",
@@ -281,14 +281,14 @@ def publish(
     note_id, version, private, raw = row
     target = TASKS / f"Задача {identifier}.md"
     try:
-        note = read_note(db, session, note_id)
+        note = read_subject(db, session, note_id)
         if not private and private_task(db, session, note):
             raise ValueError("Access changed")
         check_identity(session.vault, target, identifier)
         # A newer source allows verifying an existing file, never creating it.
         publish_file(session.vault, target, raw, create=note.version == version)
         task = read_task(session.vault, target)
-        current = read_note(db, session, note_id)
+        current = read_subject(db, session, note_id)
         if task.raw != raw or (not private and private_task(db, session, current)):
             raise ValueError("Unverified publication")
     except (OSError, ValueError, TypeError, YAMLError, OverflowError, RecursionError):

@@ -30,6 +30,7 @@ from second_brain.notes import (
     note_buttons,
     private_reply,
     read_note,
+    read_subject,
     valid_reply,
 )
 from second_brain.privacy import privacy_mode
@@ -59,7 +60,11 @@ def navigate(session: TaskSession, data: str, now: datetime, zone: str) -> View:
             return source_view(db, session, identifier, int(action[4:] or 0))
         if action in ("save", "cancel"):
             return decide(db, session, identifier, cancel=action == "cancel")
-        note = read_note(db, session, identifier)
+        note = (
+            read_note(db, session, identifier)
+            if action == "edit"
+            else read_subject(db, session, identifier)
+        )
     if action == "edit":
         if not note.editable:
             return View(note.lock + OBSIDIAN)
@@ -76,7 +81,7 @@ def navigate(session: TaskSession, data: str, now: datetime, zone: str) -> View:
                 inline_keyboard=[[button("Назад", f"open{index}", identifier)]]
             ),
         )
-    return page(note, index)
+    return page(note, index, article=note.article)
 
 
 def source_view(db: Connection, session: TaskSession, token: UUID, index: int) -> View:
@@ -146,7 +151,7 @@ def page(
     if task_token:
         rows.append([back_to_task(task_token)])
     else:
-        if not note.forwarded:
+        if not note.forwarded and not article:
             rows.append([button("Исправить текст", "edit", identifier)])
         rows.append([button("Сведения о файле", f"info{index}", identifier)])
         rows.append([button("Назад", "back", identifier)])

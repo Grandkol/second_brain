@@ -22,7 +22,7 @@ from aiogram.types import (
     Message,
 )
 
-from second_brain.article_documents import pending_standalone, standalone
+from second_brain.article_documents import Receipt, pending_standalone, standalone
 from second_brain.article_plans import (
     PlanStatus,
     ReviewInput,
@@ -73,6 +73,7 @@ from second_brain.recognition import Fast
 from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
 from second_brain.series import series_hint
+from second_brain.source_matches import choose_match
 from second_brain.summary_pages import Entry, read_page
 from second_brain.task_actions import (
     DatePrompt,
@@ -187,7 +188,9 @@ def create_dispatcher(
                 )
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
-            if status:
+            if isinstance(status, Receipt):
+                await status.send(bot, owner_id, database)
+            elif status:
                 await message.answer(status)
             return
         if database and message.reply_to_message:
@@ -661,6 +664,18 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch(r"match:[0-9a-f]{32}:[a-z]+[0-9]{0,6}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            selection = await asyncio.to_thread(
+                choose_match,
+                TaskSession(database, vault, bot.id, owner_id),
+                data,
+                clock(),
+                zone,
+            )
+            await selection.send(bot, owner_id, database)
+            return
         if re.fullmatch(r"links:[0-9a-f]{32}:[0-9]{1,6}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()

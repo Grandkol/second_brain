@@ -99,7 +99,10 @@ def test_receipt_not_blocked_by_earlier_delivery_failure(tmp_path: Path) -> None
         download(app, lambda _: response("<article><h1>Первый</h1>Текст</article>"))
     assert (
         len(
-            download(app, lambda _: response("<article><h1>Второй</h1>Текст</article>"))
+            download(
+                app,
+                lambda _: response("<article><h1>Второй</h1>Другой текст</article>"),
+            )
         )
         == 1
     )

@@ -30,6 +30,7 @@ from second_brain.article_retry import changed, controls, preserve
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forwards import forward_controls, process_forward, visible_receipt
 from second_brain.link_collections import result as collection_result
+from second_brain.source_matches import find_match, link_plan, match_receipt
 from second_brain.sources import extract_source, request_url
 from second_brain.task_versions import Connection
 from second_brain.task_write import replace_document
@@ -44,7 +45,7 @@ ACCEPTED = "Ссылка принята"
 
 def register_article(
     database: str, vault: Path, key: MessageKey, payload: Capture, url: str
-) -> tuple[UUID, str | None] | None:
+) -> tuple[UUID, str | Receipt | None] | None:
     with psycopg.connect(database) as db:
         if not register_capture(db, key, payload):
             (identifier,) = (
@@ -63,11 +64,23 @@ def register_article(
                 "INSERT INTO article_jobs(note_id,url) VALUES (%s,%s)",
                 (identifier, url),
             )
-        return db.execute(
-            """SELECT note_id,receipt FROM article_jobs JOIN telegram_captures USING(note_id)
+        row = db.execute(
+            """SELECT note_id,receipt,private FROM article_jobs JOIN telegram_captures USING(note_id)
                  WHERE bot_id=%s AND chat_id=%s AND message_id=%s""",
             key,
         ).fetchone()
+        if not row:
+            return None
+        identifier, receipt, private = row
+        if match := match_receipt(db, vault, identifier):
+            return identifier, match
+        if (
+            receipt
+            and not private
+            and not allowed(db, vault, identifier, bookmark=True)
+        ):
+            receipt = "🔒 Условия доступа изменились. Проверьте материал в хранилище."
+        return identifier, receipt
 
 
 def acknowledge(database: str, identifier: UUID) -> None:
@@ -79,8 +92,15 @@ def acknowledge(database: str, identifier: UUID) -> None:
 
 
 async def accept(
-    bot: Bot, owner_id: int, database: str, identifier: UUID, receipt: str | None
+    bot: Bot,
+    owner_id: int,
+    database: str,
+    identifier: UUID,
+    receipt: str | Receipt | None,
 ) -> None:
+    if isinstance(receipt, Receipt):
+        await receipt.send(bot, owner_id, database)
+        return
     await bot.send_message(
         owner_id,
         receipt or ACCEPTED,
@@ -103,6 +123,7 @@ class Job(NamedTuple):
     verified: list[str]
     source_kind: str = "article"
     collection_id: UUID | None = None
+    match_state: str | None = None
 
 
 def pending_acceptance(database: str, bot_id: int, owner_id: int) -> list[UUID]:
@@ -134,7 +155,8 @@ def claim(db: Connection, bot_id: int, owner_id: int, now: datetime) -> Job | No
     with db.transaction(), db.cursor(row_factory=psycopg.rows.class_row(Job)) as cursor:
         job = cursor.execute(
             """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token,verified,
-            COALESCE(article_plan->>'source_kind','article') AS source_kind,collection_id
+            COALESCE(article_plan->>'source_kind','article') AS source_kind,collection_id,
+            (SELECT state FROM source_matches m WHERE m.note_id=article_jobs.note_id) AS match_state
             FROM article_jobs JOIN telegram_captures USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND accepted AND NOT notified
             AND (collect_until IS NULL OR collect_until <= %s)
@@ -171,6 +193,12 @@ async def process_article(
         if not job:
             return False
         receipt = job.receipt
+        if not receipt and job.match_state == "linking":
+            receipt = await asyncio.to_thread(
+                link_plan, db, vault, job.identifier, clock()
+            )
+        if not receipt:
+            receipt = await asyncio.to_thread(find_match, db, vault, job.identifier)
         if not receipt and job.scope == "forward":
             receipt = await process_forward(bot, db, vault, job.identifier, clock())
         if not receipt:
@@ -188,9 +216,27 @@ async def process_article(
                     redirects[-1] if redirects else job.url,
                 )
             receipt = await asyncio.to_thread(publish, db, vault, job, clock())
-        if job.collection_id and not job.previous:
+        if (
+            job.collection_id
+            and not job.previous
+            and job.match_state not in ("copy", "linking", "matched")
+        ):
             result = await asyncio.to_thread(
                 collection_result, db, vault, job.collection_id, job.identifier, clock()
+            )
+        elif match := await asyncio.to_thread(match_receipt, db, vault, job.identifier):
+            result = (
+                await asyncio.to_thread(
+                    confirmation,
+                    db,
+                    vault,
+                    job.identifier,
+                    match.text,
+                    clock(),
+                    match.markup,
+                )
+                if job.match_state == "linking"
+                else match
             )
         else:
             markup = await asyncio.to_thread(
@@ -226,7 +272,7 @@ async def process_article(
             raise
         await asyncio.to_thread(
             db.execute,
-            "UPDATE article_jobs SET notified=true,notify_after=NULL,notify_error=NULL WHERE note_id=%s",
+            "UPDATE article_jobs SET notified=true,notify_after=NULL,notify_error=NULL WHERE note_id=%s AND receipt IS NOT NULL",
             (job.identifier,),
         )
         return True
@@ -344,6 +390,7 @@ def prepare(
             "Текст" if job.scope == "text" else "Текст и доступные изображения"
         )
         fields.update(article.fields)
+        fields.update(article.fingerprints())
         fields.update(
             type="article",
             version=1,
@@ -396,6 +443,8 @@ def publish(db: Connection, vault: Path, job: Job, now: datetime) -> str:
     marker = str(IMAGES / job.identifier.hex / ".private")
     choice = None
     try:
+        if not job.previous and (match := find_match(db, vault, job.identifier)):
+            return match
         check_identity(vault, path, job.identifier)
         if job.previous:
             current = read_document(vault, path)

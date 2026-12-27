@@ -231,7 +231,8 @@ def repository(page: html.HtmlElement, url: str) -> Article:
     else:
         fields.update(completeness="Только карточка", reason="README недоступен.")
         paragraph(root, fields["reason"])
-    return Article(fields, root)
+    body = readme.text_content() if readme is not None else ""
+    return Article(fields, root, source_text=(description or "") + "\n" + body)
 
 
 def video(page: html.HtmlElement, url: str) -> Article:
@@ -282,7 +283,7 @@ def video(page: html.HtmlElement, url: str) -> Article:
         fields["reason"] = "Описание недоступно."
     for line in (description or fields["reason"]).splitlines():
         paragraph(root, line)
-    return Article(fields, root)
+    return Article(fields, root, source_text=description or "")
 
 
 def paper(page: html.HtmlElement, url: str) -> Article:
@@ -343,7 +344,7 @@ def paper(page: html.HtmlElement, url: str) -> Article:
         anchor = html.Element("a", href=pdf)
         anchor.text = "PDF"
         root.append(anchor)
-    return Article(fields, root)
+    return Article(fields, root, source_text=abstract)
 
 
 def extract_source(resource: Resource, kind: str, url: str) -> Article:
