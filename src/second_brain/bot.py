@@ -281,6 +281,7 @@ def create_dispatcher(
                 # Accept revocations before waiting for download or transcription.
                 if after_registration:
                     after_registration()
+                await progress.status(bot, database, key, voice=True)
                 await listen(bot, key.message_id)
             return
         if (
@@ -555,7 +556,10 @@ def create_dispatcher(
         if not result:
             return False
         await send_pages(
-            bot, result.text, result.markup.inline_keyboard if result.markup else None
+            bot,
+            result.text,
+            result.markup.inline_keyboard if result.markup else None,
+            key=MessageKey(bot.id, owner_id, message_id) if voice else None,
         )
         if result.events:
             await warn_overlaps(bot, *result.events)
@@ -650,7 +654,6 @@ def create_dispatcher(
                         await asyncio.to_thread(
                             speech.clean, database, bot.id, owner_id, clock()
                         )
-                        await bot.send_message(owner_id, "Срок хранения истёк.")
                         return
                 except Exception:  # noqa: BLE001 - decoder and Telegram errors can disclose audio or tokens
                     await warn(
@@ -660,10 +663,6 @@ def create_dispatcher(
             if not await asyncio.to_thread(can_display, database, identifier, clock()):
                 await asyncio.to_thread(
                     speech.clean, database, bot.id, owner_id, clock()
-                )
-                await bot.send_message(
-                    owner_id,
-                    "Проверьте срок хранения и вернитесь в исходный режим приватности.",
                 )
                 await warn(
                     bot, database, MessageKey(bot.id, owner_id, message_id), clock()
@@ -682,11 +681,13 @@ def create_dispatcher(
                     await finish()
                     return
                 assert transcript is not None
-                for start in range(0, len(transcript), 2000):
-                    await bot.send_message(
-                        owner_id, "Расшифровка\n\n" + transcript[start : start + 2000]
-                    )
                 if reply and reply.token:
+                    await progress.finish(
+                        bot,
+                        database,
+                        MessageKey(bot.id, owner_id, message_id),
+                        "Расшифровка ответа\n\n" + transcript[:2000],
+                    )
                     correction = spoken_correction(transcript)
                     if reply.capture_id is None:
                         if correction:
@@ -1026,7 +1027,7 @@ def create_dispatcher(
                 await show_view(bot, data)
             return
         if not re.fullmatch(
-            "(create|notes|tasks|literal|drop[0-9]+|edit[0-9]+|abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
+            "(create|speech|notes|tasks|literal|drop[0-9]+|edit[0-9]+|abort|skip|day[0-6]|move[0-6]|act|mute|exit|task|note|both|retry|page|category[0-9]):[0-9a-f]{32}",
             data,
         ):
             return

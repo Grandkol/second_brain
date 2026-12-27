@@ -266,7 +266,7 @@ async def retry_prompt(bot: Bot, database: str, owner_id: int, token: UUID) -> N
     button = InlineKeyboardButton(text="Повторить", callback_data=f"voice:{token.hex}")
     await bot.send_message(
         owner_id,
-        "Не удалось обработать голосовое сообщение. Можно повторить без новой диктовки в течение 24 часов с первого сбоя. Если вы уточняете задачу, ответьте на исходный вопрос бота текстом.",
+        "Не удалось обработать голосовое сообщение. Можно повторить без новой диктовки в течение 24 часов с первого сбоя. Если меняли режим приватности, вернитесь к исходному. Для уточнения задачи можно ответить на исходный вопрос бота текстом.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
     )
 

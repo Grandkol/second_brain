@@ -317,6 +317,7 @@ def preview(
     mixed: bool,
     notice: str,
     review_voice: bool,
+    proposal: str | None,
     focused: bool,
 ) -> tuple[UUID, str, list[tuple[str, str]]]:
     token = uuid4()
@@ -333,6 +334,11 @@ def preview(
                     "mixed": mixed,
                     "mode": mode,
                     "voice_reply": str(voice_reply) if voice_reply else None,
+                    **(
+                        {"review_voice": True, "proposal": proposal}
+                        if review_voice
+                        else {}
+                    ),
                 }
             ),
             private,
@@ -377,7 +383,7 @@ def preview(
             )
         lines.append(f"{index}. {entry.text}\n{details}")
         buttons.append(
-            (f"edit{index}", "Исправить текст" if review_voice else f"Изменить {index}")
+            (f"edit{index}", "Исправить" if review_voice else f"Изменить {index}")
         )
         if len(rows) > 1:
             buttons.append((f"drop{index}", f"Исключить {index}"))
@@ -391,13 +397,15 @@ def preview(
         buttons.append(
             (
                 "create",
-                "Оставить оригинал"
+                "Оставить исходное"
                 if review_voice
                 else "Создать всё"
                 if mixed
                 else "Создать все",
             )
         )
+    if proposal:
+        buttons.append(("speech", "Принять исправление"))
     if mixed or any(row.warning for row in rows):
         buttons.append(
             ("literal", "Сохранить заметкой" if review_voice else "Сохранить оригинал")
@@ -529,7 +537,10 @@ class Progress:
                 else "Заметка и связанные задачи сохранены"
             )
         )
-        if tasks:
+        single = not note_id and len(tasks) == 1
+        if single:
+            title = lock + "✅ Задача сохранена"
+        elif tasks:
             title += f" · {len(tasks)}"
         pages = split_pages(lines, limit=1700, max_buttons=10)
         if page:
@@ -547,10 +558,14 @@ class Progress:
         buttons = [
             [
                 InlineKeyboardButton(
-                    text="Подробнее", callback_data=f"set:{identifier.hex}:1"
+                    text="Изменить" if single else "Подробнее",
+                    callback_data=lines[0].command
+                    if single
+                    else f"set:{identifier.hex}:1",
                 ),
                 InlineKeyboardButton(
-                    text="Отменить всё", callback_data=f"undo:{identifier.hex}"
+                    text="Отменить" if single else "Отменить всё",
+                    callback_data=f"undo:{identifier.hex}",
                 ),
             ]
         ]
@@ -624,8 +639,8 @@ def publish(
     if not progress.audio_link and (link := original_audio(bool(progress.note))):
         progress.audio_link = link
         db.execute(
-            "UPDATE telegram_captures SET plan=%s WHERE note_id=%s",
-            (Jsonb(asdict(progress)), identifier),
+            "UPDATE telegram_captures SET plan=jsonb_set(plan,'{audio_link}',to_jsonb(%s::text)) WHERE note_id=%s",
+            (link, identifier),
         )
     for index in range(progress.saved, len(rows)):
         if db.execute(

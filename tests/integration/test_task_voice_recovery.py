@@ -36,9 +36,8 @@ def test_voice_resume_confirmed_batch_after_partial_storage(
         link(*args, **kwargs)
 
     with patch.object(Bot, "download", return_value=BytesIO(AUDIO)) as download:
-        speak(app)
         with patch("os.link", side_effect=interrupt):
-            app.click(app.messages[-1], "Создать все")
+            speak(app)
         (first,) = vault.rglob("*.md")
         first.write_text(first.read_text() + " в офис")
         original = first.read_bytes()
@@ -96,14 +95,19 @@ def test_lost_voice_response_keeps_retry(tmp_path: Path, retry_button: bool) -> 
 
     app = Scenario(vault, speech=Speech(tmp_path / "spool", transcribe))
     with patch.object(Bot, "download", return_value=BytesIO(AUDIO)) as download:
-        with patch.object(app, "exchange", side_effect=OSError), pytest.raises(OSError):
-            speak(app)
+        with patch.object(app, "exchange", side_effect=OSError):
+            if retry_button:
+                with pytest.raises(OSError):
+                    speak(app)
+            else:
+                speak(app)
+        app.restart()
         if retry_button:
-            app.restart()
+            assert app.messages and "24" in app.messages[-1].text
+            app.click(app.messages[-1], "Повторить")
         else:
             speak(app)
-        assert app.messages and "24" in app.messages[-1].text
-        app.click(app.messages[-1], "Повторить")
+            assert not app.messages
         download.assert_awaited_once()
         assert app.read()["body"] == phrase
 
@@ -251,5 +255,5 @@ def test_spoken_quantity_or_full_minutes(
         app.message(phrase)
     if "минут" in phrase:
         assert "Уточните" in app.messages[-1].text and not list(vault.rglob("*.md"))
-        answer(app, "10:30", 100 + len(app.messages))
+        answer(app, "10:30", app.ids[id(app.messages[-1])])
     assert app.read().get("due") == expected and app.read()["body"] == phrase
