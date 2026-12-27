@@ -468,3 +468,112 @@ def test_negation_on_its_own_line_stays_with_action(tmp_path: Path) -> None:
     app.message(phrase)
     assert not wire.bodies
     assert app.read()["body"] == phrase and app.read()["due"] == "2026-10-06"
+
+
+@pytest.mark.parametrize("entry", ["voice", "retry", "offline"])
+def test_polling_accepts_revocation_during_transcription(
+    tmp_path: Path, entry: str
+) -> None:
+    import asyncio
+    import subprocess
+    from threading import Event
+
+    from aiogram.methods import GetMe, GetUpdates, SendMessage
+    from aiogram.types import User
+
+    from second_brain.bot import run_bot
+    from tests.integration.scenario import DB
+    from tests.integration.test_task_voice import VOICE
+    from tests.test_capture import OWNER, incoming
+
+    vault = tmp_path / "server"
+    vault.mkdir()
+    spool = tmp_path / "spool"
+    wire = ProviderCapture({"correction": "Завтра отправить 20 писем"})
+    phrase = "Завтра не отправить 12 писем"
+    app = Scenario(
+        vault,
+        provider=None if entry == "offline" else wire.provider("Fast"),
+        speech=Speech(spool, lambda _: phrase),
+    )
+    first = incoming(text=None, date=app.sent, voice=VOICE)
+    if entry == "retry":
+        with patch.object(Bot, "download", side_effect=OSError):
+            app.feed(first)
+        with patch.object(app, "feed") as capture:
+            app.click(app.messages[-1], "Повторить")
+        first = capture.call_args.args[0]
+        app.messages.clear()
+    started, release = Event(), Event()
+
+    def transcribe(
+        *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        started.set()
+        release.wait(2)
+        return subprocess.CompletedProcess(["python"], 0, stdout=phrase.encode())
+
+    async def simulate() -> None:
+        done = asyncio.Event()
+
+        async def telegram(bot: Bot, method: object, **kwargs: object) -> object:
+            if isinstance(method, GetMe):
+                return User(id=bot.id, is_bot=True, first_name="Demo")
+            if isinstance(method, GetUpdates):
+                if not method.offset:
+                    return [first]
+                if method.offset == first.update_id + 1:
+                    assert await asyncio.to_thread(started.wait, 3)
+                    return [
+                        incoming(
+                            text="/private_on", message_id=3, date=app.sent
+                        ).model_copy(update={"update_id": first.update_id + 1})
+                    ]
+                await asyncio.sleep(10)
+            if isinstance(method, SendMessage):
+                if "Приватный режим включён" in method.text:
+                    release.set()
+                if release.is_set() and (
+                    len(app.messages) >= 2 or "Повторить" in visible(method)
+                ):
+                    done.set()
+            return await app.exchange(bot, method, **kwargs)
+
+        with patch.object(app.bot.session, "make_request", side_effect=telegram):
+            task = asyncio.create_task(
+                run_bot(
+                    app.bot,
+                    OWNER,
+                    vault,
+                    DB,
+                    clock=lambda: app.now,
+                    provider=app.provider,
+                )
+            )
+            try:
+                await asyncio.wait_for(done.wait(), 6)
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    with (
+        patch.dict(
+            os.environ,
+            VOICE_PYTHON="/python",
+            VOICE_MODEL_DIR="/model",
+            VOICE_SPOOL_DIR=str(spool),
+        ),
+        patch("subprocess.run", side_effect=transcribe),
+        patch.object(Bot, "download", return_value=BytesIO(AUDIO)),
+    ):
+        asyncio.run(simulate())
+    assert "Приватный режим включён" in app.messages[0].text
+    assert not wire.bodies and all(phrase not in msg.text for msg in app.messages)
+    retry = app.messages[-1]
+    app.message("/private_off", 4)
+    app.restart()
+    app.click(retry, "Повторить")
+    assert not wire.bodies and "🔒" in app.messages[-1].text
+    app.click(app.messages[-1], "Оставить оригинал")
+    assert app.read()["private"] and app.read()["body"] == phrase

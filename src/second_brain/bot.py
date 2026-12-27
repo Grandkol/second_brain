@@ -257,6 +257,10 @@ def create_dispatcher(
             except (psycopg.Error, OSError):
                 await registration_failed(bot)
             if registered:
+                # The voice file reference and its privacy decision are committed.
+                # Accept revocations before waiting for download or transcription.
+                if after_registration:
+                    after_registration()
                 await listen(bot, key.message_id)
             return
         if (
@@ -1517,7 +1521,7 @@ async def run_bot(
         await ready.wait()
 
     async def poll() -> None:
-        if not provider:
+        if not provider and not speech:
             await receive(None)
             return
         async with asyncio.TaskGroup() as pending:
@@ -1540,11 +1544,11 @@ async def run_bot(
                         pending
                         and update.callback_query
                         and (update.callback_query.data or "").startswith(
-                            ("n:structure:", "n:develop:", "qc:accept:")
+                            ("n:structure:", "n:develop:", "qc:accept:", "voice:")
                         )
                     ):
-                        # These buttons already identify a durable note version.
-                        # Keep accepting privacy commands during the model request.
+                        # These buttons already identify a durable version or retry.
+                        # Keep accepting privacy commands while work is in flight.
                         pending.create_task(dispatcher.feed_update(bot, update))
                     elif update.message or update.callback_query:
                         await dispatcher.feed_update(bot, update)
