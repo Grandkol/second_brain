@@ -45,6 +45,8 @@ def action_button(label: str, action: str, token: UUID) -> InlineKeyboardButton:
 def forward_actions(
     db: Connection, identifier: UUID
 ) -> list[list[InlineKeyboardButton]]:
+    from second_brain.source_revisions import pending_forward
+
     rows = [
         [
             action_button("Добавить мысль", "thought", identifier),
@@ -56,6 +58,9 @@ def forward_actions(
         (identifier,),
     ).fetchone():
         rows.append([action_button("Выбрать ссылки", "links", identifier)])
+    pending = pending_forward(db, identifier)
+    if pending and pending.markup:
+        rows.extend(pending.markup.inline_keyboard)
     return rows
 
 

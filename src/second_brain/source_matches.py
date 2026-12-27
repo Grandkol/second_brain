@@ -49,9 +49,17 @@ def address(url: str) -> str:
     return path + ("?" + "&".join(kept) if kept else "") + marker + fragment
 
 
-def candidate(db: Connection, session: TaskSession, identifier: UUID) -> Note | None:
+def candidate(
+    db: Connection,
+    session: TaskSession,
+    identifier: UUID,
+    *,
+    match_private: bool | None = None,
+) -> Note | None:
     try:
-        return read_note(db, session, identifier, article=True)
+        return read_note(
+            db, session, identifier, article=True, match_private=match_private
+        )
     except INVALID:
         return None
 
@@ -106,9 +114,7 @@ def find_match(db: Connection, vault: Path, identifier: UUID) -> str | None:
         }
     if not (url or digest or post_ids):
         return None
-    if private != privacy_mode(db, bot, owner)[0] or (
-        not private and not allowed(db, vault, identifier)
-    ):
+    if not private and not allowed(db, vault, identifier, report=True):
         return None
     session = TaskSession("", vault, bot, owner)
     found: list[Note] = []
@@ -135,7 +141,9 @@ def find_match(db: Connection, vault: Path, identifier: UUID) -> str | None:
                 target = UUID(str(fields["id"]))
             except INVALID:
                 continue
-            if target == identifier or not (note := candidate(db, session, target)):
+            if target == identifier or not (
+                note := candidate(db, session, target, match_private=private)
+            ):
                 continue
             found.append(note)
     if not found:
@@ -205,9 +213,11 @@ def compare(saved: dict[str, object], content: str | None) -> str:
     return "Совпадение. Текст совпадает. " + files
 
 
-def match_receipt(db: Connection, vault: Path, identifier: UUID) -> Receipt | None:
+def match_receipt(
+    db: Connection, vault: Path, identifier: UUID, *, refresh: bool = False
+) -> Receipt | None:
     row = db.execute(
-        """SELECT bot_id,chat_id,token,target,version,url,state,candidates,content,article_plan,receipt FROM source_matches
+        """SELECT bot_id,chat_id,token,target,version,url,state,candidates,content,article_plan,receipt,private FROM source_matches
            JOIN telegram_captures USING(note_id) JOIN article_jobs USING(note_id)
            WHERE note_id=%s AND state <> 'copy'""",
         (identifier,),
@@ -226,9 +236,15 @@ def match_receipt(db: Connection, vault: Path, identifier: UUID) -> Receipt | No
         content,
         plan,
         receipt,
+        private,
     ) = row
     session = TaskSession("", vault, bot, owner)
-    if not privacy_mode(db, bot, owner)[0] and not allowed(db, vault, identifier):
+    if private and not privacy_mode(db, bot, owner)[0]:
+        return Receipt(
+            "🔒 Для просмотра включите /private_on.",
+            choices(token, {"review": "Выбрать действие"}),
+        )
+    if not private and not allowed(db, vault, identifier):
         return CLOSED
     if not target:
         options = {
@@ -244,8 +260,19 @@ def match_receipt(db: Connection, vault: Path, identifier: UUID) -> Receipt | No
         return CLOSED
     if state in ("matched", "linking", "updated"):
         return Receipt(receipt or "Привязка принята.")
-    if version != note.version:
+    if private != note.private:
         return CLOSED
+    changed = version != note.version
+    if changed:
+        if not refresh:
+            return Receipt(
+                "Материал изменился.", choices(token, {"review": "Сравнить заново"})
+            )
+        token = uuid4()
+        db.execute(
+            "UPDATE source_matches SET version=%s,token=%s WHERE note_id=%s AND state='pending'",
+            (note.version, token, identifier),
+        )
     fields, _ = frontmatter(note.raw)
     actions = {
         "open": "Открыть материал",
@@ -269,7 +296,8 @@ def match_receipt(db: Connection, vault: Path, identifier: UUID) -> Receipt | No
             )
         actions["link"] = "Подтвердить привязку"
     return Receipt(
-        f"{note.lock}{compare(fields, content)} · {note.path.name}\nСохранено · {fields.get('url') or 'адрес неизвестен'}\nПолучено · {url or 'адрес неизвестен'}{details}",
+        ("Материал изменился. Проверьте выбор заново.\n" if changed else "")
+        + f"{note.lock}{compare(fields, content)} · {note.path.name}\nСохранено · {fields.get('url') or 'адрес неизвестен'}\nПолучено · {url or 'адрес неизвестен'}{details}",
         choices(token, actions),
     )
 
@@ -287,7 +315,7 @@ def choose_match(
         if not row:
             return CLOSED
         identifier, target, version, state, candidates, plan = row
-        current = match_receipt(db, session.vault, identifier)
+        current = match_receipt(db, session.vault, identifier, refresh=True)
         if state == "copy":
             status = db.execute(
                 "SELECT receipt FROM article_jobs WHERE note_id=%s", (identifier,)
@@ -314,7 +342,9 @@ def choose_match(
             for group in current.markup.inline_keyboard
             for button in group
         ):
-            return CLOSED
+            # Refreshing a changed target issues new buttons. Never replay
+            # an action authorized against the previous version.
+            return current
         if not target:
             selected = candidate(db, session, candidates[int(action[6:])])
             if not selected:

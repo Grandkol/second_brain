@@ -28,6 +28,7 @@ from second_brain.source_versions import (
     history,
     number,
     original_body,
+    relocate,
     restored,
     web_version,
 )
@@ -145,6 +146,7 @@ def finish(
     *,
     saved: Note | None = None,
     vault: Path | None = None,
+    declined: bool = False,
 ) -> Receipt:
     db.execute(
         "UPDATE source_revisions SET state='done',receipt=%s WHERE token=%s",
@@ -181,7 +183,9 @@ def finish(
         "SELECT note_id,scope FROM source_revisions WHERE token=%s", (token,)
     ).fetchone()
     if record and (record[1] == "retry" or record[1].startswith("late")):
-        return Receipt(receipt, finish_forward(db, record[0], record[1], bool(saved)))
+        return Receipt(
+            receipt, finish_forward(db, record[0], record[1], bool(saved), declined)
+        )
     return Receipt(receipt, controls(record[0]) if record else None)
 
 
@@ -193,7 +197,7 @@ def review(
     candidate: str,
     matched: UUID | None,
 ) -> Receipt:
-    text = compare(session.vault, note, original(db, note), candidate)
+    text = compare(db, session, note, original(db, note), candidate)
     if not text:
         return finish(
             db, token, matched, note.lock + "Нет изменений. Текущая версия сохранена."
@@ -262,13 +266,14 @@ async def process_revision(
         await result.send(bot, owner, database)
         return True
     if state == "interrupted":
-        result = await asyncio.to_thread(
-            finish,
-            db,
-            token,
-            matched,
-            "Загрузка прервана. Проверьте обновление заново.",
-        )
+
+        def interrupted() -> Receipt:
+            with db.transaction():
+                return finish(
+                    db, token, matched, "Загрузка прервана. Повторите попытку вручную."
+                )
+
+        result = await asyncio.to_thread(interrupted)
         await result.send(bot, owner, database)
         return True
     claimed = await asyncio.to_thread(
@@ -299,38 +304,37 @@ async def process_revision(
                 )
             else:
                 result = await asyncio.to_thread(finish, db, token, None, CLOSED.text)
-            await result.send(bot, owner, database)
-            return True
-        fields, _ = frontmatter(note.raw)
-        article, reason = await retrieve(
-            str(fields["url"]),
-            str(fields.get("source_kind", "article")),
-            scope,
-            identifier,
-            permitted,
-        )
+        else:
+            fields, _ = frontmatter(note.raw)
+            article, reason = await retrieve(
+                str(fields["url"]),
+                str(fields.get("source_kind", "article")),
+                scope,
+                identifier,
+                permitted,
+            )
 
-        def prepare() -> Receipt:
-            with db.transaction():
-                if not article or not permitted():
-                    return finish(
-                        db,
-                        token,
-                        matched,
-                        note.lock
-                        + "Не удалось получить обновление. "
-                        + (reason or CLOSED.text),
-                    )
-                candidate = web_version(note, article, scope, now)
-                for name, data in article.images.values():
-                    path = IMAGES / identifier.hex / Path(name).name
-                    db.execute(
-                        "INSERT INTO revision_files(token,path,data) VALUES(%s,%s,%b) ON CONFLICT DO NOTHING",
-                        (token, str(path), data),
-                    )
-                return review(db, session, token, note, candidate, matched)
+            def prepare() -> Receipt:
+                with db.transaction():
+                    if not article or not permitted():
+                        return finish(
+                            db,
+                            token,
+                            matched,
+                            note.lock
+                            + "Не удалось получить обновление. "
+                            + (reason or CLOSED.text),
+                        )
+                    candidate = web_version(note, article, scope, now)
+                    for name, data in article.images.values():
+                        path = IMAGES / identifier.hex / Path(name).name
+                        db.execute(
+                            "INSERT INTO revision_files(token,path,data) VALUES(%s,%s,%b) ON CONFLICT DO NOTHING",
+                            (token, str(path), data),
+                        )
+                    return review(db, session, token, note, candidate, matched)
 
-        result = await asyncio.to_thread(prepare)
+            result = await asyncio.to_thread(prepare)
     except INVALID:
         result = await asyncio.to_thread(finish, db, token, matched, CLOSED.text)
     await result.send(bot, owner, database)
@@ -345,7 +349,7 @@ def choose_revision(
     try:
         with psycopg.connect(session.database) as db:
             if action in ("late", "decline"):
-                return late_decision(db, session, token, action)
+                return late_decision(db, session, token, action, query_id)
             if action.startswith(("history", "read", "cite", "restore")):
                 return browse(
                     db,
@@ -406,11 +410,18 @@ def choose_revision(
                     "UPDATE source_revisions SET token=%s,permission=%s,expected=%s WHERE token=%s",
                     (fresh, current, note.raw.decode(), token),
                 )
+                candidate = relocate(candidate, Path(path), note.path)
                 return review(db, session, fresh, note, candidate, matched)
             if state != "review" or not candidate:
                 return CLOSED
             if action == "cancel":
-                return finish(db, token, matched, note.lock + "Обновление отменено.")
+                return finish(
+                    db,
+                    token,
+                    matched,
+                    note.lock + "Обновление отменено.",
+                    declined=True,
+                )
             if action != "save" and not action.startswith("page"):
                 return CLOSED
             base = original(db, note)
@@ -419,7 +430,7 @@ def choose_revision(
                 or current != permission
                 or str(note.path) != path
                 or previous != snapshot(db, session, note, token)
-                or compare(session.vault, note, base, candidate) != evidence
+                or compare(db, session, note, base, candidate) != evidence
             ):
                 db.execute(
                     "UPDATE source_revisions SET state='stale' WHERE token=%s", (token,)
@@ -435,6 +446,7 @@ def choose_revision(
                 != number(frontmatter(note.raw)[0]) + 1
             ):
                 return CLOSED
+            relocate(candidate, note.path, note.path)
             raw = combine(note, base, candidate)
             db.execute(
                 "UPDATE source_revisions SET updated=%s,state='publishing' WHERE token=%s",
@@ -527,7 +539,7 @@ def browse(
 
 
 def late_decision(
-    db: Connection, session: TaskSession, token: UUID, action: str
+    db: Connection, session: TaskSession, token: UUID, action: str, query_id: str
 ) -> Receipt:
     row = db.execute(
         """SELECT a.note_id,a.message_id,a.post,a.private,a.expected,a.reply_to FROM forward_additions a
@@ -539,6 +551,11 @@ def late_decision(
     identifier, message_id, post, private, expected, reply = row
     note = read_note(db, session, identifier, article=True)
     if action == "decline":
+        if db.execute(
+            "SELECT 1 FROM source_revisions WHERE note_id=%s AND scope=%s AND state <> 'done'",
+            (identifier, f"late{message_id}"),
+        ).fetchone():
+            return Receipt("Завершите сравнение дополнения.")
         db.execute("UPDATE forward_additions SET token=NULL WHERE token=%s", (token,))
         return Receipt("Дополнение отменено.")
     fields, _ = frontmatter(note.raw)
@@ -561,30 +578,52 @@ def late_decision(
         return Receipt(
             "Источники различаются или неизвестны. Дополнение оставлено отдельно."
         )
-    return queue_forward(db, session, note, message_id)
+    request_id = uuid5(token, query_id)
+    if db.execute(
+        "SELECT 1 FROM source_revisions WHERE request_id=%s AND state='done'",
+        (request_id,),
+    ).fetchone():
+        return Receipt(
+            "Для новой попытки снова нажмите «Сравнить дополнение».",
+            buttons(token, late="Сравнить дополнение", decline="Отмена"),
+        )
+    return queue_forward(db, session, note, message_id, request_id)
+
+
+def pending_forward(db: Connection, identifier: UUID) -> Receipt | None:
+    row = db.execute(
+        """SELECT token,state FROM source_revisions WHERE note_id=%s AND state<>'done'
+        AND (scope='retry' OR scope LIKE 'late%%')""",
+        (identifier,),
+    ).fetchone()
+    if not row:
+        return None
+    token, state = row
+    if state == "review":
+        return Receipt("Сравнение готово.", buttons(token, page0="Открыть сравнение"))
+    if state == "stale":
+        return Receipt("Сравнение устарело.", buttons(token, again="Сравнить заново"))
+    return Receipt("Дополнение уже принято. Дождитесь сравнения.")
 
 
 def queue_forward(
-    db: Connection, session: TaskSession, note: Note, message_id: int | None = None
+    db: Connection,
+    session: TaskSession,
+    note: Note,
+    message_id: int | None = None,
+    request_id: UUID | None = None,
 ) -> Receipt:
     identifier = note.identifier
     permission = grant(db, session.vault, identifier, bookmark=True)
     if not permission or not note.forwarded:
         return CLOSED
     db.execute("SELECT 1 FROM article_jobs WHERE note_id=%s FOR UPDATE", (identifier,))
-    if db.execute(
-        "SELECT 1 FROM source_revisions WHERE note_id=%s AND state<>'done' AND (scope='retry' OR scope LIKE 'late%%')",
-        (identifier,),
-    ).fetchone():
-        return Receipt("Другое дополнение уже принято. Завершите сравнение.")
+    if pending := pending_forward(db, identifier):
+        return pending
     if message_id is not None:
         db.execute(
             """INSERT INTO forward_parts(note_id,message_id,post,attachment,reply_to)
             SELECT note_id,message_id,post,attachment,reply_to FROM forward_additions WHERE note_id=%s AND message_id=%s""",
-            (identifier, message_id),
-        )
-        db.execute(
-            "UPDATE forward_additions SET token=NULL WHERE note_id=%s AND message_id=%s",
             (identifier, message_id),
         )
     else:
@@ -592,16 +631,16 @@ def queue_forward(
             "UPDATE forward_parts SET reason=NULL WHERE note_id=%s AND path IS NULL",
             (identifier,),
         )
-    db.execute("UPDATE article_jobs SET choice=NULL WHERE note_id=%s", (identifier,))
     db.execute(
-        """INSERT INTO source_revisions(token,note_id,permission,state,scope,expected)
-        VALUES(%s,%s,%s,'queued',%s,%s)""",
+        """INSERT INTO source_revisions(token,note_id,permission,state,scope,expected,request_id)
+        VALUES(%s,%s,%s,'queued',%s,%s,%s)""",
         (
             uuid4(),
             identifier,
             permission,
             f"late{message_id}" if message_id else "retry",
             note.raw.decode(),
+            request_id,
         ),
     )
     return Receipt(note.lock + "Проверю дополнение к публикации.")
@@ -641,7 +680,7 @@ def prepare_forward(
 
 
 def finish_forward(
-    db: Connection, identifier: UUID, scope: str, saved: bool
+    db: Connection, identifier: UUID, scope: str, saved: bool, declined: bool
 ) -> InlineKeyboardMarkup | None:
     from second_brain.forward_files import UNAVAILABLE
     from second_brain.forwards import forward_controls
@@ -658,6 +697,7 @@ def finish_forward(
             (UNAVAILABLE, identifier, identifier),
         )
     db.execute("DELETE FROM article_images WHERE note_id=%s", (identifier,))
+    db.execute("UPDATE article_jobs SET choice=NULL WHERE note_id=%s", (identifier,))
     if db.execute(
         "SELECT 1 FROM forward_parts WHERE note_id=%s AND reason IS NOT NULL",
         (identifier,),
@@ -665,6 +705,21 @@ def finish_forward(
         db.execute(
             "UPDATE article_jobs SET choice=%s WHERE note_id=%s", (uuid4(), identifier)
         )
+    if scope.startswith("late"):
+        key = (identifier, int(scope[4:]))
+        if saved or declined:
+            db.execute(
+                "UPDATE forward_additions SET token=NULL WHERE note_id=%s AND message_id=%s",
+                key,
+            )
+        else:
+            # The staged part is disposable, the owner's outstanding addition is not.
+            pending = db.execute(
+                "SELECT token FROM forward_additions WHERE note_id=%s AND message_id=%s",
+                key,
+            ).fetchone()
+            if pending and pending[0]:
+                return buttons(pending[0], late="Сравнить дополнение", decline="Отмена")
     return forward_controls(db, identifier)
 
 
@@ -725,7 +780,7 @@ def install(session: TaskSession, token: UUID) -> Receipt:
             pending = note.raw != raw
             if pending and (
                 grant(db, vault, identifier, bookmark=True) != permission
-                or compare(vault, note, base, candidate) != evidence
+                or compare(db, session, note, base, candidate) != evidence
             ):
                 raise ValueError("Stale authorization")
             files: dict[Path, bytes] = {}

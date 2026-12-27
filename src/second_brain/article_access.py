@@ -4,12 +4,12 @@ from uuid import UUID, uuid5
 from ruamel.yaml.error import YAMLError
 
 from second_brain.article_paths import (
-    ARTICLES,
     IMAGES,
     NOTES,
     TASKS,
     TELEGRAM,
     TELEGRAM_FILES,
+    source_folder,
 )
 from second_brain.privacy import (
     open_context,
@@ -33,8 +33,14 @@ def permissions(
     # Publishing private images creates a marker inside their own UUID directory.
     # It must not invalidate recovery of that same prepared private article.
     files = TELEGRAM_FILES if row and row[1] == "forward" else IMAGES
+    kinds = plan.get("kinds") or [
+        item["kind"] for item in plan.get("rows", []) if item["included"]
+    ]
+    destinations = sorted({source_folder(kind) for kind in kinds}) or [
+        source_folder(plan.get("source_kind", "article"))
+    ]
     folders = [
-        TELEGRAM if row and row[1] == "forward" else ARTICLES,
+        *([TELEGRAM] if row and row[1] == "forward" else destinations),
         files,
         files if own_marker else files / identifier.hex,
         Path("Inbox"),

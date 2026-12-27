@@ -363,22 +363,6 @@ async def process_forward(
     return await asyncio.to_thread(publish_forward, db, vault, identifier, now)
 
 
-def visible_receipt(db: Connection, vault: Path, identifier: UUID, receipt: str) -> str:
-    row = db.execute(
-        """SELECT path,partial,private FROM article_jobs JOIN telegram_captures USING(note_id)
-        WHERE note_id=%s""",
-        (identifier,),
-    ).fetchone()
-    if not row:
-        return "Не удалось проверить результат."
-    path, partial, private = row
-    if partial or private or allowed(db, vault, identifier, bookmark=bool(path)):
-        return receipt
-    if path:
-        return "🔒 Пересылка сохранена. Для просмотра включите приватный режим."
-    return "🔒 Нет доступного содержимого для сохранения."
-
-
 def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup | None:
     row = db.execute(
         "SELECT choice,previous,path,partial FROM article_jobs WHERE note_id=%s",

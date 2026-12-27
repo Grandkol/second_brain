@@ -12,8 +12,10 @@ from uuid import UUID, uuid5
 
 from second_brain.article_content import Article, escape
 from second_brain.article_paths import IMAGES, TELEGRAM_FILES
+from second_brain.material_actions import projects
 from second_brain.notes import Note
 from second_brain.privacy import open_folder
+from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter
 from second_brain.vault import (
     publication_directory,
@@ -134,6 +136,22 @@ def rebase(text: str, path: Path) -> str:
     return re.sub(r"\((?:\.\./)*(08%20[^()\s]+)\)", relative, text)
 
 
+def relocate(candidate: str, previous: Path, destination: Path) -> str:
+    fields, body = frontmatter(candidate.encode())
+    files = fields.get("source_files", {})
+    if fields["type"] != "article" or not files:
+        return candidate
+    if not isinstance(files, dict):
+        raise TypeError("Invalid source files")
+    for name in files:
+        old = "](" + quote(os.path.relpath(name, previous.parent)) + ")"
+        new = "](" + quote(os.path.relpath(name, destination.parent)) + ")"
+        if old not in body:
+            raise ValueError("Missing source image link")
+        body = body.replace(old, new)
+    return task_markdown(fields, body)
+
+
 def metadata(fields: dict[str, object]) -> dict[str, object]:
     return {k: v for k, v in fields.items() if k in METADATA}
 
@@ -148,10 +166,17 @@ def delta(old: str, new: str) -> str:
     )
 
 
-def linked(vault: Path, note: Note) -> list[str]:
+def linked(db: Connection, session: TaskSession, note: Note) -> list[str]:
+    vault = session.vault
     fields, _ = frontmatter(note.raw)
-    projects = fields.get("project_ids", [])
-    results = []
+    ids = fields.get("project_ids", [])
+    results: list[str] = []
+    if isinstance(ids, list) and ids:
+        results.extend(
+            f"Проект · {project.path.name}"
+            for project in projects(db, session, note)
+            if str(project.identifier) in ids
+        )
     for root, dirs, files in walk_active(vault):
         if root == vault and ".trash" in dirs:
             dirs.remove(".trash")
@@ -177,18 +202,25 @@ def linked(vault: Path, note: Note) -> list[str]:
                     if path.parent == Path("05 Конспекты")
                     else "Заметка"
                 )
-            elif isinstance(projects, list) and props.get("id") in projects:
-                kind = "Проект"
             else:
                 continue
             results.append(f"{kind} · {path.name}")
     return sorted(results)
 
 
-def compare(vault: Path, note: Note, base: str, candidate: str) -> str:
+def manual_content(fields: dict[str, object], body: str) -> str:
+    # Relation metadata is shown only through the filtered list of links.
+    relations = {"project_ids", "projects", "source_id", "source_link"}
+    return task_markdown({k: v for k, v in fields.items() if k not in relations}, body)
+
+
+def compare(
+    db: Connection, session: TaskSession, note: Note, base: str, candidate: str
+) -> str:
+    vault = session.vault
     old, before = frontmatter(base.encode())
     new, after = frontmatter(candidate.encode())
-    current, _ = frontmatter(note.raw)
+    current, current_body = frontmatter(note.raw)
     if any(
         old.get(k) != current.get(k)
         for k in (
@@ -239,8 +271,8 @@ def compare(vault: Path, note: Note, base: str, candidate: str) -> str:
         and old.get("source_digest") == new.get("source_digest")
     ):
         return ""
-    manual = delta(base, note.raw.decode())
-    links = linked(vault, note)
+    manual = delta(manual_content(old, before), manual_content(current, current_body))
+    links = linked(db, session, note)
     removed = blocks(first).keys() - blocks(original_body(new, after)).keys()
     quotes = "Цитаты · изменено блоков — " + str(len(removed))
     if removed:
