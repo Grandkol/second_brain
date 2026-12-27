@@ -1,7 +1,4 @@
 import asyncio
-import os
-import re
-import unicodedata
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -21,6 +18,7 @@ from second_brain.article_documents import (
     Receipt,
     check_identity,
     confirmation,
+    material_name,
     publish_results,
     with_comment,
 )
@@ -29,11 +27,11 @@ from second_brain.article_images import MISSING, collect, publish_images
 from second_brain.article_paths import ARTICLES, IMAGES
 from second_brain.article_retry import changed, controls, preserve
 from second_brain.delivery import Capture, MessageKey, register_capture
+from second_brain.forwards import forward_controls, process_forward
 from second_brain.task_versions import Connection
 from second_brain.task_write import replace_document
 from second_brain.tasks import InvalidTask, frontmatter
 from second_brain.vault import (
-    publication_directory,
     read_document,
     task_markdown,
 )
@@ -158,6 +156,8 @@ async def process_article(
         if not job:
             return False
         receipt = job.receipt
+        if not receipt and job.scope == "forward":
+            receipt = await process_forward(bot, db, vault, job.identifier, clock())
         if not receipt:
             if not job.content:
                 article, reason = await download(db, vault, job)
@@ -165,7 +165,9 @@ async def process_article(
                     prepare, db, vault, job, clock(), article, reason
                 )
             receipt = await asyncio.to_thread(publish, db, vault, job, clock())
-        markup = await asyncio.to_thread(controls, db, job.identifier)
+        markup = await asyncio.to_thread(
+            forward_controls if job.scope == "forward" else controls, db, job.identifier
+        )
         result = (
             Receipt(receipt, markup)
             if job.previous
@@ -268,31 +270,6 @@ async def download(db: Connection, vault: Path, job: Job) -> tuple[Article | Non
             )
             return article, PRIVATE
         return None, str(error)
-
-
-def material_name(vault: Path, identifier: UUID, title: str, fallback: str) -> str:
-    title = unicodedata.normalize("NFC", title)
-    title = re.sub(r'[<>:"/\\|?*#^\[\]\x00-\x1f]', " ", title)
-    title = " ".join(title.split())[:55].strip(" .")
-    if not title or re.fullmatch(
-        r"(?i)(con|aux|prn|nul|com[0-9¹²³]|lpt[0-9¹²³])", title.split(".")[0].strip()
-    ):
-        title = f"{fallback} {identifier.hex[:8]}"
-    try:
-        with publication_directory(vault, ARTICLES) as directory:
-            taken = {
-                unicodedata.normalize("NFC", entry).casefold()
-                for entry in os.listdir(directory)
-            }
-    except OSError:
-        taken = set()
-    name = f"{title}.md"
-    counter = 0
-    while name.casefold() in taken:
-        counter += 1
-        suffix = identifier.hex[:8] + (f"-{counter}" if counter > 1 else "")
-        name = f"{title} — {suffix}.md"
-    return name
 
 
 def prepare(

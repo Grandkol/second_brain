@@ -125,6 +125,14 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS grant_token uuid,
             ADD COLUMN IF NOT EXISTS choice uuid UNIQUE
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS forward_parts (
+                note_id uuid REFERENCES article_jobs(note_id),
+                message_id bigint NOT NULL, post jsonb NOT NULL, attachment jsonb,
+                path text, embed boolean, size bigint, digest text, reason text,
+                PRIMARY KEY (note_id,message_id)
+            )
+        """)
         # A previous dispatcher's private choice never authorizes fresh requests.
         db.execute(
             "UPDATE article_jobs SET grant_token=NULL WHERE grant_token IS NOT NULL AND NOT started"

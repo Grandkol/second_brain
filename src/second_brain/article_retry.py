@@ -43,7 +43,7 @@ def choose(database: str, vault: Path, bot_id: int, owner_id: int, data: str) ->
         row = db.execute(
             """
             SELECT note_id, path, private FROM article_jobs JOIN telegram_captures USING(note_id)
-            WHERE bot_id=%s AND chat_id=%s AND choice=%s AND notified FOR UPDATE
+            WHERE bot_id=%s AND chat_id=%s AND choice=%s AND scope<>'forward' AND notified FOR UPDATE
         """,
             (bot_id, owner_id, UUID(token)),
         ).fetchone()

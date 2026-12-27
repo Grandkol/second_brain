@@ -1,3 +1,5 @@
+import re
+
 """Publish the confirmed results after verifying the source document."""
 
 import asyncio
@@ -15,7 +17,7 @@ from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 from ruamel.yaml.error import YAMLError
 
 from second_brain.article_access import allowed
-from second_brain.article_paths import NOTES, TASKS
+from second_brain.article_paths import ARTICLES, NOTES, TASKS
 from second_brain.event_choices import event_notices
 from second_brain.notes import note_buttons
 from second_brain.reminders import reconcile
@@ -31,6 +33,33 @@ from second_brain.vault import (
     task_markdown,
     walk_active,
 )
+
+
+def material_name(
+    vault: Path, identifier: UUID, title: str, fallback: str, folder: Path = ARTICLES
+) -> str:
+    title = unicodedata.normalize("NFC", title)
+    title = re.sub(r'[<>:"/\\|?*#^\[\]\x00-\x1f]', " ", title)
+    title = " ".join(title.split())[:55].strip(" .")
+    if not title or re.fullmatch(
+        r"(?i)(con|aux|prn|nul|com[0-9¹²³]|lpt[0-9¹²³])", title.split(".")[0].strip()
+    ):
+        title = f"{fallback} {identifier.hex[:8]}"
+    try:
+        with publication_directory(vault, folder) as directory:
+            taken = {
+                unicodedata.normalize("NFC", entry).casefold()
+                for entry in os.listdir(directory)
+            }
+    except OSError:
+        taken = set()
+    name = f"{title}.md"
+    counter = 0
+    while name.casefold() in taken:
+        counter += 1
+        suffix = identifier.hex[:8] + (f"-{counter}" if counter > 1 else "")
+        name = f"{title} — {suffix}.md"
+    return name
 
 
 def canonical(name: str) -> str:
