@@ -52,7 +52,7 @@ def plain(value: object) -> bool:
 
 
 MEASUREMENT = re.compile(
-    r"[+−-]?\d+(?:[.,:/-]\d+)*(?:\s*(?:%|°[CF]|(?:ms|s|sec|seconds?|min|minutes?|hours?|kg|g|m|km|cm|mm|Hz|MB|GB)\b))?"
+    r"[+−-]?\d+(?:[.,:/-]\d+)*(?:\s*(?:%|°[CF]|(?:ms|s|sec|seconds?|min|minutes?|hours?|kg|g|m|km|cm|mm|Hz|MB|GB|секунд[аы]?|минут[аы]?|час(?:а|ов)?)\b))?"
 )
 
 
@@ -135,6 +135,7 @@ def checked(
                     if isinstance(text, str) and re.search(r"\d", text)
                     else "Цитата не совпадает с исходным предложением.",
                     "block": block,
+                    "proposal": text if isinstance(text, str) and plain(text) else "",
                 }
             )
             continue
@@ -245,7 +246,7 @@ def render(
         "model": model,
         "verification": verification,
         "evidence": claims,
-        "issues": issues,
+        "issues": [{"block": i["block"], "reason": i["reason"]} for i in issues],
         "limitation": limit,
     }
     body.extend(("## Ограничения по оценке AI", escape(limit)))

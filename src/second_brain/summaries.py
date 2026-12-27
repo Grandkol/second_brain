@@ -18,7 +18,7 @@ from second_brain.bulk import grouped
 from second_brain.notes import button
 from second_brain.source_matches import INVALID
 from second_brain.summary_evidence import INSTRUCTIONS, checked, problems, render
-from second_brain.summary_quality import alternative, current, quality_button
+from second_brain.summary_quality import alternative, current, passage, quality_button
 from second_brain.summary_review import (
     compare,
     control,
@@ -259,8 +259,8 @@ def run(ai: AI) -> Receipt | None:
                 # Assembly is local and free. Persist exact proposed bytes before disk I/O.
                 base = render(ai, file_id or key, material, parts, model)
                 db.execute(
-                    "UPDATE source_summaries SET state='publishing',base=%s,parts='[]',model=%s WHERE id=%s",
-                    (base, model, key),
+                    "UPDATE source_summaries SET state='publishing',base=%s,parts=%s,model=%s WHERE id=%s",
+                    (base, Jsonb([{"issues": problems(parts)}]), model, key),
                 )
             if not permitted(db) or not ai.current(jobs[-1]):
                 raise ValueError("Changed source")
@@ -446,7 +446,7 @@ def summary_menu(ai: AI, data: str) -> Receipt:
             if state == "invalid":
                 issues = problems(parts)
                 if action == "issue":
-                    return issue_page(db, ai, key, material, issues, int(match[2] or 0))
+                    return issue_page(db, ai, key, int(match[2] or 0))
                 spent, _ = costs(db, jobs)
                 rows = [[button("Оригинал", "open", identifier)]]
                 if any(i["block"] for i in issues):
@@ -569,25 +569,15 @@ def reasons(issues: list[dict[str, str]]) -> str:
     )
 
 
-def issue_page(
-    db: Connection,
-    ai: AI,
-    key: UUID,
-    material: Source,
-    issues: list[dict[str, str]],
-    index: int,
-) -> Receipt:
-    linked = [i for i in issues if i["block"]]
-    if index >= len(linked):
-        return CLOSED
-    issue = linked[index]
-    block = issue["block"]
+def issue_page(db: Connection, ai: AI, key: UUID, index: int) -> Receipt:
+    summary = current(db, ai, key)
+    block, reason, context = passage(summary, -index - 1)
     rows = [[control("К карточке", "card", key)]]
-    if alternative(ai, ai.lock(db), current(db, ai, key).model):
+    if alternative(ai, ai.lock(db), summary.model):
         rows.append([quality_button("Проверить ещё раз", f"dispute{index}", key)])
-    if index + 1 < len(linked):
+    if index + 1 < len(summary.issues):
         rows.append([control("Далее", f"issue{index + 1}", key)])
-    text = f"Версия {material.version} · {block} · {issue['reason']}\n{material.blocks[block][:1800]}"
+    text = f"{summary.title}\n{reason}\nФрагмент {block}\n{context}"
     return Receipt(text, InlineKeyboardMarkup(inline_keyboard=rows))
 
 
@@ -610,7 +600,7 @@ def card(
     issues = fields.get("issues", [])
     assert isinstance(issues, list)
     if action == "issue":
-        return issue_page(db, ai, key, material, issues, index)
+        return issue_page(db, ai, key, index)
     can_verify = (
         state in ("ready", "preview")
         and alternative(ai, ai.lock(db), str(fields["model"])) is not None

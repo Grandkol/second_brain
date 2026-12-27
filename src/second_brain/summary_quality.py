@@ -55,7 +55,7 @@ def current(db: Connection, ai: AI, key: UUID) -> Summary:
         raise ValueError("Source unavailable")
     fields = frontmatter(base.encode())[0] if base else {}
     claims = fields.get("evidence", [])
-    issues = fields.get("issues", problems(parts))
+    issues = problems(parts) or fields.get("issues", [])
     if not isinstance(claims, list) or not isinstance(issues, list):
         raise TypeError("Malformed summary")
     return Summary(key, material, model, claims, [i for i in issues if i["block"]])
@@ -186,7 +186,10 @@ def passage(summary: Summary, index: int) -> tuple[str, str, str]:
         key = issue["block"]
         return (
             key,
-            "Утверждение не подтверждено · " + issue["reason"],
+            "Утверждение не подтверждено · "
+            + issue["reason"]
+            + "\n"
+            + issue.get("proposal", ""),
             summary.material.blocks[key][:1600],
         )
     claims = summary.evidence

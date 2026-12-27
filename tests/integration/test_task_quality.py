@@ -356,13 +356,64 @@ def test_second_opinion_on_disputed_passage_is_separate(
     article(app)
     assert analyze(app)
     app.click(app.messages[-1], "Спорные фрагменты" if partial else "Показать фрагмент")
+    dispute = app.messages[-1].text
+    assert "не подтверждено" in dispute and "12 минут" in dispute and FACT in dispute
     app.click(app.messages[-1], "Проверить ещё раз")
     app.click(app.messages[-1], "Подтвердить проверку")
     answer = app.messages[-1].text
     assert "не подтверждено" in answer and FACT in answer and "audit" in answer
+    assert "12 минут" in answer
     assert (
         FACT in model.inputs[-1]
         and "минут" not in model.inputs[-1]
         and LIMIT not in model.inputs[-1]
     )
     assert len(list((tmp_path / "05 Конспекты").glob("*.md"))) == int(partial)
+
+
+@database
+def test_same_version_regeneration_keeps_distinct_ratings(tmp_path: Path) -> None:
+    model = Analyst()
+    app = Scenario(tmp_path, provider=model.provider)
+    article(app)
+    assert analyze(app)
+    first = app.messages[-1]
+    app.click(first, "Оценить")
+    app.click(app.messages[-1], "Полезно")
+    app.click(first, "Создать заново")
+    app.click(app.messages[-1], "Подтвердить повтор")
+    assert analyze(app)
+    second = app.messages[-1]
+    app.click(second, "Оценить")
+    assert "Ваша оценка" not in app.messages[-1].text
+    app.click(app.messages[-1], "Есть ошибка")
+    app.restart()
+    for card, label in ((first, "Полезно"), (second, "Есть ошибка")):
+        app.click(card, "Оценить")
+        assert "Версия 1" in app.messages[-1].text and label in app.messages[-1].text
+    assert len(model.inputs) == 2
+
+
+def test_conflicting_units_and_untrusted_translation_are_not_verified() -> None:
+    from second_brain.summary_evidence import checked
+
+    opposite = FACT.replace("секунд", "минут")
+    blocks = {"a": FACT, "b": opposite}
+    answer = {"claims": [{"block": k, "text": v} for k, v in blocks.items()]}
+    assert not checked(answer, blocks, blocks)["claims"]
+    source = {"a": "Polar needed 12 seconds on 2026-10-05."}
+    for translated in (
+        "Polar потребовалось 12 минут 2026-10-05.",
+        "Polar потребовалось 12 seconds 2026-10-06.",
+        "Polar потребовалось −12 seconds 2026-10-05.",
+    ):
+        result = checked(
+            {
+                "claims": [
+                    {"block": "a", "text": source["a"], "translation": translated}
+                ]
+            },
+            source,
+            source,
+        )
+        assert not result["claims"] and result["disputed"]
