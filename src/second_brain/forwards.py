@@ -345,6 +345,14 @@ def publish_forward(
                 "UPDATE article_jobs SET receipt=%s,choice=%s WHERE note_id=%s",
                 (receipt, choice, identifier),
             )
+            from second_brain.summaries import enqueue
+
+            if reason := enqueue(db, vault, identifier):
+                receipt += reason
+                db.execute(
+                    "UPDATE article_jobs SET receipt=%s WHERE note_id=%s",
+                    (receipt, identifier),
+                )
     except OSError:
         receipt = (
             "Запись пересылки не подтверждена. Проверьте файлы и перезапустите бота."
@@ -372,7 +380,10 @@ def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup |
         return None
     rows = []
     if row[2]:
+        from second_brain.source_revisions import summary_button
+
         rows.extend(buttons(identifier, history="История версий").inline_keyboard)
+        rows.append([summary_button(identifier)])
         rows.append(
             [
                 button("Открыть материал", "open", identifier),

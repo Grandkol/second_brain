@@ -148,6 +148,9 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
                 ORDER BY (state IN ('review','approval','waiting','approved')) DESC,position DESC LIMIT 16 OFFSET %s""",
                 (*ai.owner, offset),
             ).fetchall()
+            buttons.append(
+                [InlineKeyboardButton(text="Конспекты", callback_data="sm:queue")]
+            )
             if offset:
                 button("Назад", f"queue:{max(0, offset - 15)}")
             if len(jobs) > 15:
@@ -181,6 +184,21 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
                 )
             )
         button("Очередь", "queue")
+        setting = db.execute(
+            "SELECT preview FROM summary_settings WHERE bot_id=%s AND owner_id=%s",
+            ai.owner[:2],
+        ).fetchone()
+        if setting:
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text="Выключить предпросмотр"
+                        if setting[0]
+                        else "Включить предпросмотр",
+                        callback_data=f"sm:preview:{int(not setting[0])}",
+                    )
+                ]
+            )
         button("Модели", "models")
         button("Расходы", "budget")
         button(

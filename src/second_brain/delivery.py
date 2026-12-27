@@ -86,6 +86,9 @@ def initialize(database: str) -> None:
         initialize_preferences(db)
         initialize_privacy(db)
         initialize_ai(db)
+        from second_brain.summaries import initialize_summaries
+
+        initialize_summaries(db)
         initialize_edits(db)
         db.execute("""
             CREATE TABLE IF NOT EXISTS telegram_captures (

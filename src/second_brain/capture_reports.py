@@ -17,6 +17,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from second_brain.ai import dollars
 from second_brain.article_access import allowed
 from second_brain.article_documents import Receipt
 from second_brain.article_retry import controls
@@ -25,6 +26,9 @@ from second_brain.forwards import forward_controls
 from second_brain.notes import button
 from second_brain.preferences import read_preferences
 from second_brain.privacy import privacy_mode
+from second_brain.source_matches import INVALID
+from second_brain.summaries import control, costs
+from second_brain.summary_source import source
 from second_brain.task_versions import Connection, TaskSession
 
 
@@ -132,7 +136,61 @@ FILTERS = {
 }
 
 
-def summary(rows: list[Entry], period: int, private: bool, title: str) -> Receipt:
+def totals_for_summaries(
+    db: Connection, session: TaskSession, rows: list[Entry], private: bool
+) -> tuple[str, dict[UUID, UUID]]:
+    setting = db.execute(
+        """SELECT s.test,s.available AND a.enabled FROM summary_settings s
+        JOIN ai_accounts a USING(bot_id,owner_id,test) WHERE bot_id=%s AND owner_id=%s""",
+        (session.bot_id, session.owner_id),
+    ).fetchone()
+    active = setting and setting[1] and not private
+    keys = {}
+    ready = pending = 0
+    attempts = []
+    if not private and setting:
+        for key, origin, identifier, digest, state, jobs in db.execute(
+            """SELECT id,origin,source_id,digest,state,jobs
+                FROM source_summaries WHERE bot_id=%s AND owner_id=%s AND test=%s AND origin=ANY(%s)
+                ORDER BY position""",
+            (
+                session.bot_id,
+                session.owner_id,
+                setting[0],
+                [r.identifier for r in rows],
+            ),
+        ):
+            try:
+                material = source(db, session, identifier, report=True)
+            except INVALID:
+                continue
+            if material.digest != digest:
+                continue
+            attempts.extend(jobs)
+            keys[origin] = key
+            if state == "ready":
+                ready += 1
+            elif state not in ("denied", "cancelled", "stale", "invalid"):
+                pending += 1
+    paid, reserved = costs(db, attempts)
+    title = "Конспекты" if active else "Конспекты отключены"
+    return (
+        (
+            f"{title} · Готово — {ready} · Ожидают — {pending}\n"
+            f"Расходы на AI — {dollars(paid, exact=True)} · Резерв — {dollars(reserved, exact=True)}"
+        ),
+        keys,
+    )
+
+
+def summary(
+    db: Connection,
+    session: TaskSession,
+    rows: list[Entry],
+    period: int,
+    private: bool,
+    title: str,
+) -> Receipt:
     count = len(rows)
     digit = count % 10 if count % 100 not in range(11, 15) else 0
     unit = (
@@ -149,7 +207,7 @@ def summary(rows: list[Entry], period: int, private: bool, title: str) -> Receip
         f"Сохранено — {totals['Сохранено']} · Совпадений — {totals['Совпадение']}\n"
         f"Ошибок — {totals['Ошибка']} · Нужен выбор — {totals['Нужен выбор']}\n"
         f"В работе — {totals['В работе']}\n\n"
-        "Конспекты отключены · Готово — 0 · Ожидают — 0\nРасходы на AI — $0"
+        + totals_for_summaries(db, session, rows, private)[0]
     )
     buttons = [action("Открыть материалы", f"all:{period}:{int(private)}:0")]
     for kind, (category, label) in FILTERS.items():
@@ -159,19 +217,28 @@ def summary(rows: list[Entry], period: int, private: bool, title: str) -> Receip
 
 
 def details(
-    db: Connection, rows: list[Entry], kind: str, period: int, private: bool, start: int
+    db: Connection,
+    session: TaskSession,
+    rows: list[Entry],
+    kind: str,
+    period: int,
+    private: bool,
+    start: int,
 ) -> Receipt:
     items = [
         (i, r)
         for i, r in enumerate(rows, 1)
         if kind == "all" or r.state == FILTERS[kind][0]
     ]
-    lines = ["🔒 Материалы" if private else "Материалы"]
+    totals, summaries = totals_for_summaries(db, session, rows, private)
+    lines = ["🔒 Материалы" if private else "Материалы", totals]
     buttons = []
     for i, r in items[start : start + 5]:
         lines.append(f"{i}. {r.state} · {r.title[:180]}")
         if r.state in ("Сохранено", "Совпадение"):
             buttons.append([button(f"{i}. Открыть материал", "open", r.material)])
+        if r.identifier in summaries:
+            buttons.append([control(f"{i}. Конспект", "card", summaries[r.identifier])])
         if r.state == "Нужен выбор" and r.token:
             buttons.append(
                 [
@@ -232,7 +299,7 @@ def panel(
             rows = entries(db, session, key, private)
             if not rows:
                 return Receipt("Нет доступных материалов.")
-            return details(db, rows, match[1], key, private, int(match[4]))
+            return details(db, session, rows, match[1], key, private, int(match[4]))
         quiet = next((p for p in periods if p.quiet), None)
         manual = next((p for p in periods if not p.quiet), None)
         zone = read_preferences(db, *owner, zone).zone
@@ -311,7 +378,9 @@ def panel(
             period = periods[0]
             rows = entries(db, session, period.identifier, private)
             if command == "progress":
-                return summary(rows, period.identifier, private, "Ход работы")
+                return summary(
+                    db, session, rows, period.identifier, private, "Ход работы"
+                )
             count = len(rows)
             if period.quiet:
                 status = f"Тихий режим · Отчёт в {period.quiet:%H:%M} · {period.zone}"
@@ -342,6 +411,8 @@ def history(
             continue
         category = "День" if slot else "Сеанс"
         report = summary(
+            db,
+            session,
             rows,
             period,
             private,
@@ -390,7 +461,12 @@ def reserve(session: TaskSession, now: datetime) -> Dispatch | None:
             )
             if rows:
                 report = summary(
-                    rows, period, private, "Итог дня" if slot else "Сбор завершён"
+                    db,
+                    session,
+                    rows,
+                    period,
+                    private,
+                    "Итог дня" if slot else "Сбор завершён",
                 )
                 return Dispatch(period, private, attempt + 1, report)
         return None
