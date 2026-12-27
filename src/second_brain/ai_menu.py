@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from second_brain.ai import AI, KINDS, STATES, dollars, revoke_ai
 from second_brain.article_documents import Receipt
+from second_brain.comparison import comparison, stop_examples
 
 
 def ai_menu(ai: AI, command: str, message: int) -> Receipt:
@@ -24,6 +25,18 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
     models = ai.provider.models if ai.provider else ()
     choices = {sha256(m.name.encode()).hexdigest()[:16]: m for m in models}
     action = command.removeprefix("ai:")
+    if action in ("compare:stop", "compare:live"):
+        button("Назад", "compare")
+        if action == "compare:stop":
+            return page(stop_examples())
+        return page(
+            "Платный запуск не разрешён. Предлагаемые $1 входят в $15 за месяц. Отдельно согласуйте доступ, маркировку, модели, тарифы, примеры, пороги и сумму пробы."
+        )
+    if action == "compare":
+        button("Проверить остановку", "compare:stop")
+        button("Условия реальной пробы", "compare:live")
+        button("Назад", "models")
+        return page(comparison())
     if settle := re.fullmatch(
         r"/ai сверка ([0-9a-f]{32}) (\d{1,5}(?:[.,]\d{1,12})?)", action
     ):
@@ -69,6 +82,7 @@ def ai_menu(ai: AI, command: str, message: int) -> Receipt:
                     else f"{label} · {level} · недоступно"
                 )
                 button(label, f"pick:{kind}")
+            button("Сравнить на примерах", "compare")
             button("AI", "home")
             return page("\n".join(labels))
         if action.startswith("pick:") and action[5:] in KINDS:

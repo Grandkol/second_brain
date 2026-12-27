@@ -83,6 +83,7 @@ from second_brain.source_matches import choose_match
 from second_brain.source_revisions import choose_revision
 from second_brain.summaries import configure_summaries, process_summary, summary_menu
 from second_brain.summary_pages import Entry, read_page
+from second_brain.summary_quality import clarification, quality_menu
 from second_brain.task_actions import (
     DatePrompt,
     OpenedTask,
@@ -206,6 +207,15 @@ def create_dispatcher(
             return
         if database and message.reply_to_message:
             try:
+                ai = AI(
+                    TaskSession(database, vault, bot.id, owner_id),
+                    provider,
+                    clock,
+                    zone,
+                )
+                if note := await asyncio.to_thread(clarification, ai, message):
+                    await note.send(bot, owner_id, database)
+                    return
                 if await material_action(
                     bot, TaskSession(database, vault, bot.id, owner_id), message
                 ):
@@ -706,13 +716,15 @@ def create_dispatcher(
         ):
             return
         data = query.data
-        if data.startswith("sm:"):
+        if data.startswith(("sm:", "qc:")):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             ai = AI(
                 TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
             )
-            page = await asyncio.to_thread(summary_menu, ai, data)
+            page = await asyncio.to_thread(
+                quality_menu if data.startswith("qc:") else summary_menu, ai, data
+            )
             await page.send(bot, owner_id, database)
             return
         if data.startswith("ai:"):
@@ -1528,7 +1540,7 @@ async def run_bot(
                         pending
                         and update.callback_query
                         and (update.callback_query.data or "").startswith(
-                            ("n:structure:", "n:develop:")
+                            ("n:structure:", "n:develop:", "qc:accept:")
                         )
                     ):
                         # These buttons already identify a durable note version.
