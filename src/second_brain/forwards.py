@@ -28,6 +28,7 @@ from second_brain.forward_files import UNAVAILABLE, attachment, publish_files, r
 from second_brain.material_actions import action_button
 from second_brain.notes import button
 from second_brain.privacy import privacy_mode, shareable
+from second_brain.source_matches import find_match, forward_fingerprints, match_receipt
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.task_write import replace_document
 from second_brain.tasks import frontmatter
@@ -36,7 +37,7 @@ from second_brain.vault import read_document, task_markdown
 
 def register_forward(
     session: TaskSession, message: Message, zone: str, now: datetime
-) -> str | None:
+) -> str | Receipt | None:
     post = forwarded_post(message)
     key = MessageKey(session.bot_id, session.owner_id, message.message_id)
     reply = (
@@ -52,15 +53,16 @@ def register_forward(
         media = Jsonb(file) if (file := attachment(message)) else None
         # Serialize first deliveries and the one-shot private flag for this chat.
         privacy_mode(db, key.bot_id, key.chat_id)
-        if db.execute(
-            """SELECT 1 FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
+        delivered = db.execute(
+            """SELECT note_id FROM telegram_captures WHERE bot_id=%s AND chat_id=%s
             AND media_group_id IS NOT NULL AND note_id IN (
                 SELECT note_id FROM forward_parts WHERE message_id=%s
                 UNION ALL SELECT note_id FROM forward_additions WHERE message_id=%s
             )""",
             (*key, key.message_id),
-        ).fetchone():
-            return None
+        ).fetchone()
+        if delivered:
+            return match_receipt(db, session.vault, delivered[0])
         album = None
         if group:
             album = db.execute(
@@ -101,6 +103,8 @@ def register_forward(
             ).fetchone()
             assert row
             identifier, receipt, path, partial = row
+            if repeat and (match := match_receipt(db, session.vault, identifier)):
+                return match
             if not repeat:
                 db.execute(
                     """INSERT INTO article_jobs(note_id,url,scope,accepted,collect_until)
@@ -185,11 +189,12 @@ def publish_forward(
         return receipt
     if not content:
         first = posts[0][0]
-        fields = {
+        fields: dict[str, object] = {
             k: v
             for k, v in first.items()
             if k not in ("text", "markdown", "links") and v
         }
+        fields.update(forward_fingerprints(db, identifier))
         fields.update(
             id=str(identifier),
             type="forward",
@@ -241,6 +246,8 @@ def publish_forward(
                 (private, identifier),
             )
     try:
+        if match := find_match(db, vault, identifier):
+            return match
         raw = content.encode()
         properties, body_text = frontmatter(raw)
         target = Path(path)

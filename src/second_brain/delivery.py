@@ -106,6 +106,13 @@ def initialize(database: str) -> None:
             )
         """)
         db.execute("""
+            CREATE TABLE IF NOT EXISTS source_matches (
+                note_id uuid PRIMARY KEY REFERENCES article_jobs(note_id),
+                token uuid UNIQUE NOT NULL, candidates uuid[] NOT NULL,
+                target uuid, version text, state text NOT NULL DEFAULT 'pending'
+            )
+        """)
+        db.execute("""
             CREATE TABLE IF NOT EXISTS article_images (
                 note_id uuid REFERENCES article_jobs(note_id),
                 path text NOT NULL,

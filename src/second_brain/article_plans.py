@@ -36,6 +36,7 @@ from second_brain.notifications import heading
 from second_brain.preferences import read_preferences, reminder_preferences
 from second_brain.privacy import privacy_mode
 from second_brain.series import series_hint
+from second_brain.source_matches import match_receipt
 from second_brain.sources import FORMATS, METADATA_ONLY, identify
 from second_brain.task_batches import Planning, instructions
 from second_brain.task_planning import TaskTiming
@@ -378,7 +379,7 @@ def start_plan(
     payload: Capture,
     parts: ReviewInput | Links,
     now: datetime,
-) -> Plan | UUID | str:
+) -> Plan | UUID | str | Receipt:
     with psycopg.connect(database) as db:
         resume = register_capture(db, key, payload)
         identifier, stored, private = (
@@ -405,6 +406,8 @@ def start_plan(
             ).fetchone()
             if job:
                 assert isinstance(identifier, UUID)
+                if match := match_receipt(db, vault, identifier):
+                    return match
                 if (
                     job[0]
                     and not private
@@ -601,6 +604,8 @@ def choose_plan(
             if not previous:
                 return None
             if previous[0]:
+                if match := match_receipt(db, vault, previous[1]):
+                    return PlanStatus(match.text[:200])
                 if (
                     previous[3]
                     and not previous[2]

@@ -188,6 +188,8 @@ def publish_results(
     progress: Progress,
     path: Path | None,
     expected: bytes | None = None,
+    *,
+    source_id: UUID | None = None,
 ) -> None:
     db, vault, identifier = progress.db, progress.vault, progress.identifier
     row = db.execute(
@@ -198,7 +200,10 @@ def publish_results(
         return
     bot_id, owner_id, created, private, plan = row
     source = (
-        {"source_id": str(identifier), "source_link": source_link(vault, path)}
+        {
+            "source_id": str(source_id or identifier),
+            "source_link": source_link(vault, path),
+        }
         if path
         else {}
     )

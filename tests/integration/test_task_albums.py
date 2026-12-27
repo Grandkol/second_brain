@@ -62,12 +62,12 @@ def test_interleaved_albums_have_independent_durable_deadlines(tmp_path: Path) -
     start = app.now
     with patch.object(app.bot, "download", side_effect=photo) as telegram:
         app.feed(part(12, "first"))
-        app.feed(part(22, "second"))
+        app.feed(part(22, "second", "Утро. Небо"))
         app.now = start + timedelta(seconds=1)
         app.restart()
         app.feed(part(11, "first"))
         app.now = start + timedelta(seconds=2)
-        app.feed(part(21, "second"))
+        app.feed(part(21, "second", "Утро. Небо"))
         app.now = start + timedelta(milliseconds=3999)
         app.feed(part(12, "first"))
         app.restart()
@@ -82,7 +82,7 @@ def test_interleaved_albums_have_independent_durable_deadlines(tmp_path: Path) -
         app.now = start + timedelta(seconds=5)
         assert asyncio.run(process(app))
         app.restart()
-        app.feed(part(21, "second"))
+        app.feed(part(21, "second", "Утро. Небо"))
         assert not asyncio.run(process(app))
     for root in (vault, copytree(vault, tmp_path / "desktop")):
         files = list(root.rglob("*.md"))

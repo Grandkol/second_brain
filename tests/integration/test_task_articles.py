@@ -320,10 +320,10 @@ def test_portable_names_preserve_existing_files(tmp_path: Path) -> None:
     folder.mkdir(parents=True)
     (folder / "Тема.md").write_text("Первый")
     for number, title in enumerate(["Тема", "ТЕМА", "Тема:*?", "con"], 1):
-        app.message(HTTP, number)
+        app.message(f"{HTTP}?number={number}", number)
 
-        def reply(request: str, title: str = title) -> bytes:
-            return response(f"<article><h1>{title}</h1><p>Текст</p></article>")
+        def reply(request: str, title: str = title, number: int = number) -> bytes:
+            return response(f"<article><h1>{title}</h1><p>Текст {number}</p></article>")
 
         download(app, reply)
         assert "Статья сохранена" in app.messages[-1].text

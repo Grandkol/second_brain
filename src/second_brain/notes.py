@@ -14,6 +14,7 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
+from second_brain.article_access import allowed
 from second_brain.privacy import open_folder, open_sources, privacy_mode
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter
@@ -27,6 +28,7 @@ class Note(NamedTuple):
     body: str
     private: bool
     forwarded: bool = False
+    article: bool = False
 
     @property
     def version(self) -> str:
@@ -146,17 +148,37 @@ def read_note(
                 ):
                     private = True
             if (
-                forwarded
-                and private
+                (article or forwarded)
                 and not privacy_mode(db, session.bot_id, session.owner_id)[0]
+                and (
+                    private or not allowed(db, session.vault, identifier, bookmark=True)
+                )
             ):
                 raise ValueError("Private material requires private mode")
             if article and not forwarded:
                 body = f"{fields.get('url', '')}\n\n{body}"
-            found = Note(identifier, path, raw, body, bool(private), forwarded)
+            found = Note(
+                identifier,
+                path,
+                raw,
+                body,
+                bool(private),
+                forwarded,
+                article and not forwarded,
+            )
     if not found:
         raise ValueError("Missing note")
     return found
+
+
+def read_subject(db: Connection, session: TaskSession, identifier: UUID) -> Note:
+    article = (
+        db.execute(
+            "SELECT FROM article_jobs WHERE note_id=%s", (identifier,)
+        ).fetchone()
+        is not None
+    )
+    return read_note(db, session, identifier, article=article)
 
 
 def button(label: str, action: str, identifier: UUID) -> InlineKeyboardButton:
