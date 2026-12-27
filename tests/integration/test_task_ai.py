@@ -1,8 +1,8 @@
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from decimal import Decimal
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic, sleep
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,7 +15,7 @@ from tests.integration.ai_stub import completed
 from tests.integration.scenario import DB, Scenario
 from tests.test_capture import OWNER
 
-pytestmark = pytest.mark.usefixtures("database")
+pytestmark = pytest.mark.usefixtures("database", "offline_ai")
 
 PHRASE = "Просьба мне завтрраа вечирм позвонить, напомни за 15 минут"
 
@@ -100,13 +100,21 @@ def test_one_remaining_reservation_between_workers(tmp_path: Path) -> None:
     )
     ai = account(app)
     assert ai.ask(uuid4(), "time", {}, "JSON", lambda db: True).value
-    job = uuid4()
-    with ThreadPoolExecutor() as pool:
-        future = pool.submit(
-            ai.ask, job, "summary", {}, "JSON", lambda db: True, max_output=8
-        )
+    barrier = Barrier(2)
+
+    def compete(job: UUID) -> str:
+        barrier.wait(4)
+        return ai.ask(job, "summary", {}, "JSON", lambda db: True, max_output=8).status
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {uuid4(), uuid4()}
+        requests = {pool.submit(compete, job): job for job in jobs}
         try:
             assert started.wait(2)
+            done, pending = wait(requests, timeout=2, return_when=FIRST_COMPLETED)
+            (loser,), (winner,) = done, pending
+            assert loser.result() == "budget"
+            job = requests[winner]
             assert ai.cost(job) == (Decimal(0), Decimal("0.08"))
             assert "Остаток $0,02" in app.message("/budget").text
             app.restart()
@@ -124,8 +132,14 @@ def test_one_remaining_reservation_between_workers(tmp_path: Path) -> None:
             )
         finally:
             release.set()
-        assert future.result().value == {"ok": True}
+        assert winner.result() == "ready"
     assert "Остаток $0,07" in app.message("/budget").text
+    assert (
+        ai.ask(
+            requests[loser], "summary", {}, "JSON", lambda db: True, max_output=8
+        ).status
+        == "budget"
+    )
     assert ai.ask(job, "summary", {}, "JSON", lambda db: True, max_output=8).value
     assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).value
     assert "Остаток $0,00" in app.message("/budget").text
@@ -213,7 +227,7 @@ def test_late_retry_is_charged_but_local_choice_wins(tmp_path: Path) -> None:
 
 
 def test_unknown_payment_key_and_malformed_reply_are_distinct(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
     replies = iter(["timeout", "invalid", "key"])
 
@@ -222,7 +236,9 @@ def test_unknown_payment_key_and_malformed_reply_are_distinct(
     ) -> tuple[int, dict[str, Any]]:
         match next(replies):
             case "timeout":
-                raise TimeoutError("synthetic-secret-marker")
+                raise TimeoutError(
+                    f"{headers['Authorization']} {body['input']} /tmp/closed-marker/TitleMarker.md"
+                )
             case "invalid":
                 return completed(
                     {
@@ -238,7 +254,9 @@ def test_unknown_payment_key_and_malformed_reply_are_distinct(
     app = Scenario(
         tmp_path,
         provider=Provider(
-            (Model("quick", "Fast", fixed=Decimal("0.04")),), transport=exchange
+            (Model("quick", "Fast", fixed=Decimal("0.04")),),
+            transport=exchange,
+            key="synthetic-key-marker",
         ),
     )
     assert "сверк" in app.message(PHRASE, 1).text
@@ -256,12 +274,20 @@ def test_unknown_payment_key_and_malformed_reply_are_distinct(
     app.click(app.message("/ai"), "Отключить AI")
     app.click(app.messages[-1], "Включить AI")
     assert account(app).enabled()
-    public = caplog.text + "".join(message.text for message in app.messages)
-    assert (
-        "synthetic-secret-marker" not in public
-        and "synthetic-response-marker" not in public
-        and PHRASE not in caplog.text
-    )
+    app.click(app.message("/ai", 10), "Модели")
+    app.click(app.messages[-1], "Сравнить на примерах")
+    captured = capsys.readouterr()
+    logs = caplog.text + captured.out + captured.err
+    public = logs + "".join(message.text for message in app.messages)
+    for marker in (
+        "synthetic-secret-marker",
+        "synthetic-response-marker",
+        "synthetic-key-marker",
+        "closed-marker",
+        "TitleMarker.md",
+    ):
+        assert marker not in public
+    assert PHRASE not in logs + budget + app.messages[-1].text
 
 
 def test_month_close_forecast_and_reconciliation(tmp_path: Path) -> None:
@@ -372,11 +398,14 @@ def test_budget_boundaries_with_held_funds_and_no_duplicate_alerts(
     tmp_path: Path,
 ) -> None:
     calls = []
+    reject = False
 
     def exchange(
         url: str, headers: dict[str, str], body: dict[str, Any], timeout: float
     ) -> tuple[int, dict[str, Any]]:
         calls.append(body["model"])
+        if reject:
+            return 429, {"error": {"code": "rate_limit_exceeded"}}
         if body["model"] == "medium":
             raise TimeoutError
         return completed({"good": False})
@@ -420,7 +449,9 @@ def test_budget_boundaries_with_held_funds_and_no_duplicate_alerts(
         == "invalid"
     )
     assert calls == ["medium", "medium", "small"]
-    reserve(149)
+    reserve(1)
+    assert "Остаток $2,99" in app.message("/budget").text
+    reserve(148)
     assert not ai.paused()
     assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True, background=True).value
     assert ai.paused()
@@ -429,11 +460,31 @@ def test_budget_boundaries_with_held_funds_and_no_duplicate_alerts(
         ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True, background=True).status
         == "paused"
     )
-    reserve(149)
+    reject = True
+    before = len(calls)
+    assert not ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).value
+    assert len(calls) == before + 1
+    reject = False
+    reserve(1)
+    app.restart()
+    budget = app.message("/budget").text
+    assert "Остаток $1,49" in budget and "90%" not in budget
+    assert ai.paused()
+    reserve(148)
+    assert "Остаток $0,01" in app.message("/budget").text
     assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).value
     assert "100%" in app.message("/budget").text
     assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).status == "budget"
-    assert "Остаток $0,00" in app.message("/budget 14", 7).text
+    app.restart()
+    budget = app.message("/budget").text
+    assert "Остаток $0,00" in budget and "100%" not in budget
+    assert "Заметка сохранена" in app.message("/note Локальная запись", 3).text
+    app.message("/task Завтра в 15:00 позвонить", 4)
+    (alarm,) = app.tick("2026-10-06T12:00Z")
+    assert "позвонить" in alarm.text
+    assert not app.tick("2026-10-06T12:01Z")
+    assert "Остаток $0,00" in app.message("/budget 14,99", 7).text
+    assert ai.ask(uuid4(), "verify", {}, "JSON", lambda db: True).status == "budget"
     assert "Остаток $5,00" in app.message("/budget 20", 8).text
     assert not ai.paused()
 

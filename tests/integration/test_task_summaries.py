@@ -19,7 +19,7 @@ from tests.integration.scenario import DB, Scenario, visible
 from tests.integration.test_task_article_plans import COMMENT, linked_plan, read
 from tests.test_capture import OWNER
 
-pytestmark = pytest.mark.usefixtures("database")
+pytestmark = pytest.mark.usefixtures("database", "offline_ai")
 
 FACT = "Обработка 40 документов заняла 12 секунд."
 LIMIT = "Нет данных о больших коллекциях."

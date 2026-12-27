@@ -2,11 +2,16 @@ import asyncio
 import socket
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from unittest.mock import patch
 
 from second_brain.articles import process_article
 from tests.integration.scenario import DB, Scenario
 from tests.test_capture import OWNER
+
+site_address: ContextVar[tuple[str, int] | None] = ContextVar(
+    "site_address", default=None
+)
 
 
 def response(body: str | bytes = "", *, status: int = 200, headers: str = "") -> bytes:
@@ -39,7 +44,12 @@ async def site(
 
     async def redirect(sock: socket.socket, addr: tuple[str, int]) -> None:
         assert addr == (ip, 80)
-        await connect(sock, server.sockets[0].getsockname())
+        local = server.sockets[0].getsockname()
+        token = site_address.set(local)
+        try:
+            await connect(sock, local)
+        finally:
+            site_address.reset(token)
 
     async with server:
         with (

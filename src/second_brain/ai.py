@@ -26,6 +26,7 @@ __all__ = [
     "AI",
     "KINDS",
     "STATES",
+    "BudgetWarning",
     "Model",
     "Provider",
     "Result",
@@ -170,6 +171,11 @@ def dollars(amount: Decimal, *, exact: bool = False) -> str:
     if exact and amount != round(amount, 2):
         return f"${amount:f}".rstrip("0").replace(".", ",")
     return f"${amount:.2f}".replace(".", ",")
+
+
+class BudgetWarning(NamedTuple):
+    text: str
+    retry: Callable[[], None]
 
 
 @dataclass(frozen=True)
@@ -348,7 +354,7 @@ class AI:
                 (level, *self.owner, day.replace(day=1)),
             )
 
-    def warning(self) -> str:
+    def warning(self) -> BudgetWarning | None:
         with psycopg.connect(self.session.database) as db:
             state = self.lock(db)
             day = self.today(db)
@@ -357,22 +363,43 @@ class AI:
             )
             return self._warning(db, day)
 
-    def _warning(self, db: Connection, day: date) -> str:
+    def _warning(self, db: Connection, day: date) -> BudgetWarning | None:
+        key = (*self.owner, day.replace(day=1))
         row = db.execute(
-            """UPDATE ai_months SET warned=peak WHERE bot_id=%s AND owner_id=%s AND test=%s AND period=%s
-            AND warned<peak RETURNING peak""",
-            (*self.owner, day.replace(day=1)),
+            """SELECT warned,peak FROM ai_months WHERE bot_id=%s AND owner_id=%s AND test=%s
+            AND period=%s AND warned<peak FOR UPDATE""",
+            key,
         ).fetchone()
         if not row:
-            return ""
+            return None
+        previous, peak = row
+        db.execute(
+            """UPDATE ai_months SET warned=peak WHERE bot_id=%s AND owner_id=%s AND test=%s
+            AND period=%s""",
+            key,
+        )
+
+        def retry() -> None:
+            # Release only this claim, never a newer threshold. An unknown
+            # delivery outcome stays claimed to avoid duplicate warnings.
+            with psycopg.connect(self.session.database) as conn:
+                conn.execute(
+                    """UPDATE ai_months SET warned=%s WHERE bot_id=%s AND owner_id=%s AND test=%s
+                    AND period=%s AND warned=%s""",
+                    (previous, *key, peak),
+                )
+
         action = {
             80: "Автоповышение отключено",
             90: "Платный фон и автоповторы остановлены",
             100: "Новые платные операции остановлены",
         }
-        return f"Лимит AI достиг {row[0]}% с учётом резервов. {action[row[0]]}. Подробности в /budget."
+        return BudgetWarning(
+            f"Лимит AI достиг {peak}% с учётом резервов. {action[peak]}. Подробности в /budget.",
+            retry,
+        )
 
-    def budget(self, period: date | None = None) -> str:
+    def budget(self, period: date | None = None) -> tuple[str, BudgetWarning | None]:
         with psycopg.connect(self.session.database) as db:
             state = self.lock(db)
             today = self.today(db)
@@ -382,11 +409,12 @@ class AI:
                 (*self.owner, period),
             ).fetchone()
             if not month:
-                return "Период не найден."
+                return "Период не найден.", None
             limit, zone = month
             paid, reserved = self.totals(db, period)
             self._record_level(db, period, paid + reserved, limit)
-            alert = self._warning(db, period)
+            warning = self._warning(db, period)
+            alert = warning.text if warning else ""
             rows = db.execute(
                 """SELECT day,model,kind,sum(actual) FROM ai_attempts
                 JOIN ai_jobs USING(bot_id,owner_id,test,job)
@@ -418,7 +446,7 @@ class AI:
                 f"Резерв {dollars(reserved)} · Остаток {dollars(max(Decimal(0), limit - paid - reserved))}",
                 *details,
             ]
-        )
+        ), warning
 
     def enqueue(
         self,

@@ -14,7 +14,13 @@ import psycopg
 from aiogram import Bot, Dispatcher, loggers
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ContentType
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+)
 from aiogram.types import (
     CallbackQuery,
     ForceReply,
@@ -24,7 +30,7 @@ from aiogram.types import (
     Update,
 )
 
-from second_brain.ai import AI, Provider
+from second_brain.ai import AI, BudgetWarning, Provider
 from second_brain.ai_menu import ai_menu
 from second_brain.ai_provider import configured_provider
 from second_brain.article_documents import Receipt, pending_standalone, standalone
@@ -275,11 +281,14 @@ def create_dispatcher(
             ai = AI(
                 TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
             )
-            page = await asyncio.to_thread(
+            ai_page = await asyncio.to_thread(
                 ai_menu, ai, text.strip(), message.message_id
             )
             await send_pages(
-                bot, page.text, page.markup.inline_keyboard if page.markup else None
+                bot,
+                ai_page.text,
+                ai_page.markup.inline_keyboard if ai_page.markup else None,
+                warning=ai_page.warning,
             )
             return
         if database and text.rstrip() in (
@@ -733,9 +742,12 @@ def create_dispatcher(
             ai = AI(
                 TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
             )
-            page = await asyncio.to_thread(ai_menu, ai, data, message.message_id)
+            ai_page = await asyncio.to_thread(ai_menu, ai, data, message.message_id)
             await send_pages(
-                bot, page.text, page.markup.inline_keyboard if page.markup else None
+                bot,
+                ai_page.text,
+                ai_page.markup.inline_keyboard if ai_page.markup else None,
+                warning=ai_page.warning,
             )
             return
         if re.fullmatch(r"ver:[0-9a-f]{32}:[a-z0-9-]{1,26}", data):
@@ -1137,18 +1149,19 @@ def create_dispatcher(
         rows: list[list[InlineKeyboardButton]] | None = None,
         *,
         question: Question | None = None,
+        warning: BudgetWarning | None = None,
     ) -> None:
         ids: list[int] = []
 
         async def send(
             part: str, buttons: list[list[InlineKeyboardButton]] | None = None
         ) -> None:
-            sent = await bot.send_message(
+            sent = await send_part(
+                bot,
                 owner_id,
                 part,
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-                if buttons
-                else None,
+                InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None,
+                warning if not ids else None,
             )
             ids.append(sent.message_id)
 
@@ -1414,6 +1427,21 @@ def _safe_diagnostic(record: logging.LogRecord) -> bool:
     return True
 
 
+async def send_part(
+    bot: Bot,
+    owner_id: int,
+    text: str,
+    markup: InlineKeyboardMarkup | None,
+    warning: BudgetWarning | None,
+) -> Message:
+    try:
+        return await bot.send_message(owner_id, text, reply_markup=markup)
+    except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter):
+        if warning:
+            await asyncio.to_thread(warning.retry)
+        raise
+
+
 async def run_bot(
     bot: Bot,
     owner_id: int,
@@ -1467,7 +1495,7 @@ async def run_bot(
                         AI(session, provider, clock).warning
                     )
                     if warning:
-                        await bot.send_message(owner_id, warning)
+                        await send_part(bot, owner_id, warning.text, None, warning)
             await asyncio.sleep(1)
 
     async def summaries() -> None:

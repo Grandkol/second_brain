@@ -150,17 +150,39 @@ def reply_sources(
     include_private: bool = False,
 ) -> set[UUID] | None:
     sources: set[UUID] = set()
-    seen: set[UUID] = set()
-    while reply_to is not None:
+    # Several parts of an album can refer to the same parent. Only a
+    # reference back to an ancestor on the current path is a cycle.
+    visiting: set[int] = set()
+    checked: set[int] = set()
+    pending = [(reply_to, False)] if reply_to is not None else []
+    while pending:
+        message, finished = pending.pop()
+        if finished:
+            visiting.remove(message)
+            checked.add(message)
+            continue
+        if message in checked:
+            continue
+        if message in visiting:
+            return None
+        visiting.add(message)
+        pending.append((message, True))
         row = db.execute(
-            """SELECT note_id,source_id,reply_to,article_plan,batch IS NOT NULL,plan
+            """SELECT note_id,source_id,reply_to,article_plan,batch IS NOT NULL,plan,media_group_id
             FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s
               AND pending_text IS NULL AND (NOT private OR %s)""",
-            (bot_id, owner_id, reply_to, include_private),
+            (bot_id, owner_id, message, include_private),
         ).fetchone()
-        if not row or row[0] in seen or not isinstance(row[0], UUID):
+        if not row or not isinstance(row[0], UUID):
             return None
-        seen.add(row[0])
+        if row[6]:
+            pending.extend(
+                (int(str(parent)), False)
+                for (parent,) in db.execute(
+                    "SELECT DISTINCT reply_to FROM forward_parts WHERE note_id=%s AND reply_to IS NOT NULL",
+                    (row[0],),
+                )
+            )
         if row[4]:
             # The batch UUID has no corresponding Markdown file.
             batch = row[5]
@@ -186,7 +208,8 @@ def reply_sources(
                     sources.add(UUID(str(plan["task_id"])))
             except (KeyError, ValueError):
                 return None
-        reply_to = int(str(row[2])) if row[2] is not None else None
+        if row[2] is not None:
+            pending.append((int(str(row[2])), False))
     return sources
 
 
