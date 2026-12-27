@@ -13,16 +13,16 @@ from second_brain.delivery import MessageKey
 from second_brain.notifications import heading
 
 
-def _claim(database: str, key: MessageKey) -> tuple[UUID, bool, bool] | None:
+def _claim(database: str, key: MessageKey) -> tuple[UUID, bool, bool, bool] | None:
     with psycopg.connect(database) as db:
         row = db.execute(
             """UPDATE telegram_captures SET progress_id=0
                WHERE bot_id=%s AND chat_id=%s AND message_id=%s AND NOT answered
                AND progress_id IS NULL AND cardinality(prompt_ids)=0
-               RETURNING note_id,private,analyzing OR pending_text=''""",
+               RETURNING note_id,private,analyzing OR pending_text='', batch IS NOT NULL AND plan ? 'ids'""",
             key,
         ).fetchone()
-        return (row[0], row[1], row[2]) if row else None
+        return (row[0], row[1], row[2], row[3]) if row else None
 
 
 def _remember(database: str, key: MessageKey, card: int) -> None:
@@ -40,14 +40,17 @@ async def status(
     row = await asyncio.to_thread(_claim, database, key)
     if not row:
         return
-    identifier, private, can_cancel = row
+    identifier, private, can_cancel, batch = row
     markup = None
-    if can_cancel:
+    if can_cancel or batch:
         markup = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text="Отменить", callback_data=f"stop:{identifier.hex}"
+                        text="Отменить всё" if batch else "Отменить",
+                        callback_data=f"undo:{identifier.hex}"
+                        if batch
+                        else f"stop:{identifier.hex}",
                     )
                 ]
             ]
