@@ -17,6 +17,7 @@ class TaskTiming:
     now: datetime
     next_week: bool
     clock: PersonalClock
+    missed_policy: str | None = None
 
     def when(self, phrase: str) -> dict[str, object]:
         return parse_schedule(
@@ -45,6 +46,8 @@ class TaskTiming:
             and has_deadline(main)
         ):
             properties["due_kind"] = "deadline"
+        if self.missed_policy and "series_id" in properties:
+            properties.setdefault("missed_policy", self.missed_policy)
         return properties
 
     def apply_reminders(

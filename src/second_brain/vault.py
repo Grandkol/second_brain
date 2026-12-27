@@ -64,7 +64,7 @@ def save_document(
     kind: DocumentKind = "note",
     resume: bool = False,
     properties: dict[str, object] | None = None,
-) -> str:
+) -> tuple[str, bytes]:
     created = date.astimezone(UTC)
     note_id = note_id or uuid4()
     name = f"{created:%Y%m%d-%H%M%S}-{note_id}.md"
@@ -96,9 +96,12 @@ def save_document(
         )
     try:
         _write(vault, name, note_id, content, resume)
+        raw = content.encode()
+        if read_document(vault, Path("Inbox") / name) != raw:
+            raise AmbiguousNote(note_id)
     except OSError as error:
         raise WriteFailure(error) from error
-    return name
+    return name, raw
 
 
 def _write(vault: Path, name: str, note_id: UUID, content: str, resume: bool) -> None:

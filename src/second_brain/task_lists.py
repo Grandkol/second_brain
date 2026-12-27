@@ -10,7 +10,7 @@ import psycopg
 
 from second_brain import task_files
 from second_brain.calendar_series import CALENDAR
-from second_brain.occurrences import occurrences
+from second_brain.occurrences import occurrence_key, occurrences
 from second_brain.series import paused
 from second_brain.summary_pages import Entry
 from second_brain.tasks import Task, task_title
@@ -30,8 +30,8 @@ OPEN = re.compile(r"/open_[a-z2-7]{26}")
 def open_command(task: Task) -> str:
     # A Telegram command is limited to 32 lowercase letters, digits and underscores.
     key = task.id.bytes
-    if task.occurrence:
-        key = sha256(key + task.occurrence.encode()).digest()[:16]
+    if occurrence := occurrence_key(task):
+        key = sha256(key + occurrence.encode()).digest()[:16]
     return "/open_" + b32encode(key).decode().lower().rstrip("=")
 
 

@@ -412,7 +412,7 @@ def publish(
             body = entry.text
             if entry.kind == "note" and progress.audio_link:
                 body += "\n\n!" + progress.audio_link
-            name = save_document(
+            name, _ = save_document(
                 vault,
                 created,
                 body,

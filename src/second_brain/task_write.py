@@ -62,11 +62,18 @@ def patch_header(document: bytes, changes: dict[str, object]) -> bytes:
     return raw
 
 
-def exchange(directory: int, left: str, right: str) -> None:
-    # Linux renameat2(RENAME_EXCHANGE) leaves the displaced inode accessible.
+def atomic_rename(
+    directory: int, left: str, right: str, *, exchange: bool = False
+) -> None:
+    # Linux RENAME_EXCHANGE (2) retains the displaced inode. RENAME_NOREPLACE
+    # (1) leaves an occupied staging name untouched.
     libc = ctypes.CDLL(None, use_errno=True)
     if not hasattr(libc, "renameat2") or libc.renameat2(
-        directory, os.fsencode(left), directory, os.fsencode(right), 2
+        directory,
+        os.fsencode(left),
+        directory,
+        os.fsencode(right),
+        2 if exchange else 1,
     ):
         raise OSError(ctypes.get_errno(), "Atomic exchange unavailable")
 
@@ -119,7 +126,7 @@ def replace_document(
                         or read_document(vault, path) != expected
                     ):
                         raise OSError("Document changed")
-                exchange(directory, temporary, name)
+                atomic_rename(directory, temporary, name, exchange=True)
             except BaseException:
                 os.unlink(temporary, dir_fd=directory)
                 raise
@@ -127,7 +134,7 @@ def replace_document(
                 # If yet another editor won, retain its version and the displaced
                 # document. Never unlink the unknown contents of either path.
                 if matches(directory, name, updated, fd):
-                    exchange(directory, temporary, name)
+                    atomic_rename(directory, temporary, name, exchange=True)
                     if matches(directory, temporary, updated, fd):
                         os.unlink(temporary, dir_fd=directory)
                 os.fsync(directory)
