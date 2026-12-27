@@ -124,7 +124,11 @@ def publish_forward(
         return receipt
     if not content:
         first = posts[0][0]
-        fields = {k: v for k, v in first.items() if k not in ("text", "markdown") and v}
+        fields = {
+            k: v
+            for k, v in first.items()
+            if k not in ("text", "markdown", "links") and v
+        }
         fields.update(
             id=str(identifier),
             type="forward",
@@ -285,6 +289,11 @@ def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup |
                 action_button("Связать с проектом", "projects0", identifier),
             ]
         )
+        if db.execute(
+            "SELECT 1 FROM forward_parts WHERE note_id=%s AND post->>'links'<>'' LIMIT 1",
+            (identifier,),
+        ).fetchone():
+            rows.append([action_button("Выбрать ссылки", "links", identifier)])
     if row[0]:
         actions = (
             [("add", "Добавить вложения"), ("no", "Отмена")]

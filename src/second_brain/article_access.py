@@ -91,7 +91,7 @@ def grant(
     """Bind the explicit download choice to a known source and current restrictions."""
     row = db.execute(
         """SELECT url,enabled,last_command,chat_id,telegram_captures.bot_id,reply_to
-        FROM article_jobs JOIN telegram_captures USING(note_id)
+        FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
         JOIN capture_privacy ON capture_privacy.bot_id=telegram_captures.bot_id AND owner_id=chat_id
         WHERE note_id=%s""",
         (identifier,),
@@ -130,3 +130,15 @@ def grant(
         OverflowError,
     ):
         return None
+
+
+def collection_access(db: Connection, vault: Path, parent: UUID) -> bool:
+    row = db.execute(
+        "SELECT private,article_plan->>'access' FROM telegram_captures WHERE note_id=%s",
+        (parent,),
+    ).fetchone()
+    if not row:
+        return False
+    return (row[0] or allowed(db, vault, parent)) and row[1] == str(
+        grant(db, vault, parent) or ""
+    )

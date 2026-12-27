@@ -29,6 +29,7 @@ from second_brain.article_paths import ARTICLES, IMAGES
 from second_brain.article_retry import changed, controls, preserve
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forwards import forward_controls, process_forward, visible_receipt
+from second_brain.link_collections import result as collection_result
 from second_brain.sources import extract_source, request_url
 from second_brain.task_versions import Connection
 from second_brain.task_write import replace_document
@@ -101,6 +102,7 @@ class Job(NamedTuple):
     grant_token: UUID | None
     verified: list[str]
     source_kind: str = "article"
+    collection_id: UUID | None = None
 
 
 def pending_acceptance(database: str, bot_id: int, owner_id: int) -> list[UUID]:
@@ -132,7 +134,7 @@ def claim(db: Connection, bot_id: int, owner_id: int, now: datetime) -> Job | No
     with db.cursor(row_factory=psycopg.rows.class_row(Job)) as cursor:
         return cursor.execute(
             """SELECT note_id AS identifier,url,created,started,path,content,receipt,previous,scope,grant_token,verified,
-            COALESCE(article_plan->>'source_kind','article') AS source_kind
+            COALESCE(article_plan->>'source_kind','article') AS source_kind,collection_id
             FROM article_jobs JOIN telegram_captures USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND accepted AND NOT notified
             AND (notify_after IS NULL OR notify_after <= %s) ORDER BY message_id LIMIT 1""",
@@ -177,22 +179,30 @@ async def process_article(
                     redirects[-1] if redirects else job.url,
                 )
             receipt = await asyncio.to_thread(publish, db, vault, job, clock())
-        markup = await asyncio.to_thread(
-            forward_controls if job.scope == "forward" else controls, db, job.identifier
-        )
-        if job.scope == "forward":
-            receipt = await asyncio.to_thread(
-                visible_receipt, db, vault, job.identifier, receipt
+        if job.collection_id and not job.previous:
+            result = await asyncio.to_thread(
+                collection_result, db, vault, job.collection_id, job.identifier, clock()
             )
-        result = (
-            Receipt(receipt, markup)
-            if job.previous
-            else await asyncio.to_thread(
-                confirmation, db, vault, job.identifier, receipt, clock(), markup
+        else:
+            markup = await asyncio.to_thread(
+                forward_controls if job.scope == "forward" else controls,
+                db,
+                job.identifier,
             )
-        )
+            if job.scope == "forward":
+                receipt = await asyncio.to_thread(
+                    visible_receipt, db, vault, job.identifier, receipt
+                )
+            result = (
+                Receipt(receipt, markup)
+                if job.previous
+                else await asyncio.to_thread(
+                    confirmation, db, vault, job.identifier, receipt, clock(), markup
+                )
+            )
         try:
-            await result.send(bot, owner_id, database)
+            if result:
+                await result.send(bot, owner_id, database)
         except (TelegramAPIError, OSError) as exc:
             await asyncio.to_thread(
                 db.execute,

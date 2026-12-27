@@ -140,6 +140,12 @@ def initialize(database: str) -> None:
                 prompt_id bigint, separate boolean, done boolean NOT NULL DEFAULT false
             )
         """)
+        # Reserve the bottom of the bigint range. Telegram message IDs are positive,
+        # and -1 is already used for an unknown reply source.
+        db.execute("""CREATE SEQUENCE IF NOT EXISTS collection_messages
+            MINVALUE -9223372036854775808 MAXVALUE -4611686018427387905 START -9223372036854775808""")
+        db.execute("""ALTER TABLE telegram_captures ADD COLUMN IF NOT EXISTS collection_id uuid
+                    REFERENCES telegram_captures(note_id)""")
         # A previous dispatcher's private choice never authorizes fresh requests.
         db.execute(
             "UPDATE article_jobs SET grant_token=NULL WHERE grant_token IS NOT NULL AND NOT started"
