@@ -26,7 +26,7 @@ from second_brain.bulk import assign, grouped
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.forward_content import forwarded_post
 from second_brain.forward_files import attachment, publish_files, receive
-from second_brain.material_actions import action_button
+from second_brain.material_actions import forward_actions
 from second_brain.notes import button
 from second_brain.privacy import privacy_mode, shareable
 from second_brain.source_matches import (
@@ -395,17 +395,7 @@ def forward_controls(db: Connection, identifier: UUID) -> InlineKeyboardMarkup |
                 button("Напомнить", "remind", identifier),
             ]
         )
-        rows.append(
-            [
-                action_button("Добавить мысль", "thought", identifier),
-                action_button("Связать с проектом", "projects0", identifier),
-            ]
-        )
-        if db.execute(
-            "SELECT 1 FROM forward_parts WHERE note_id=%s AND post->>'links'<>'' LIMIT 1",
-            (identifier,),
-        ).fetchone():
-            rows.append([action_button("Выбрать ссылки", "links", identifier)])
+        rows.extend(forward_actions(db, identifier))
     if row[0]:
         actions = [("retry", "Повторить вложения")]
         for action, label in actions:

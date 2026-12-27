@@ -16,6 +16,7 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
+from second_brain.material_actions import forward_actions
 from second_brain.note_reminders import (
     answer_time,
     initialize_reminders,
@@ -65,6 +66,8 @@ def navigate(session: TaskSession, data: str, now: datetime, zone: str) -> View:
             if action == "edit"
             else read_subject(db, session, identifier)
         )
+        if action.startswith("open"):
+            return page(db, note, int(action[4:] or 0), article=note.article)
     if action == "edit":
         if not note.editable:
             return View(note.lock + OBSIDIAN)
@@ -81,7 +84,7 @@ def navigate(session: TaskSession, data: str, now: datetime, zone: str) -> View:
                 inline_keyboard=[[button("Назад", f"open{index}", identifier)]]
             ),
         )
-    return page(note, index, article=note.article)
+    return View(STALE)
 
 
 def source_view(db: Connection, session: TaskSession, token: UUID, index: int) -> View:
@@ -116,7 +119,7 @@ def source_view(db: Connection, session: TaskSession, token: UUID, index: int) -
             "Источник недоступен или задача изменилась. Проверьте файл в Obsidian.",
             InlineKeyboardMarkup(inline_keyboard=[[back_to_task(token)]]),
         )
-    return page(note, index, token, article and not note.forwarded)
+    return page(db, note, index, token, article and not note.forwarded)
 
 
 def back_to_task(token: UUID) -> InlineKeyboardButton:
@@ -124,7 +127,11 @@ def back_to_task(token: UUID) -> InlineKeyboardButton:
 
 
 def page(
-    note: Note, index: int, task_token: UUID | None = None, article: bool = False
+    db: Connection,
+    note: Note,
+    index: int,
+    task_token: UUID | None = None,
+    article: bool = False,
 ) -> View:
     identifier = note.identifier
     action = "read" if task_token else "open"
@@ -155,6 +162,8 @@ def page(
             else buttons(identifier, history="История версий")
         )
         rows.extend(versions.inline_keyboard)
+    if note.forwarded:
+        rows.extend(forward_actions(db, identifier))
     if not article:
         rows.append([button("🔔 Напомнить", "remind", identifier)])
     if task_token:

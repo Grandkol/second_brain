@@ -1,15 +1,20 @@
 import asyncio
 from datetime import timedelta
 from pathlib import Path
+from shutil import copytree
 from unittest.mock import patch
 
 import pytest
 from aiogram.methods import SendMessage
 from aiogram.types import User
 
-from tests.integration.article_site import process
+from tests.integration.article_site import download, process, response
 from tests.integration.scenario import Scenario, visible
+from tests.integration.test_task_albums import part, photo
+from tests.integration.test_task_article_plans import read
 from tests.integration.test_task_forwards import HIDDEN
+from tests.integration.test_task_privacy import Recognizer
+from tests.integration.test_task_sources import REPO
 from tests.test_capture import OWNER, incoming
 
 pytestmark = pytest.mark.usefixtures("database")
@@ -152,11 +157,12 @@ def test_three_forwards_offer_without_switching_or_retroactive_count(
 
 
 def test_post_album_repository_and_video_report(tmp_path: Path) -> None:
-    from tests.integration.article_site import download, response
-    from tests.integration.test_task_albums import part, photo
-    from tests.integration.test_task_sources import REPO
 
-    app = Scenario(tmp_path)
+    server = tmp_path / "server"
+    server.mkdir()
+    fast = Recognizer()
+    app = Scenario(server, fast=fast)
+    app.sent = app.now = app.now.replace(hour=18, minute=0)
     app.click(app.message(REPO, 1), "Сохранить репозиторий")
     download(
         app,
@@ -165,7 +171,6 @@ def test_post_album_repository_and_video_report(tmp_path: Path) -> None:
         ),
     )
     video = "http://www.youtube.com/watch?v=Qr4mnop3456"
-    plan = app.message(REPO + "\n" + video, 2)
     app.click(menu(app), "Начать сбор")
     active = app.messages[-1]
     app.feed(incoming(text="Пост", forward_origin=HIDDEN, message_id=3))
@@ -174,11 +179,14 @@ def test_post_album_repository_and_video_report(tmp_path: Path) -> None:
             app.feed(part(i, "album"))
         app.now += timedelta(seconds=3)
         assert asyncio.run(process(app)) and asyncio.run(process(app))
+    assert app.messages[-1] is active
+    plan = app.message(REPO + "\n" + video, 7)
+    assert REPO in plan.text and video in plan.text
     app.click(plan, "Сохранить выбранные")
     app.click(plan, "Сохранить выбранные")
     app.restart()
-    assert app.messages[-1] is active
-    assert asyncio.run(process(app))
+    with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=AssertionError):
+        assert asyncio.run(process(app))
     question = app.messages[-1]
     assert "Открыть материал" in visible(question)
     app.click(question, "Открыть материал")
@@ -191,6 +199,7 @@ def test_post_album_repository_and_video_report(tmp_path: Path) -> None:
         ),
     )
     assert app.messages[-1] is opened
+    app.now = app.now.replace(minute=3, second=0)
     app.click(active, "Завершить сбор")
     report = app.messages[-1]
     assert "Сбор завершён · 4 материала" in report.text
@@ -205,15 +214,51 @@ def test_post_album_repository_and_video_report(tmp_path: Path) -> None:
     for i, marker in enumerate(("Пост", "Небо", "Guide", "Guide to stars"), 1):
         app.click(details, f"{i}. Открыть материал")
         assert marker in app.messages[-1].text
-    app.feed(part(8, "album"))
+    app.click(active, "Завершить сбор")
     app.restart()
+    desktop = copytree(server, tmp_path / "desktop")
+    materials = list((desktop / "02 Материалы").rglob("*.md"))
+    assert len(materials) == 4
+    (album,) = [p for p in materials if "Небо" in p.read_text()]
+    assert str(read(album)["body"]).count("Небо") == 3
+    assert len(list(desktop.rglob("*.png"))) == 3
+    assert any("Только описание и метаданные" in p.read_text() for p in materials)
+
+    late = part(8, "album", "После отчёта")
+    app.feed(late)
+    app.click(app.messages[-1], "Сравнить дополнение")
+    with patch.object(app.bot, "download", side_effect=photo):
+        assert asyncio.run(process(app))
+    review = app.messages[-1]
+    app.click(review, "Добавить к альбому")
+    app.restart()
+    app.feed(late)
+    app.click(review, "Добавить к альбому")
+    assert not asyncio.run(process(app))
+    assert "После отчёта" not in album.read_text()
+    copytree(server, desktop, dirs_exist_ok=True)
+    assert read(album)["version"] == 2 and album.read_text().count("После отчёта") == 1
+    (archive,) = (desktop / "09 Архив").rglob("v1.md")
+    assert read(archive)["source_id"] == read(album)["id"]
+    assert "После отчёта" not in archive.read_text()
+    app.click(menu(app), "Отчёты")
+    assert "18:03 · 4 материала" in app.messages[-1].text
+    assert "Сохранено — 3 · Совпадений — 1" in app.messages[-1].text
+    app.click(report, "Открыть материалы")
+    app.click(app.messages[-1], "2. Открыть материал")
+    assert "После отчёта" in app.messages[-1].text
+    app.click(app.messages[-1], "История версий")
+    app.click(app.messages[-1], "Версия 1")
+    assert (
+        "Небо" in app.messages[-1].text and "После отчёта" not in app.messages[-1].text
+    )
+    assert not fast.calls
     assert sum("Сбор завершён" in m.text for m in app.messages) == 1
 
 
 def test_slow_page_warnings_and_decision_after_report(tmp_path: Path) -> None:
     from tests.disk import fail_directory_sync
-    from tests.integration.article_site import download, response, site
-    from tests.integration.test_task_albums import part
+    from tests.integration.article_site import site
     from tests.integration.test_task_article_images import HTTP
 
     app = Scenario(tmp_path)
@@ -368,7 +413,6 @@ def test_report_delivery_is_recovered_only_by_explicit_request(
 
 def test_replayed_controls_and_single_plan_disk_failure(tmp_path: Path) -> None:
     from tests.disk import fail_directory_sync
-    from tests.integration.article_site import download
     from tests.integration.test_task_article_images import illustrated
     from tests.integration.test_task_article_recovery import MESSAGE
 
@@ -427,3 +471,114 @@ def test_daily_clock_follows_timezone_and_concurrent_ticks(tmp_path: Path) -> No
     app.restart()
     assert sum("Итог дня · 1 материал" in m.text for m in app.messages) == 1
     assert "Материалов — 1" in menu(app).text
+
+
+def test_report_post_keeps_projects_thought_and_reading_reminder(
+    tmp_path: Path,
+) -> None:
+    from uuid import uuid4
+
+    server = tmp_path / "server"
+    projects = server / "03 Проекты"
+    projects.mkdir(parents=True)
+    links = {"Сад": str(uuid4()), "Лес": str(uuid4())}
+    for name, key in links.items():
+        (projects / f"{name}.md").write_text(f"---\nid: {key}\n---\n# {name}")
+
+    fast = Recognizer()
+    app = Scenario(server, fast=fast)
+    app.click(menu(app), "Начать сбор")
+    active = app.messages[-1]
+    post = "Белый гриб https://example.test/forest"
+    app.feed(incoming(text=post, message_id=3, forward_origin=HIDDEN))
+    assert asyncio.run(process(app))
+    app.click(active, "Завершить сбор")
+    app.restart()
+    app.click(app.messages[-1], "Открыть материалы")
+    app.click(app.messages[-1], "1. Открыть материал")
+    card = app.messages[-1]
+    assert "Связать с проектом" in visible(card)
+    assert "Добавить мысль" in visible(card) and "Выбрать ссылки" in visible(card)
+    for name in links:
+        app.click(card, "Связать с проектом")
+        app.click(app.messages[-1], name)
+    app.click(card, "Добавить мысль")
+    app.click(app.messages[-1], "Отдельная заметка")
+    question = incoming(
+        message_id=app.ids[id(app.messages[-1])],
+        text=app.messages[-1].text,
+        **{"from": {"id": app.bot.id, "is_bot": True, "first_name": "Demo"}},
+    ).message
+    app.feed(
+        incoming(
+            text="Сверить со справочником", message_id=4, reply_to_message=question
+        )
+    )
+    app.click(card, "🔔 Напомнить")
+    app.click(app.messages[-1], "Завтра в 10:00")
+    desktop = copytree(server, tmp_path / "desktop")
+    (source,) = (desktop / "02 Материалы").rglob("*.md")
+    (thought,) = (desktop / "01 Заметки").glob("*.md")
+    (task,) = (desktop / "04 Задачи").glob("*.md")
+    assert read(source)["project_ids"] == list(links.values())
+    assert read(task)["source_id"] == read(source)["id"] == read(thought)["source_id"]
+    assert read(thought)["body"] == "Сверить со справочником"
+    assert "Сверить" not in source.read_text() and "Белый гриб" in source.read_text()
+    app.restart()
+    app.tick("2026-10-07T06:59Z")
+    (alarm,) = [
+        a for a in app.tick("2026-10-07T07:00Z", workers=2) if "Сейчас" in a.text
+    ]
+    app.click(alarm, "Открыть задачу")
+    app.click(app.messages[-1], "Читать материал")
+    assert "Белый гриб" in app.messages[-1].text
+    app.click(app.messages[-1], "К задаче")
+    app.click(app.messages[-1], "Выполнено")
+    assert read(server / task.relative_to(desktop))["status"] == "completed"
+    assert (server / source.relative_to(desktop)).read_bytes() == source.read_bytes()
+    assert not app.tick("2026-10-07T07:01Z") and not fast.calls
+    app.click(menu(app), "Отчёты")
+    assert "1 материал" in app.messages[-1].text
+
+
+def test_repository_plan_confirmed_during_capture_counts_one_update(
+    tmp_path: Path,
+) -> None:
+    def repository(version: str) -> bytes:
+        return response(
+            f'<div id="readme"><article class="markdown-body">{version}</article></div>'
+        )
+
+    app = Scenario(tmp_path)
+    app.click(app.message(REPO, 1), "Сохранить репозиторий")
+    assert len(download(app, lambda _: repository("Guide"))) == 1
+    (source,) = tmp_path.rglob("*.md")
+    initial = read(source)
+    plan = app.message(REPO, 3)
+    app.click(menu(app), "Начать сбор")
+    active = app.messages[-1]
+    app.click(plan, "Сохранить репозиторий")
+    with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=AssertionError):
+        assert asyncio.run(process(app))
+    app.click(app.messages[-1], "Проверить обновление")
+    assert len(download(app, lambda _: repository("Manual"))) == 1
+    preview = app.messages[-1]
+    assert "Guide" in preview.text and "Manual" in preview.text
+    app.click(preview, "Подтвердить обновление")
+    app.restart()
+    app.click(preview, "Подтвердить обновление")
+    assert not asyncio.run(process(app))
+    app.click(active, "Завершить сбор")
+    report = app.messages[-1]
+    assert "Сбор завершён · 1 материал" in report.text
+    assert "Сохранено — 1 · Совпадений — 0" in report.text
+    app.click(report, "Открыть материалы")
+    app.click(app.messages[-1], "1. Открыть материал")
+    assert "Manual" in app.messages[-1].text
+    app.click(app.messages[-1], "История версий")
+    app.click(app.messages[-1], "Версия 1")
+    assert "Guide" in app.messages[-1].text
+    assert read(source)["version"] == 2 and read(source)["id"] == initial["id"]
+    (archive,) = (tmp_path / "09 Архив").rglob("v1.md")
+    assert read(archive)["source_id"] == initial["id"]
+    assert sum("Сбор завершён" in m.text for m in app.messages) == 1
