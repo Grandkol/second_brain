@@ -86,6 +86,8 @@ from second_brain.privacy import privacy_command
 from second_brain.recognition import Fast
 from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
+from second_brain.search_chat import SearchChat
+from second_brain.search_index import refresh as refresh_search
 from second_brain.series import series_hint
 from second_brain.source_matches import choose_match
 from second_brain.source_revisions import choose_revision
@@ -187,6 +189,7 @@ def create_dispatcher(
     if speech:
         speech.validate(vault)
     dispatcher = Dispatcher(disable_fsm=True)
+    search = SearchChat(clock, zone)
     categories = tuple(
         name.strip()
         for name in os.getenv("MATERIAL_CATEGORIES", "").split(",")
@@ -205,6 +208,13 @@ def create_dispatcher(
             or message.from_user.id != owner_id
             or message.sender_chat is not None
         ):
+            return
+        try:
+            if database and await search.message(
+                bot, TaskSession(database, vault, bot.id, owner_id), message
+            ):
+                return
+        except TelegramAPIError:
             return
         if database and (message.forward_origin or message.forward_date):
             try:
@@ -266,7 +276,7 @@ def create_dispatcher(
                 zone,
                 prompted is None,
                 message.reply_to_message.message_id
-                if message.reply_to_message
+                if message.reply_to_message and not prompted
                 else -1
                 if message.external_reply
                 else None,
@@ -465,7 +475,7 @@ def create_dispatcher(
                 zone,
                 False,
                 message.reply_to_message.message_id
-                if message.reply_to_message
+                if message.reply_to_message and not prompted
                 else -1
                 if message.external_reply
                 else None,
@@ -516,7 +526,7 @@ def create_dispatcher(
                 zone,
                 command is None and prompted is None,
                 message.reply_to_message.message_id
-                if message.reply_to_message
+                if message.reply_to_message and not prompted
                 else -1
                 if message.external_reply
                 else None,
@@ -763,6 +773,17 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if data == "search" or data.startswith("search:"):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            with suppress(TelegramAPIError):
+                await search.choose(
+                    bot,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    message.message_id,
+                    data,
+                )
+            return
         if match := re.fullmatch(r"set:([0-9a-f]{32}):(\d{1,4})", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1237,6 +1258,9 @@ def create_dispatcher(
                 with suppress(TelegramAPIError, OSError):
                     await send_plan(bot, owner_id, database, result)
             session = TaskSession(database, vault, bot.id, owner_id)
+            if schedules_ready is None:
+                with suppress(psycopg.Error, OSError):
+                    await asyncio.to_thread(refresh_search, session)
             for item, action in await asyncio.to_thread(pending_undo, session, clock()):
                 response = await asyncio.to_thread(
                     undo,
@@ -1693,6 +1717,14 @@ async def run_bot(
                         await send_part(bot, owner_id, warning.text, None, warning)
             await asyncio.sleep(1)
 
+    async def index_search() -> None:
+        await schedules_ready.wait()
+        session = TaskSession(database, vault, bot.id, owner_id)
+        while True:
+            with suppress(psycopg.Error, OSError):
+                await asyncio.to_thread(refresh_search, session, batch_size=32)
+            await asyncio.sleep(1)
+
     async def articles() -> None:
         await schedules_ready.wait()
         while True:
@@ -1781,6 +1813,7 @@ async def run_bot(
             asyncio.create_task(poll()),
             asyncio.create_task(worker()),
             asyncio.create_task(articles()),
+            asyncio.create_task(index_search()),
             asyncio.create_task(reports()),
             asyncio.create_task(refresh()),
         ]

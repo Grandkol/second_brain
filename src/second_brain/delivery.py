@@ -40,6 +40,7 @@ from second_brain.reminder_rules import (
     split_reminders,
 )
 from second_brain.reminders import initialize_queue, reconcile
+from second_brain.search_index import initialize_search
 from second_brain.task_actions import initialize_actions
 from second_brain.task_batches import (
     BatchReceipt,
@@ -91,6 +92,7 @@ def initialize(database: str) -> None:
         initialize_context(db)
         initialize_preferences(db)
         initialize_privacy(db)
+        initialize_search(db)
         initialize_ai(db)
         from second_brain.summaries import initialize_summaries
 
@@ -109,6 +111,9 @@ def initialize(database: str) -> None:
                 CHECK (NOT answered OR pending_text IS NULL)
             )
         """)
+        # Match the capture-before-article lock order used by startup recovery.
+        db.execute("""ALTER TABLE telegram_captures ADD COLUMN IF NOT EXISTS collection_id uuid
+                    REFERENCES telegram_captures(note_id)""")
         initialize_undo(db)
         db.execute("""
             CREATE TABLE IF NOT EXISTS article_jobs (
@@ -196,8 +201,6 @@ def initialize(database: str) -> None:
         # and -1 is already used for an unknown reply source.
         db.execute("""CREATE SEQUENCE IF NOT EXISTS collection_messages
             MINVALUE -9223372036854775808 MAXVALUE -4611686018427387905 START -9223372036854775808""")
-        db.execute("""ALTER TABLE telegram_captures ADD COLUMN IF NOT EXISTS collection_id uuid
-                    REFERENCES telegram_captures(note_id)""")
         # A previous dispatcher's private choice never authorizes fresh requests.
         db.execute(
             "UPDATE article_jobs SET grant_token=NULL WHERE grant_token IS NOT NULL AND NOT started"
