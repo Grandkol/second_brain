@@ -18,7 +18,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from second_brain import material_policy
-from second_brain.ai_provider import Model, Object, Provider, Reply
+from second_brain.ai_provider import Model, Object, Provider, Reply, request_body
 from second_brain.preferences import read_preferences
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import DEFAULT_ZONE
@@ -39,6 +39,7 @@ __all__ = [
 INTERACTIVE = ThreadPoolExecutor(max_workers=8)
 
 KINDS = {
+    "knowledge": ("Организация знаний", "Fast"),
     "time": ("Срок", "Fast"),
     "plan": ("План", "Fast"),
     "speech": ("Речь", "Fast"),
@@ -83,6 +84,10 @@ def initialize_ai(db: Connection) -> None:
             bot_id bigint, owner_id bigint, test boolean, period date, zone text NOT NULL,
             monthly numeric NOT NULL, peak int NOT NULL DEFAULT 0, warned int NOT NULL DEFAULT 0, PRIMARY KEY(bot_id,owner_id,test,period)
         );
+        ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS classify boolean NOT NULL DEFAULT false,
+                                ADD COLUMN IF NOT EXISTS knowledge_baseline uuid[] NOT NULL DEFAULT '{}',
+                                ADD COLUMN IF NOT EXISTS knowledge_limit numeric NOT NULL DEFAULT 3;
+        ALTER TABLE ai_months ADD COLUMN IF NOT EXISTS knowledge_limit numeric NOT NULL DEFAULT 3;
         CREATE TABLE IF NOT EXISTS ai_jobs (
             bot_id bigint, owner_id bigint,test boolean, job uuid, kind text NOT NULL,
             resumes int NOT NULL DEFAULT 0, priority int NOT NULL DEFAULT 0, position bigint GENERATED ALWAYS AS IDENTITY, started timestamptz,
@@ -93,6 +98,9 @@ def initialize_ai(db: Connection) -> None:
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS output_limit int NOT NULL DEFAULT 1024;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS blocked text;
+        ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS subject uuid,
+                            ADD COLUMN IF NOT EXISTS source_version text,
+                            ADD COLUMN IF NOT EXISTS dictionary uuid;
         CREATE TABLE IF NOT EXISTS ai_attempts (
             bot_id bigint, owner_id bigint,test boolean, job uuid, attempt uuid PRIMARY KEY,
             day date NOT NULL, model text NOT NULL, upper_bound numeric NOT NULL, actual numeric,
@@ -140,6 +148,8 @@ class Account(NamedTuple):
     threshold: Decimal
     failure: str
     access_epoch: int
+    classify: bool
+    knowledge_limit: Decimal
 
 
 @dataclass(frozen=True)
@@ -221,7 +231,7 @@ class AI:
             (*self.owner, catalog),
         )
         row = db.execute(
-            "SELECT monthly,paused,enabled,selected,revision,threshold,failure,access_epoch FROM ai_accounts WHERE bot_id=%s AND owner_id=%s AND test=%s FOR UPDATE",
+            "SELECT monthly,paused,enabled,selected,revision,threshold,failure,access_epoch,classify,knowledge_limit FROM ai_accounts WHERE bot_id=%s AND owner_id=%s AND test=%s FOR UPDATE",
             self.owner,
         ).fetchone()
         assert row
@@ -233,7 +243,7 @@ class AI:
         state = Account(*row)
         db.execute(
             """UPDATE ai_jobs SET state='stale',blocked=NULL WHERE bot_id=%s AND owner_id=%s AND test=%s
-            AND state IN ('approval','approved') AND revision<>%s""",
+            AND (state IN ('approval','approved') OR (kind='knowledge' AND state='waiting')) AND revision<>%s""",
             (*self.owner, state.revision),
         )
         return state
@@ -316,7 +326,8 @@ class AI:
         if latest and day.replace(day=1) == latest[0]:
             return day
         db.execute(
-            """INSERT INTO ai_months SELECT bot_id,owner_id,test,%s,%s,monthly FROM ai_accounts
+            """INSERT INTO ai_months(bot_id,owner_id,test,period,zone,monthly,knowledge_limit)
+            SELECT bot_id,owner_id,test,%s,%s,monthly,knowledge_limit FROM ai_accounts
             WHERE bot_id=%s AND owner_id=%s AND test=%s ON CONFLICT DO NOTHING""",
             (day.replace(day=1), zone, *self.owner),
         )
@@ -369,11 +380,15 @@ class AI:
             )
             return "settled"
 
-    def totals(self, db: Connection, day: date) -> tuple[Decimal, Decimal]:
+    def totals(
+        self, db: Connection, day: date, *, knowledge: bool = False
+    ) -> tuple[Decimal, Decimal]:
         row = db.execute(
             """SELECT coalesce(sum(actual),0),coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0)
-            FROM ai_attempts WHERE bot_id=%s AND owner_id=%s AND test=%s AND date_trunc('month',day)=%s""",
-            (*self.owner, day.replace(day=1)),
+            FROM ai_attempts JOIN ai_jobs USING(bot_id,owner_id,test,job)
+            WHERE bot_id=%s AND owner_id=%s AND test=%s AND date_trunc('month',day)=%s
+            AND (NOT %s OR kind='knowledge')""",
+            (*self.owner, day.replace(day=1), knowledge),
         ).fetchone()
         assert row
         return Decimal(row[0]), Decimal(row[1])
@@ -440,13 +455,18 @@ class AI:
             today = self.today(db)
             period = period or today.replace(day=1)
             month = db.execute(
-                "SELECT monthly,zone FROM ai_months WHERE bot_id=%s AND owner_id=%s AND test=%s AND period=%s",
+                "SELECT monthly,zone,knowledge_limit FROM ai_months WHERE bot_id=%s AND owner_id=%s AND test=%s AND period=%s",
                 (*self.owner, period),
             ).fetchone()
             if not month:
                 return "Период не найден.", None
-            limit, zone = month
+            limit, zone, knowledge_limit = month
             paid, reserved = self.totals(db, period)
+            classified, held = self.totals(db, period, knowledge=True)
+            available = max(
+                Decimal(0),
+                min(limit - paid - reserved, knowledge_limit - classified - held),
+            )
             amounts = db.execute(
                 """SELECT coalesce(sum(greatest(upper_bound-actual,0)),0),
                 coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL AND state='review'),0)
@@ -485,9 +505,11 @@ class AI:
                 f"{'Тестовые суммы' if self.owner[2] else 'Расходы AI'} · {period:%m.%Y} · {zone}",
                 f"Прогноз {forecast}",
                 *([alert] if alert else []),
-                f"Лимит {dollars(limit)} · Потрачено {dollars(paid)}",
-                f"Резерв {dollars(reserved)} · Остаток {dollars(max(Decimal(0), limit - paid - reserved))}",
+                f"Лимит {dollars(limit, exact=True)} · Потрачено {dollars(paid, exact=True)}",
+                f"Резерв {dollars(reserved, exact=True)} · Остаток {dollars(max(Decimal(0), limit - paid - reserved), exact=True)}",
                 f"Освобождено {dollars(amounts[0], exact=True)} · На сверке {dollars(amounts[1], exact=True)}",
+                f"Организация знаний · Лимит {dollars(knowledge_limit, exact=True)} · Потрачено {dollars(classified, exact=True)}",
+                f"Резерв {dollars(held, exact=True)} · Доступно {dollars(available, exact=True)}",
                 *details,
             ]
         ), warning
@@ -541,6 +563,26 @@ class AI:
         )
         return Result(status)
 
+    def knowledge_blocked(
+        self, db: Connection, state: Account, day: date, price: Decimal | None
+    ) -> str | None:
+        """Check both ceilings while holding the same account lock as interactive work."""
+        if not state.classify or state.paused:
+            return "paused"
+        if price is None:
+            return "unavailable"
+        used = sum(self.totals(db, day), Decimal(0))
+        if used * 10 >= state.monthly * 9:
+            return "paused"
+        classified = sum(self.totals(db, day, knowledge=True), Decimal(0))
+        if (
+            not state.knowledge_limit
+            or classified + price > state.knowledge_limit
+            or used + price > state.monthly
+        ):
+            return "budget"
+        return None
+
     def ready_job(
         self, db: Connection, state: Account, used: Decimal, *, before: int = 4
     ) -> UUID | None:
@@ -563,6 +605,8 @@ class AI:
             reason = None
             if price is None or not 1 <= limit <= 1_000_000:
                 reason = "unavailable"
+            elif kind == "knowledge":
+                reason = self.knowledge_blocked(db, state, self.today(db), price)
             elif price and used + price > state.monthly:
                 reason = "budget"
             elif priority >= 2 and (
@@ -571,7 +615,7 @@ class AI:
                 reason = "paused"
             # An approved upgrade waits for the owner to reopen the original
             # action. It is visible in the queue but cannot preempt a worker.
-            elif first is None and (status != "approved" or before == 4):
+            if not reason and first is None and (status != "approved" or before == 4):
                 first = UUID(str(job))
             if reason != old:
                 db.execute(
@@ -689,8 +733,12 @@ class AI:
                 next_level = {"Fast": "Standard", "Standard": "Advanced"}.get(
                     model.level
                 )
-                better = next(
-                    (m for m in self.provider.models if m.level == next_level), None
+                better = (
+                    None
+                    if kind == "knowledge"
+                    else next(
+                        (m for m in self.provider.models if m.level == next_level), None
+                    )
                 )
                 quote = (
                     better.price(better.max_input, request.max_output)
@@ -740,6 +788,23 @@ class AI:
                         return Result(previous[1], previous[2])
                 day = self.today(db)
                 used = sum(self.totals(db, day), Decimal(0))
+                if kind == "knowledge":
+                    body = request_body(
+                        model.name,
+                        request.data,
+                        request.instructions,
+                        request.max_output,
+                    )
+                    if (
+                        not previous
+                        or not request.background
+                        or len(json.dumps(body).encode())
+                        > model.knowledge_capacity(test=self.owner[2])
+                    ):
+                        return self._stop_waiting(db, request.identifier, "unavailable")
+                    reason = self.knowledge_blocked(db, state, day, upper)
+                    if reason:
+                        return self._stop_waiting(db, request.identifier, reason)
                 if upgraded:
                     if not better or quote is None:
                         return Result("unavailable")
@@ -860,7 +925,12 @@ class AI:
                         *key,
                     ),
                 )
-            if result.status == "temporary" and not retried and not upgraded:
+            if (
+                kind != "knowledge"
+                and result.status == "temporary"
+                and not retried
+                and not upgraded
+            ):
                 retried = True
                 continue
             return result

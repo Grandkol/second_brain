@@ -37,7 +37,7 @@ type Groups = dict[Key, dict[str, Candidate]]
 
 def groups(db: Connection, session: TaskSession) -> Groups:
     rows = db.execute(
-        """SELECT note_id,s.content,private,field,value,reason,n.source_stamp,s.examples,s.decisions FROM knowledge_suggestions s
+        """SELECT note_id,s.content,private,field,value,reason,n.source_stamp,s.ai_job,n.blocked,s.examples,s.decisions FROM knowledge_suggestions s
            LEFT JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
            WHERE bot_id=%s AND owner_id=%s AND status='pending' ORDER BY value""",
         session[2:],
@@ -46,13 +46,12 @@ def groups(db: Connection, session: TaskSession) -> Groups:
         return {}
     docs = scan(db, session).documents
     result: Groups = {}
+    config = knowledge.settings(db, session)
     confirmed = {}
     if any(row[-1] for row in rows):
         confirmed = {
             (c.doc.id, c.field, c.value): c.decision
-            for c in personal_rules.choices(
-                db, session, knowledge.settings(db, session).vocabulary, docs
-            )
+            for c in personal_rules.choices(db, session, config.vocabulary, docs)
             if c.positive
         }
     for (
@@ -63,9 +62,21 @@ def groups(db: Connection, session: TaskSession) -> Groups:
         value,
         reason,
         stamp,
+        ai_job,
+        blocked,
         examples,
         decisions,
     ) in rows:
+        if ai_job:
+            if prop not in mentions.KINDS and value not in config.vocabulary.get(
+                prop, []
+            ):
+                continue
+            excluded = blocked.get(prop, []) if blocked else []
+            if knowledge.normalized(value) in (
+                config.tags.excluded(excluded) if prop == "tags" else excluded
+            ):
+                continue
         if (
             decisions
             and [confirmed.get((i, prop, value)) for i in examples] != decisions

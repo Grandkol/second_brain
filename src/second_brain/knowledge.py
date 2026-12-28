@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 from ruamel.yaml.error import YAMLError
 
 from second_brain import mentions, personal_rules, vocabulary
+from second_brain.ai import AI
 from second_brain.privacy import open_folder, privacy_mode
 from second_brain.search_documents import Document, scan
 from second_brain.task_versions import Connection, TaskSession, head, remember
@@ -71,7 +72,8 @@ def initialize(db: Connection) -> None:
             PRIMARY KEY(bot_id,owner_id,note_id,content,private,field,value)
         );
         ALTER TABLE knowledge_suggestions ADD COLUMN IF NOT EXISTS examples uuid[] NOT NULL DEFAULT '{}',
-            ADD COLUMN IF NOT EXISTS decisions uuid[];
+            ADD COLUMN IF NOT EXISTS decisions uuid[],
+            ADD COLUMN IF NOT EXISTS ai_job uuid;
         CREATE TABLE IF NOT EXISTS knowledge_receipts (
             bot_id bigint, owner_id bigint, note_id uuid,
             message_id bigint NOT NULL, answer text NOT NULL, markup jsonb NOT NULL,
@@ -589,13 +591,15 @@ def suggest(
     reason: str,
     examples: list[UUID] | None = None,
     decisions: list[UUID] | None = None,
+    *,
+    ai_job: UUID | None = None,
 ) -> None:
     if field in mentions.KINDS and not mentions.grounded(text(doc), value):
         return
     db.execute(
         """INSERT INTO knowledge_suggestions
-              (bot_id,owner_id,note_id,content,private,field,value,reason,examples,decisions)
-              VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+              (bot_id,owner_id,note_id,content,private,field,value,reason,examples,decisions,ai_job)
+              VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
         (
             *session[2:],
             doc.id,
@@ -606,6 +610,7 @@ def suggest(
             reason,
             examples or [],
             decisions,
+            ai_job,
         ),
     )
 
@@ -818,8 +823,10 @@ def waiting_sources(db: Connection, session: TaskSession) -> set[UUID]:
     }
 
 
-def process(session: TaskSession) -> None:
-    from second_brain import personal_examples
+def process(session: TaskSession, ai: AI | None = None) -> None:
+    from second_brain import knowledge_ai, personal_examples
+
+    candidates = []
 
     with psycopg.connect(session.database) as db:
         if not settings(db, session).enabled:
@@ -862,10 +869,19 @@ def process(session: TaskSession) -> None:
                     inherit(db, session, doc, state, config.vocabulary, source)
                 elif state.pending:
                     classify(db, session, doc, state, config.vocabulary)
+                    if ai and not (
+                        doc.private
+                        or doc.kind == "task"
+                        or any(state.blocked.values())
+                        or any(state.observed.values())
+                    ):
+                        candidates.append(doc)
                 db.commit()
             except INVALID:
                 db.rollback()
     personal_examples.process(session)
+    if ai and candidates:
+        knowledge_ai.queue(ai, candidates, config)
 
 
 def undo(

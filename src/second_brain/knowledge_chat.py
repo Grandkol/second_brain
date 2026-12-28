@@ -18,6 +18,7 @@ from aiogram.types import (
 from psycopg.types.json import Jsonb
 
 from second_brain import knowledge, mentions
+from second_brain.ai import AI
 from second_brain.knowledge import Labels, Settings
 from second_brain.notes import private_reply, valid_reply
 from second_brain.privacy import privacy_mode
@@ -135,7 +136,7 @@ def setup(
     if draft:
         status = "Проверьте новый словарь"
     view = View(
-        f"Организация знаний · {status}\n\n{display(vocab, synonyms)}\n\nСовпадения в новых записях добавят категории и теги. Существующие записи останутся без изменений."
+        f"Организация знаний · {status}\n\n{display(vocab, synonyms)}\n\nСовпадения в новых записях добавят категории и теги. Существующие записи останутся без изменений.\nВнешняя классификация настраивается отдельно в /ai."
     )
     rev = str(config.revision)
     if draft or not config.revision:
@@ -328,12 +329,12 @@ def receipts(session: TaskSession) -> list[tuple[int, View]]:
     return results
 
 
-async def run(bot: Bot, session: TaskSession) -> None:
+async def run(bot: Bot, session: TaskSession, ai: AI | None = None) -> None:
     from aiogram.exceptions import TelegramAPIError
 
     from second_brain.notifications import heading
 
-    await asyncio.to_thread(knowledge.process, session)
+    await asyncio.to_thread(knowledge.process, session, ai)
     for message, view in await asyncio.to_thread(receipts, session):
         try:
             assert isinstance(view.markup, InlineKeyboardMarkup)

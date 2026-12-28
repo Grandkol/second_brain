@@ -30,7 +30,13 @@ from aiogram.types import (
     Update,
 )
 
-from second_brain import knowledge, knowledge_chat, material_policy, progress
+from second_brain import (
+    knowledge,
+    knowledge_ai,
+    knowledge_chat,
+    material_policy,
+    progress,
+)
 from second_brain.ai import AI, BudgetWarning, Provider
 from second_brain.ai_menu import ai_menu
 from second_brain.ai_provider import configured_provider
@@ -1328,7 +1334,10 @@ def create_dispatcher(
                 schedules_ready.set()
             else:
                 with suppress(psycopg.Error, OSError):
-                    await knowledge_chat.run(bot, session)
+                    assistant = AI(session, provider, clock, zone) if provider else None
+                    await knowledge_chat.run(bot, session, assistant)
+                    if assistant:
+                        await asyncio.to_thread(knowledge_ai.process, assistant)
             if speech:
                 for message_id in await asyncio.to_thread(
                     interrupted_voice, database, bot.id, owner_id
@@ -1779,7 +1788,17 @@ async def run_bot(
         session = TaskSession(database, vault, bot.id, owner_id)
         while True:
             with suppress(psycopg.Error, OSError):
-                await knowledge_chat.run(bot, session)
+                await knowledge_chat.run(
+                    bot, session, AI(session, provider, clock) if provider else None
+                )
+            await asyncio.sleep(2)
+
+    async def assist() -> None:
+        await schedules_ready.wait()
+        ai = AI(TaskSession(database, vault, bot.id, owner_id), provider, clock)
+        while True:
+            with suppress(psycopg.Error, OSError):
+                await asyncio.to_thread(knowledge_ai.process, ai)
             await asyncio.sleep(2)
 
     async def index_search() -> None:
@@ -1883,6 +1902,8 @@ async def run_bot(
             asyncio.create_task(reports()),
             asyncio.create_task(refresh()),
         ]
+        if provider:
+            jobs.append(asyncio.create_task(assist()))
         if speech:
             jobs.append(asyncio.create_task(expire_voice()))
         try:
