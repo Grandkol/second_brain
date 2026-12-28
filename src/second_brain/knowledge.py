@@ -47,6 +47,8 @@ def initialize(db: Connection) -> None:
             PRIMARY KEY(bot_id,owner_id,note_id)
         );
         ALTER TABLE knowledge_notes ADD COLUMN IF NOT EXISTS source_stamp text;
+        ALTER TABLE knowledge_notes ADD COLUMN IF NOT EXISTS example_revision uuid,
+                                    ADD COLUMN IF NOT EXISTS example_scope boolean;
         CREATE TABLE IF NOT EXISTS knowledge_operations (
             bot_id bigint, owner_id bigint, note_id uuid, operation uuid PRIMARY KEY,
             path text NOT NULL, before_hash text NOT NULL, after_hash text NOT NULL,
@@ -64,7 +66,8 @@ def initialize(db: Connection) -> None:
             field text, value text, reason text NOT NULL, status text NOT NULL DEFAULT 'pending',
             PRIMARY KEY(bot_id,owner_id,note_id,content,private,field,value)
         );
-        ALTER TABLE knowledge_suggestions ADD COLUMN IF NOT EXISTS examples uuid[] NOT NULL DEFAULT '{}';
+        ALTER TABLE knowledge_suggestions ADD COLUMN IF NOT EXISTS examples uuid[] NOT NULL DEFAULT '{}',
+            ADD COLUMN IF NOT EXISTS decisions uuid[];
         CREATE TABLE IF NOT EXISTS knowledge_receipts (
             bot_id bigint, owner_id bigint, note_id uuid,
             message_id bigint NOT NULL, answer text NOT NULL, markup jsonb NOT NULL,
@@ -389,7 +392,9 @@ def observe(
         published = read_document(session.vault, doc.path)
         if sha256(published).hexdigest() == after:
             if choice_scope == doc.private:
-                personal_rules.remember(db, session, doc, state.observed, current, batch)
+                personal_rules.remember(
+                    db, session, doc, state.observed, current, batch
+                )
             state.update(current, operation)
             complete(db, session, operation, doc, published)
             state.pending = False
@@ -545,11 +550,12 @@ def suggest(
     value: str,
     reason: str,
     examples: list[UUID] | None = None,
+    decisions: list[UUID] | None = None,
 ) -> None:
     db.execute(
         """INSERT INTO knowledge_suggestions
-              (bot_id,owner_id,note_id,content,private,field,value,reason,examples)
-              VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+              (bot_id,owner_id,note_id,content,private,field,value,reason,examples,decisions)
+              VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
         (
             *session[2:],
             doc.id,
@@ -559,6 +565,7 @@ def suggest(
             value,
             reason,
             examples or [],
+            decisions,
         ),
     )
 
@@ -726,6 +733,14 @@ def classify(
     operation = apply(db, session, doc, state, target, reason, examples=examples)
     state.pending = False
     state.save(db, session, doc.id)
+    db.execute(
+        """UPDATE knowledge_notes n SET example_revision=s.revision,example_scope=%s
+        FROM knowledge_settings s WHERE n.bot_id=%s AND n.owner_id=%s AND n.note_id=%s
+        AND s.bot_id=n.bot_id AND s.owner_id=n.owner_id AND s.enabled
+        AND EXISTS(SELECT FROM knowledge_choices c WHERE c.bot_id=n.bot_id
+                   AND c.owner_id=n.owner_id AND c.positive AND c.private=%s)""",
+        (doc.private, *session[2:], doc.id, doc.private),
+    )
     return operation
 
 
@@ -743,6 +758,8 @@ def waiting_sources(db: Connection, session: TaskSession) -> set[UUID]:
 
 
 def process(session: TaskSession) -> None:
+    from second_brain import personal_examples
+
     with psycopg.connect(session.database) as db:
         if not settings(db, session).enabled:
             return
@@ -787,6 +804,7 @@ def process(session: TaskSession) -> None:
                 db.commit()
             except INVALID:
                 db.rollback()
+    personal_examples.process(session)
 
 
 def undo(

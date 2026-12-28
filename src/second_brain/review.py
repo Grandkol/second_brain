@@ -36,7 +36,7 @@ type Groups = dict[Key, dict[str, Candidate]]
 
 def groups(db: Connection, session: TaskSession) -> Groups:
     rows = db.execute(
-        """SELECT note_id,s.content,private,field,value,reason,n.source_stamp,s.examples FROM knowledge_suggestions s
+        """SELECT note_id,s.content,private,field,value,reason,n.source_stamp,s.examples,s.decisions FROM knowledge_suggestions s
            LEFT JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
            WHERE bot_id=%s AND owner_id=%s AND status='pending' ORDER BY value""",
         session[2:],
@@ -45,7 +45,31 @@ def groups(db: Connection, session: TaskSession) -> Groups:
         return {}
     docs = scan(db, session).documents
     result: Groups = {}
-    for identifier, digest, private, prop, value, reason, stamp, examples in rows:
+    confirmed = {}
+    if any(row[-1] for row in rows):
+        confirmed = {
+            (c.doc.id, c.field, c.value): c.decision
+            for c in personal_rules.choices(
+                db, session, knowledge.settings(db, session).vocabulary, docs
+            )
+            if c.positive
+        }
+    for (
+        identifier,
+        digest,
+        private,
+        prop,
+        value,
+        reason,
+        stamp,
+        examples,
+        decisions,
+    ) in rows:
+        if (
+            decisions
+            and [confirmed.get((i, prop, value)) for i in examples] != decisions
+        ):
+            continue
         doc = docs.get(identifier)
         if (
             doc

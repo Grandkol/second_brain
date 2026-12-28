@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import psycopg
 import pytest
 
 from tests.integration.scenario import Scenario
@@ -149,3 +150,170 @@ def test_edit_disable_delete_and_conflicting_rules_leave_history_alone(
     remaining = choose(app, "Правила", settings(app))
     assert "Обучение" in remaining.text and "Идеи" not in remaining.text
     assert old.read_bytes() == before and "categories:" not in disputed.read_text()
+
+
+def test_nearest_manual_examples_only_suggest_within_scope(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from tests.integration.test_task_search_semantic import Topics
+
+    app = Scenario(tmp_path)
+    enable(app)
+    with patch("second_brain.embeddings.configured", return_value=Topics()):
+        sources = [
+            record(tmp_path / f"Source{i}.md", f"прогноз снега {i}") for i in range(3)
+        ]
+        auto = [
+            record(tmp_path / f"Auto{i}.md", f"Python recorded clicks {i}")
+            for i in range(3)
+        ]
+        app.restart()
+        assert all("tags:" in path.read_text() for path in auto)
+        for source in sources:
+            mark(source)
+        app.restart()
+        auto_neighbor = record(tmp_path / "Session.md", "recorded clicks")
+        closed = record(tmp_path / "Closed.md", "blizzard", "private: true\n")
+        target = record(tmp_path / "Storm.md", "blizzard")
+        app.restart()
+        assert "tags:" not in auto_neighbor.read_text()
+        assert (
+            "categories:" not in target.read_text()
+            and "categories:" not in closed.read_text()
+        )
+        suggested = app.message("/review")
+        assert (
+            "Похожие подтверждённые примеры" in suggested.text
+            and "Обучение" in suggested.text
+        )
+        assert "Storm" in suggested.text and "Closed" not in suggested.text
+        original = sources[1].read_bytes()
+        sources[1].write_text(sources[1].read_text().replace("[Обучение]", "[]"))
+        assert "Предложений пока нет" in app.message("/review", 7).text
+        sources[1].write_bytes(original)
+        sources[0].write_text(
+            sources[0].read_text().replace("id:", "private: true\nid:")
+        )
+        assert "устарело" in choose(app, "Принять", suggested).text
+        assert "Предложений пока нет" in app.message("/review", 3).text
+        assert "categories:" not in target.read_text()
+
+
+def test_private_examples_never_vote_in_the_ordinary_scope(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from tests.test_capture import OWNER
+
+    app = Scenario(tmp_path)
+    enable(app)
+    paths = examples(app, "СкрытыйМаркер", private=True)
+    public = record(tmp_path / "Public.md", "СкрытыйМаркер")
+    app.restart()
+    group = app.message("/review")
+    assert "🔒" in group.text and "СкрытыйМаркер" in group.text
+    app.click(group, "Принять", group=True)
+    app.click(group, "Принять", sender=OWNER + 1)
+    assert app.messages[-1] == group
+    fake = group.model_copy()
+    app.ids[id(fake)] = app.ids[id(group)] + 1
+    assert "устарело" in choose(app, "Принять", fake).text
+    paths[0].write_text(paths[0].read_text().replace("private: true", "private: false"))
+    assert "устарело" in choose(app, "Принять", group).text
+    mark(public)
+    app.restart()
+    assert "Предложений пока нет" in app.message("/review", 3).text
+    paths[0].write_text(paths[0].read_text().replace("private: false", "private: true"))
+    choose(app, "Принять", app.message("/review", 4))
+    ordinary = record(tmp_path / "Open.md", "СкрытыйМаркер")
+    protected = record(tmp_path / "Protected.md", "СкрытыйМаркер", "private: true\n")
+    app.restart()
+    assert (
+        "Обучение" in protected.read_text() and "Обучение" not in ordinary.read_text()
+    )
+    assert (
+        "СкрытыйМаркер" not in caplog.text and "СкрытыйМаркер" not in settings(app).text
+    )
+
+
+def test_disagreement_on_a_condition_prevents_a_rule(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    enable(app)
+    disputed = record(tmp_path / "Disagree.md", "Python")
+    app.restart()
+    mark(disputed, "Финансы")
+    examples(app)
+    assert "Предложений пока нет" in app.message("/review").text
+
+
+def test_database_snapshot_restores_rules_and_manual_exclusions(
+    tmp_path: Path, database: psycopg.Connection[tuple[object, ...]]
+) -> None:
+    from shutil import copytree
+
+    primary = tmp_path / "source"
+    primary.mkdir()
+    app = Scenario(primary)
+    enable(app)
+    examples(app)
+    choose(app, "Принять", app.message("/review"))
+    blocked = record(primary / "Blocked.md", "Python")
+    app.restart()
+    assert "Обучение" in blocked.read_text()
+    blocked.write_text(blocked.read_text().replace('["Обучение"]', "[]"))
+    app.restart()
+    choose(app, "Приостановить", settings(app))
+    peer = copytree(primary, tmp_path / "restored")
+    database.execute("ALTER DATABASE recovery RENAME TO saved_knowledge")
+    database.execute("CREATE DATABASE recovery")
+    try:
+        clean = Scenario(peer)
+        assert "Python" in clean.message("/search Обучение", 3).text
+        untouched = record(peer / "During.md", "Python")
+        before = untouched.read_bytes()
+        clean.restart()
+        assert untouched.read_bytes() == before
+        assert "Выберите стартовый словарь" in settings(clean).text
+    finally:
+        database.execute("DROP DATABASE recovery")
+        database.execute("CREATE DATABASE recovery TEMPLATE saved_knowledge")
+        database.execute("DROP DATABASE saved_knowledge")
+    restored = Scenario(peer)
+    assert "Обучение" in choose(restored, "Правила", settings(restored)).text
+    assert untouched.read_bytes() == before
+    choose(restored, "Возобновить", settings(restored))
+    exception = peer / "Blocked.md"
+    exception.write_text(exception.read_text() + " ещё Python")
+    new = record(peer / "After.md", "Python")
+    restored.restart()
+    assert "Обучение" in new.read_text() and "Обучение" not in exception.read_text()
+    assert untouched.read_bytes() == before
+
+
+def test_access_change_while_staging_a_rule_stops_publication(tmp_path: Path) -> None:
+    import os
+    import stat
+    from unittest.mock import patch
+
+    app = Scenario(tmp_path)
+    enable(app)
+    sources = examples(app)
+    choose(app, "Принять", app.message("/review"))
+    folder = tmp_path / "examples"
+    folder.mkdir()
+    sources[0].rename(folder / sources[0].name)
+    target = record(tmp_path / "Target.md", "Python")
+    before = target.read_bytes()
+    sync = os.fsync
+
+    def close(fd: int) -> None:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            (folder / ".private").touch()
+        sync(fd)
+
+    with patch("os.fsync", close):
+        app.restart()
+    assert target.read_bytes() == before
+    app.restart()
+    assert "Обучение" not in target.read_text()
+    card = choose(app, "Правила", settings(app))
+    assert "Изменился доступ" in card.text and "Python" not in card.text

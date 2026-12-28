@@ -84,7 +84,10 @@ class Choice(NamedTuple):
 
 
 def choices(
-    db: Connection, session: TaskSession, vocabulary: knowledge.Labels
+    db: Connection,
+    session: TaskSession,
+    vocabulary: knowledge.Labels,
+    docs: dict[UUID, Document] | None = None,
 ) -> list[Choice]:
     rows = db.execute(
         """
@@ -95,7 +98,8 @@ def choices(
     ).fetchall()
     if not rows:
         return []
-    docs = scan(db, session).documents
+    if docs is None:
+        docs = scan(db, session).documents
     approved = {
         (k, knowledge.normalized(v)): v
         for k in ("categories", "tags")
@@ -135,6 +139,7 @@ def term_for(doc: Document, vocabulary: knowledge.Labels) -> str | None:
 def proposals(db: Connection, session: TaskSession) -> dict[Rule, list[Document]]:
     vocabulary = knowledge.settings(db, session).vocabulary
     evidence: dict[Rule, dict[UUID, Document]] = defaultdict(dict)
+    alternatives: dict[tuple[bool, str, str], set[str]] = defaultdict(set)
     opposed = set()
     for choice in choices(db, session, vocabulary):
         term = term_for(choice.doc, vocabulary)
@@ -143,6 +148,7 @@ def proposals(db: Connection, session: TaskSession) -> dict[Rule, list[Document]
         rule = Rule(choice.doc.private, term, choice.field, choice.value)
         if choice.positive:
             evidence[rule].setdefault(choice.decision, choice.doc)
+            alternatives[rule.private, rule.term, rule.field].add(rule.value)
         else:
             opposed.add(rule)
     for item in saved(db, session):
@@ -153,7 +159,9 @@ def proposals(db: Connection, session: TaskSession) -> dict[Rule, list[Document]
     return {
         r: list(docs.values())
         for r, docs in evidence.items()
-        if len(docs) >= 3 and r not in opposed
+        if len(docs) >= 3
+        and r not in opposed
+        and len(alternatives[r.private, r.term, r.field]) == 1
     }
 
 
