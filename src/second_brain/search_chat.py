@@ -126,7 +126,15 @@ class SearchChat:
                         Action("page", State(state.private, state.query)),
                     )
                 )
-            await self.send(bot, session, "Совпадений нет. Измените запрос.", [options])
+            text = (
+                "\n".join(c.text for c in cards)
+                if cards
+                else "Совпадений нет. Измените запрос."
+            )
+            if cards:
+                text += "\nСреди проверенных записей совпадений нет."
+            await self.send(bot, session, text, [options])
+            return
         for index, card in enumerate(cards):
             if not card.location:
                 await bot.send_message(session.owner_id, card.text)

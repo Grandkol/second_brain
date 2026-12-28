@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime
 from pathlib import Path
 from shutil import copytree
+from unittest.mock import patch
 
 import pytest
 from aiogram.methods import SendMessage
@@ -10,6 +11,7 @@ from tests.integration.article_site import download, process, response
 from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_article_plans import URL, read
 from tests.integration.test_task_search import answer, record, search
+from tests.integration.test_task_search_semantic import Topics
 
 pytestmark = pytest.mark.usefixtures("database", "offline_ai")
 
@@ -267,3 +269,30 @@ def test_stale_filter_never_repeats_a_newly_public_tag(tmp_path: Path) -> None:
     note.write_text(note.read_text().replace("private: true", "private: false"))
     (closed,) = click(app, filtered, "Фильтры")
     assert "полевые" not in visible(closed) and "Обновить" in visible(closed)
+
+
+def test_semantic_navigation_keeps_scope_and_selected_tag(tmp_path: Path) -> None:
+    for n in range(7):
+        record(
+            tmp_path / f"Drift{n}.md",
+            f"Снова выпал снег {n}.\n\n## Январь\n\nСнег",
+            "private: true\ntags: [погода]\n",
+        )
+    record(tmp_path / "Atlas.md", "Снег на карте", "private: true\ntags: [карта]\n")
+    record(tmp_path / "Roads.md", "На дороге снег", "tags: [погода]\n")
+    with patch("second_brain.embeddings.configured", return_value=Topics()):
+        app = Scenario(tmp_path)
+        found = search(app, "/private blizzard")
+        assert len(found) == 5 and all("по смыслу" in m.text for m in found)
+        (menu,) = click(app, found[-1], "Фильтры")
+        (tags,) = click(app, menu, "Тег")
+        first = click(app, tags, "погода")
+        second = click(app, first[-1], "Далее")
+        assert len(first) == 5 and len(second) == 2
+        assert {m.text.split()[1] for m in first + second} == {
+            f"Drift{i}" for i in range(7)
+        }
+        (opened,) = click(app, second[-1], "Открыть")
+        assert "выпал снег" in opened.text and "🔒" in opened.text
+        back = click(app, opened, "К результатам")
+        assert [m.text for m in back] == [m.text for m in second]

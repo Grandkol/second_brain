@@ -4,11 +4,13 @@ from uuid import UUID
 
 import psycopg
 
+from second_brain import search_vectors
 from second_brain.search_documents import Document, Passage, passages, scan
 from second_brain.task_versions import Connection, TaskSession
 
 
 def initialize_search(db: Connection) -> None:
+    search_vectors.initialize(db)
     db.execute("""
         CREATE TABLE IF NOT EXISTS search_passages (
             bot_id bigint, owner_id bigint, document_id uuid, version text NOT NULL,
@@ -137,6 +139,8 @@ def refresh(session: TaskSession, *, batch_size: int | None = None) -> None:
                 with db.transaction():
                     publish(db, session, ready, current)
             documents = current
+
+    search_vectors.embed(session, documents)
 
 
 def lexical(

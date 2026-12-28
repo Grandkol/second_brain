@@ -11,7 +11,7 @@ import psycopg
 from second_brain.notes import task_source_url
 from second_brain.preferences import read_preferences
 from second_brain.search_documents import Document, Passage, scan, sections
-from second_brain.search_index import lexical
+from second_brain.search_semantic import encode_query, matches
 from second_brain.task_versions import TaskSession
 from second_brain.tasks import InvalidTask, fit, read_task
 
@@ -75,7 +75,7 @@ def current(documents: dict[UUID, Document], previous: tuple[Location, ...]) -> 
 def available_tags(
     session: TaskSession, private: bool, previous: tuple[Location, ...]
 ) -> list[str] | None:
-    with psycopg.connect(session.database) as db:
+    with psycopg.connect(session.database, autocommit=True) as db:
         documents = scan(db, session).documents
     if not current(documents, previous):
         return None
@@ -112,7 +112,9 @@ def excerpt(text: str, offset: int, limit: int) -> str:
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
-def card(doc: Document, p: Passage, query: str, zone: str) -> Card:
+def card(
+    doc: Document, p: Passage, query: str, zone: str, semantic: bool = False
+) -> Card:
     label = LABELS.get(doc.kind, "Заметка")
     if doc.fields.get("source_kind") == "github":
         label += " · GitHub"
@@ -123,6 +125,12 @@ def card(doc: Document, p: Passage, query: str, zone: str) -> Card:
         if p.field == "url" and query == doc.url
         else REASONS.get(p.field, "слова в свойствах")
     )
+    if semantic:
+        reason = (
+            "по смыслу в README"
+            if p.field == "author" and doc.fields.get("source_kind") == "github"
+            else reason.replace("слова", "по смыслу")
+        )
     lock = "🔒 " if doc.private else ""
     lines = [lock + f"{doc.title[:120]} · {label}", p.section[:240], reason]
     anchor = max(p.text.casefold().find(query.split()[0].casefold()), 0)
@@ -151,8 +159,9 @@ def results(
     filters: Filters,
     previous: tuple[Location, ...],
 ) -> tuple[list[Card], bool] | None:
-    with psycopg.connect(session.database) as db:
+    with psycopg.connect(session.database, autocommit=True) as db:
         zone = read_preferences(db, session.bot_id, session.owner_id, zone).zone
+        vector = encode_query(session, query)
         snapshot = scan(db, session)
         if not current(snapshot.documents, previous):
             return None
@@ -168,18 +177,15 @@ def results(
             if (not private or v.private) and filters.includes(v, zone)
         }
         incomplete = any(indexed.get(d.id) != d.version for d in documents.values())
-        hits = lexical(
-            db,
-            session,
-            query,
-            documents,
-        )
+        hits, limitation = matches(db, session, query, documents, vector)
         start = page * 5
         links = relations(snapshot.documents, private)
         cards = [
-            card(doc, p, query, zone)._replace(linked=doc.id in links)
-            for doc, p in hits[start : start + 5]
+            card(doc, p, query, zone, semantic)._replace(linked=doc.id in links)
+            for doc, p, semantic in hits[start : start + 5]
         ]
+        if limitation:
+            cards.append(Card(limitation))
         if snapshot.incomplete:
             cards.append(
                 Card("Результаты неполные. Проверьте повреждённые или спорные записи.")
@@ -234,7 +240,7 @@ def relations(documents: dict[UUID, Document], private: bool) -> dict[UUID, set[
 def opened(
     session: TaskSession, location: Location, private: bool, parent: Location | None
 ) -> Details | None:
-    with psycopg.connect(session.database) as db:
+    with psycopg.connect(session.database, autocommit=True) as db:
         documents = scan(db, session).documents
     doc = documents.get(location.id)
     if (
