@@ -38,6 +38,8 @@ def initialize_bulk(db: Connection) -> None:
         )
     """)
     db.execute("""
+        ALTER TABLE capture_reports ADD COLUMN IF NOT EXISTS knowledge_message bigint,
+        ADD COLUMN IF NOT EXISTS knowledge_text text;
         ALTER TABLE article_jobs ADD COLUMN IF NOT EXISTS period bigint REFERENCES capture_periods,
         ADD COLUMN IF NOT EXISTS received_at timestamptz,
         ADD COLUMN IF NOT EXISTS warning boolean NOT NULL DEFAULT false,

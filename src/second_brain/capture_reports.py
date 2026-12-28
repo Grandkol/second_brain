@@ -17,7 +17,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from second_brain import material_policy
+from second_brain import knowledge, material_policy
 from second_brain.ai import dollars
 from second_brain.article_access import allowed
 from second_brain.article_documents import Receipt
@@ -202,6 +202,21 @@ def totals_for_summaries(
     )
 
 
+def annotations(
+    db: Connection, session: TaskSession, rows: list[Entry]
+) -> dict[UUID, str]:
+    if not knowledge.settings(db, session).enabled:
+        return {}
+    return {
+        key: knowledge.caption(values)
+        for key, values in db.execute(
+            """SELECT note_id,observed FROM knowledge_notes WHERE bot_id=%s AND owner_id=%s
+               AND note_id=ANY(%s) AND NOT pending""",
+            (*session[2:], [row.material for row in rows if row.state == "Сохранено"]),
+        )
+    }
+
+
 def summary(
     db: Connection,
     session: TaskSession,
@@ -228,6 +243,8 @@ def summary(
         f"В работе — {totals['В работе']}\n\n"
         + totals_for_summaries(db, session, rows, private)[0]
     )
+    if captions := annotations(db, session, rows):
+        text += f"\nРазмечено — {sum(bool(s) for s in captions.values())}"
     buttons = [action("Открыть материалы", f"all:{period}:{int(private)}:0")]
     for kind, (category, label) in FILTERS.items():
         if totals[category]:
@@ -254,8 +271,11 @@ def details(
     if totals:
         lines.append(totals)
     buttons = []
+    captions = annotations(db, session, rows)
     for i, r in items[start : start + 5]:
         lines.append(f"{i}. {r.state} · {r.title[:180]}")
+        if caption := captions.get(r.material):
+            lines[-1] += "\n" + caption[:180]
         if r.state in ("Сохранено", "Совпадение"):
             label = material_label(r.forward)
             buttons.append([button(f"{i}. {label}", "open", r.material)])
@@ -494,23 +514,65 @@ def reserve(session: TaskSession, now: datetime) -> Dispatch | None:
         return None
 
 
-def delivered(database: str, pending: Dispatch, status: str) -> None:
-    with psycopg.connect(database) as db:
+def delivered(
+    session: TaskSession, pending: Dispatch, status: str, message: int | None
+) -> None:
+    with psycopg.connect(session.database) as db:
+        if not knowledge.settings(db, session).enabled:
+            message = None
         db.execute(
-            """UPDATE capture_reports SET delivery=%s
+            """UPDATE capture_reports SET delivery=%s,knowledge_message=%s,knowledge_text=%s
             WHERE period=%s AND private=%s AND attempt=%s AND delivery='unknown'""",
-            (status, pending.period, pending.private, pending.attempt),
+            (
+                status,
+                message,
+                pending.report.text if message else None,
+                pending.period,
+                pending.private,
+                pending.attempt,
+            ),
         )
 
 
 async def send_reports(bot: Bot, session: TaskSession, now: datetime) -> None:
     while pending := await asyncio.to_thread(reserve, session, now):
+        message = None
         try:
-            await pending.report.send(bot, session.owner_id, session.database)
+            message = await pending.report.send(bot, session.owner_id, session.database)
         except (TelegramNetworkError, TelegramServerError, ClientDecodeError, OSError):
             continue
         except TelegramAPIError:
             status = "rejected"
         else:
             status = "confirmed"
-        await asyncio.to_thread(delivered, session.database, pending, status)
+        await asyncio.to_thread(delivered, session, pending, status, message)
+
+
+def report_updates(db: Connection, session: TaskSession) -> list[tuple[int, Receipt]]:
+    results = []
+    for period, private, message, previous, quiet in db.execute(
+        """SELECT period,private,knowledge_message,knowledge_text,quiet_time
+        FROM capture_reports JOIN capture_periods USING(period)
+        WHERE bot_id=%s AND owner_id=%s AND delivery='confirmed' AND knowledge_message IS NOT NULL
+        FOR UPDATE OF capture_reports SKIP LOCKED""",
+        session[2:],
+    ):
+        rows = entries(db, session, period, private)
+        updated = summary(
+            db, session, rows, period, private, "Итог дня" if quiet else "Сбор завершён"
+        )
+        # Claim before editing. A lost Telegram response must never trigger a new report.
+        waiting = any(row.state == "В работе" for row in rows)
+        db.execute(
+            """UPDATE capture_reports SET knowledge_message=%s,knowledge_text=%s
+            WHERE period=%s AND private=%s""",
+            (
+                message if waiting else None,
+                updated.text if waiting else None,
+                period,
+                private,
+            ),
+        )
+        if rows and updated.text != previous:
+            results.append((message, updated))
+    return results

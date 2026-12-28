@@ -30,7 +30,12 @@ from second_brain.article_images import MISSING, collect, publish_images
 from second_brain.article_paths import IMAGES, source_folder
 from second_brain.article_retry import changed, controls, preserve
 from second_brain.bulk import assign, grouped, routine_success
-from second_brain.delivery import Capture, MessageKey, register_capture
+from second_brain.delivery import (
+    Capture,
+    MessageKey,
+    register_capture,
+    register_receipt,
+)
 from second_brain.forwards import forward_controls, process_forward
 from second_brain.link_collections import result as collection_result
 from second_brain.material_card import can_publish, material_button, material_card
@@ -313,7 +318,23 @@ async def process_article(
                     result = await asyncio.to_thread(
                         material_card, db, job.identifier, result
                     )
-                await result.send(bot, owner_id, database)
+                message = await result.send(bot, owner_id, database)
+                if (
+                    message
+                    and result.markup
+                    and not grouped_job
+                    and not job.collection_id
+                ):
+                    await asyncio.to_thread(
+                        register_receipt,
+                        db,
+                        job.identifier,
+                        (
+                            message,
+                            result.text,
+                            result.markup.model_dump_json(exclude_none=True),
+                        ),
+                    )
         except (TelegramAPIError, OSError) as exc:
             await asyncio.to_thread(
                 db.execute,

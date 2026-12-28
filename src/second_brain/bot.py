@@ -30,7 +30,7 @@ from aiogram.types import (
     Update,
 )
 
-from second_brain import knowledge_chat, material_policy, progress
+from second_brain import knowledge, knowledge_chat, material_policy, progress
 from second_brain.ai import AI, BudgetWarning, Provider
 from second_brain.ai_menu import ai_menu
 from second_brain.ai_provider import configured_provider
@@ -1642,7 +1642,13 @@ def create_dispatcher(
                     owner_id, answer, entities=heading(answer), reply_markup=markup
                 )
             if (
-                kind == "note"
+                (
+                    kind == "note"
+                    or (
+                        kind == "task"
+                        and knowledge.study_task(task.properties, task.text)
+                    )
+                )
                 and markup
                 and (type(delivered) is int or isinstance(delivered, Message))
             ):

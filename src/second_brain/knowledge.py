@@ -9,11 +9,11 @@ import psycopg
 from psycopg.types.json import Jsonb
 from ruamel.yaml.error import YAMLError
 
-from second_brain.privacy import privacy_mode
+from second_brain.privacy import open_folder, privacy_mode
 from second_brain.search_documents import Document, scan
-from second_brain.task_versions import Connection, TaskSession
+from second_brain.task_versions import Connection, TaskSession, head, remember
 from second_brain.task_write import patch_header, replace_document
-from second_brain.tasks import frontmatter
+from second_brain.tasks import frontmatter, parse_task
 from second_brain.vault import read_document
 
 type Labels = dict[str, list[str]]
@@ -44,6 +44,7 @@ def initialize(db: Connection) -> None:
             origins jsonb NOT NULL DEFAULT '{}', pending boolean NOT NULL,
             PRIMARY KEY(bot_id,owner_id,note_id)
         );
+        ALTER TABLE knowledge_notes ADD COLUMN IF NOT EXISTS source_stamp text;
         CREATE TABLE IF NOT EXISTS knowledge_operations (
             bot_id bigint, owner_id bigint, note_id uuid, operation uuid PRIMARY KEY,
             path text NOT NULL, before_hash text NOT NULL, after_hash text NOT NULL,
@@ -51,6 +52,7 @@ def initialize(db: Connection) -> None:
             status text NOT NULL DEFAULT 'pending', manual boolean NOT NULL,
             created timestamptz NOT NULL DEFAULT now()
         );
+        ALTER TABLE knowledge_operations ADD COLUMN IF NOT EXISTS inherited_from uuid;
         CREATE INDEX IF NOT EXISTS knowledge_operations_by_note ON knowledge_operations
             (bot_id,owner_id,note_id,status);
         CREATE TABLE IF NOT EXISTS knowledge_suggestions (
@@ -104,10 +106,14 @@ def configure(
     db: Connection, session: TaskSession, vocabulary: Labels, enabled: bool
 ) -> None:
     if enabled and not settings(db, session).enabled:
-        for doc in scan(db, session).documents.values():
+        documents = scan(db, session).documents
+        for doc in documents.values():
             if eligible(doc):
                 try:
-                    observe(db, session, doc, baseline=True)
+                    state = observe(db, session, doc, baseline=True)
+                    if source := reading_source(doc, documents):
+                        state.source_stamp = source_stamp(session, doc, source)
+                        state.save(db, session, doc.id)
                 except INVALID:
                     continue
     db.execute(
@@ -153,16 +159,73 @@ INVALID = (
 )
 
 
+def study_task(fields: dict[str, object], body: str) -> bool:
+    return (
+        fields.get("status") == "active"
+        and "repeat" not in fields
+        and "series_id" not in fields
+        and bool(
+            re.match(
+                r"(?:(?:сегодня|завтра|послезавтра|утром|вечером|в \d{1,2}(?::\d\d)?)\s+)*"
+                r"(?:изучить|изучать|исследовать|разобрать|разобраться|прочитать|почитать|study|research|read|learn)\b",
+                body.strip(),
+                re.IGNORECASE,
+            )
+        )
+    )
+
+
 def eligible(doc: Document) -> bool:
-    return doc.kind == "note" and not any(
+    if doc.kind == "task":
+        if not study_task(doc.fields, doc.body):
+            return False
+    elif doc.kind not in {"note", "article", "bookmark", "forward"}:
+        return False
+    return not any(
         p.casefold() in {"09 архив", "архив", "archive", "trash", "корзина"}
         or p.startswith(".")
         for p in doc.path.parts[:-1]
     )
 
 
+def reading_source(doc: Document, documents: dict[UUID, Document]) -> Document | None:
+    if doc.kind != "task" or "source_id" not in doc.fields:
+        return None
+    source = documents[UUID(str(doc.fields["source_id"]))]
+    if source.kind == "task" or not eligible(source):
+        raise ValueError("Invalid reading source")
+    return source
+
+
+def protected(session: TaskSession, doc: Document) -> bool:
+    # The projected privacy includes ancestors. The destination itself must be closed.
+    return bool(doc.fields.get("private")) or not open_folder(
+        session.vault, doc.path.parent
+    )
+
+
+def source_stamp(session: TaskSession, doc: Document, source: Document) -> str:
+    values = (
+        source.id,
+        labels(source)["categories"],
+        source.private,
+        protected(session, doc),
+    )
+    return sha256(repr(values).encode()).hexdigest()
+
+
 def text(doc: Document) -> str:
-    return " ".join((str(doc.fields.get("title", "")) + " " + doc.body).split())
+    body = doc.body
+    if doc.fields.get("source_kind") == "github":
+        body = body.replace("Языки и технологии — нет сведений", "")
+    if doc.kind == "bookmark":
+        body = body.removeprefix(str(doc.fields.get("reason", "")))
+    return " ".join(
+        " ".join(
+            [str(doc.fields.get(k, "")) for k in ("title", "comment", "transcript")]
+            + [body]
+        ).split()
+    )
 
 
 def content(doc: Document) -> str:
@@ -184,6 +247,17 @@ def labels(doc: Document) -> Labels:
     return result
 
 
+def caption(values: Labels) -> str:
+    lines = []
+    if values["categories"]:
+        lines.append(
+            "📂 " + " · ".join(v.replace("/", " → ") for v in values["categories"][:2])
+        )
+    if values["tags"]:
+        lines.append("🏷 " + " · ".join(values["tags"][:5]))
+    return "\n".join(lines)
+
+
 def normalized(value: str) -> str:
     return " ".join(value.casefold().split())
 
@@ -203,6 +277,8 @@ class State:
     blocked: Labels = field(default_factory=dict)
     origins: dict[str, dict[str, str]] = field(default_factory=dict)
 
+    source_stamp: str | None = None
+
     def update(self, current: Labels, operation: UUID | None = None) -> None:
         for key, removed in difference(self.observed, current).items():
             for value in removed:
@@ -220,10 +296,10 @@ class State:
 
     def save(self, db: Connection, session: TaskSession, identifier: UUID) -> None:
         db.execute(
-            """INSERT INTO knowledge_notes(bot_id,owner_id,note_id,content,observed,pending,blocked,origins)
-            VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
+            """INSERT INTO knowledge_notes(bot_id,owner_id,note_id,content,observed,pending,blocked,origins,source_stamp)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT(bot_id,owner_id,note_id) DO UPDATE SET content=excluded.content,
-            observed=excluded.observed,pending=excluded.pending,blocked=excluded.blocked,origins=excluded.origins""",
+            observed=excluded.observed,pending=excluded.pending,blocked=excluded.blocked,origins=excluded.origins,source_stamp=excluded.source_stamp""",
             (
                 *session[2:],
                 identifier,
@@ -232,11 +308,42 @@ class State:
                 self.pending,
                 Jsonb(self.blocked),
                 Jsonb(self.origins),
+                self.source_stamp,
             ),
         )
 
 
-def complete(db: Connection, operation: UUID) -> None:
+def complete(
+    db: Connection, session: TaskSession, operation: UUID, doc: Document, updated: bytes
+) -> None:
+    if doc.kind == "task":
+        key = (*session[2:], doc.id)
+        task = parse_task(doc.path, updated)
+        version = head(db, key)
+        if version and not version.conflict and version.path == str(doc.path):
+            if db.execute(
+                "SELECT 1 FROM knowledge_operations WHERE operation=%s AND before_hash=%s",
+                (operation, version.version),
+            ).fetchone():
+                remember(db, key, task, local_edit=True)
+            # Preserve live reminder and card controls across a label-only change.
+            db.execute(
+                """UPDATE task_actions a SET version=o.after_hash FROM knowledge_operations o
+                  WHERE o.operation=%s AND a.bot_id=o.bot_id AND a.owner_id=o.owner_id
+                  AND a.task_id=o.note_id AND a.path=o.path AND a.version=o.before_hash
+                  AND NOT a.finished AND a.clicked IS NULL AND a.decision IS NULL
+                  AND a.action IN ('open','completed','snooze','snooze15','reschedule','reminders','confirm_cancel')""",
+                (operation,),
+            )
+    if doc.kind == "bookmark":
+        # A retry checks the entire bookmark against its last published bytes.
+        db.execute(
+            """UPDATE article_jobs j SET content=%s
+            FROM knowledge_operations o WHERE o.operation=%s AND j.note_id=o.note_id
+            AND j.path=o.path AND j.bookmark AND j.notified AND j.previous IS NULL
+            AND encode(sha256(convert_to(j.content,'UTF8')),'hex')=o.before_hash""",
+            (updated.decode(), operation),
+        )
     db.execute(
         """UPDATE capture_creations c SET version=o.after_hash
         FROM knowledge_operations o WHERE o.operation=%s AND c.item=o.note_id
@@ -254,7 +361,7 @@ def observe(
 ) -> State:
     key = (*session[2:], doc.id)
     row = db.execute(
-        """SELECT content,observed,pending,blocked,origins FROM knowledge_notes
+        """SELECT content,observed,pending,blocked,origins,source_stamp FROM knowledge_notes
                     WHERE bot_id=%s AND owner_id=%s AND note_id=%s""",
         key,
     ).fetchone()
@@ -268,9 +375,13 @@ def observe(
     ).fetchone()
     if interrupted:
         operation, after = interrupted
-        if sha256(read_document(session.vault, doc.path)).hexdigest() == after:
+        db.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (str(doc.id),)
+        )
+        published = read_document(session.vault, doc.path)
+        if sha256(published).hexdigest() == after:
             state.update(current, operation)
-            complete(db, operation)
+            complete(db, session, operation, doc, published)
             state.pending = False
         else:
             db.execute(
@@ -286,7 +397,14 @@ def observe(
         state.pending = False
     if (
         not row
-        or (state.content, state.observed, state.pending, state.blocked, state.origins)
+        or (
+            state.content,
+            state.observed,
+            state.pending,
+            state.blocked,
+            state.origins,
+            state.source_stamp,
+        )
         != row
         or interrupted
     ):
@@ -303,6 +421,7 @@ def apply(
     reason: str,
     *,
     manual: bool = False,
+    source: Document | None = None,
 ) -> UUID | None:
     """Commit intent before publication. Caller holds the session lock until commit."""
     changes = {k: v for k, v in target.items() if v != state.observed.get(k, [])}
@@ -330,8 +449,8 @@ def apply(
     mode = privacy_mode(db, *session[2:])[0]
     db.execute(
         """INSERT INTO knowledge_operations
-        (bot_id,owner_id,note_id,operation,path,before_hash,after_hash,added,removed,reason,manual)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (bot_id,owner_id,note_id,operation,path,before_hash,after_hash,added,removed,reason,manual,inherited_from)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (
             *session[2:],
             doc.id,
@@ -343,22 +462,46 @@ def apply(
             Jsonb(difference(state.observed, target)),
             reason,
             manual,
+            source.id if source else None,
         ),
     )
     db.commit()
     db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (str(doc.id),))
 
     def authorized() -> bool:
+        if doc.kind == "task":
+            current = head(db, (*session[2:], doc.id))
+            if (
+                not current
+                or current.conflict
+                or current.path != str(doc.path)
+                or current.version != sha256(raw).hexdigest()
+            ):
+                return False
+        # A retry cannot start between the final state check and publication.
+        db.execute(
+            "SELECT note_id FROM article_jobs WHERE note_id=ANY(%s) ORDER BY note_id FOR SHARE",
+            ([doc.id, *doc.sources],),
+        )
+        if waiting_sources(db, session).intersection((doc.id, *doc.sources)):
+            return False
+        live = scan(db, session).documents
+        if source and (
+            live.get(source.id) != source
+            or source.private
+            and not protected(session, doc)
+        ):
+            return False
         return (
             settings(db, session).enabled
             and privacy_mode(db, *session[2:])[0] == mode
-            and scan(db, session).documents.get(doc.id) == doc
+            and live.get(doc.id) == doc
         )
 
     replace_document(session.vault, doc.path, raw, updated, authorize=authorized)
     state.update(target, operation)
     state.save(db, session, doc.id)
-    complete(db, operation)
+    complete(db, session, operation, doc, updated)
     return operation
 
 
@@ -384,6 +527,76 @@ def suggest(
     )
 
 
+def inherit(
+    db: Connection,
+    session: TaskSession,
+    doc: Document,
+    state: State,
+    vocabulary: Labels,
+    source: Document,
+) -> UUID | None:
+    state.source_stamp = source_stamp(session, doc, source)
+    categories = state.observed["categories"].copy()
+    restricted = source.private and not protected(session, doc)
+    source_categories = [] if restricted else labels(source)["categories"]
+    inherited = {
+        str(op)
+        for (op,) in db.execute(
+            """SELECT operation FROM knowledge_operations WHERE bot_id=%s AND owner_id=%s
+               AND note_id=%s AND status='applied' AND inherited_from IS NOT NULL""",
+            (*session[2:], doc.id),
+        )
+    }
+    disputed = [
+        value
+        for value in categories
+        if state.origins.get("categories", {}).get(value) in inherited
+        and value not in source_categories
+    ]
+    db.execute(
+        """DELETE FROM knowledge_suggestions WHERE bot_id=%s AND owner_id=%s AND note_id=%s
+           AND field='remove:categories' AND status='pending' AND
+           (private<>%s OR NOT (value=ANY(%s)))""",
+        (*session[2:], doc.id, doc.private, disputed),
+    )
+    for value in disputed:
+        suggest(
+            db,
+            session,
+            doc,
+            "remove:categories",
+            value,
+            "Источник стал приватным"
+            if restricted
+            else "Категория удалена из источника",
+        )
+    if not restricted:
+        excluded = set(map(normalized, categories)) | set(
+            state.blocked.get("categories", [])
+        )
+        for value in source_categories:
+            if value in vocabulary["categories"] and normalized(value) not in excluded:
+                if disputed:
+                    suggest(
+                        db,
+                        session,
+                        doc,
+                        "categories",
+                        value,
+                        "Категории источника изменились",
+                    )
+                else:
+                    categories.append(value)
+                excluded.add(normalized(value))
+    target = {**state.observed, "categories": categories}
+    operation = apply(
+        db, session, doc, state, target, "Категории источника", source=source
+    )
+    state.pending = False
+    state.save(db, session, doc.id)
+    return operation
+
+
 def classify(
     db: Connection,
     session: TaskSession,
@@ -391,6 +604,10 @@ def classify(
     state: State,
     vocabulary: Labels,
 ) -> UUID | None:
+    if doc.kind == "task" and "source_id" in doc.fields:
+        source = reading_source(doc, scan(db, session).documents)
+        assert source is not None
+        return inherit(db, session, doc, state, vocabulary, source)
     material = text(doc)
     body = normalized(
         re.sub(r"https?://\S+|!\[\[.*?\]\]|\x60[^\x60]*\x60", " ", material)
@@ -443,6 +660,19 @@ def classify(
     return operation
 
 
+def waiting_sources(db: Connection, session: TaskSession) -> set[UUID]:
+    return {
+        row[0]
+        for row in db.execute(
+            """SELECT note_id FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
+            WHERE bot_id=%s AND chat_id=%s AND (NOT answered OR NOT notified OR partial
+            OR EXISTS (SELECT FROM source_revisions r WHERE r.note_id=telegram_captures.note_id
+            AND r.state IN ('publishing','resume')))""",
+            session[2:],
+        )
+    }
+
+
 def process(session: TaskSession) -> None:
     with psycopg.connect(session.database) as db:
         if not settings(db, session).enabled:
@@ -452,32 +682,38 @@ def process(session: TaskSession) -> None:
         if not config.enabled:
             return
         snapshot = scan(db, session)
-        waiting = {
-            row[0]
-            for row in db.execute(
-                """SELECT note_id FROM telegram_captures
-            WHERE bot_id=%s AND chat_id=%s AND NOT answered""",
-                session[2:],
-            )
-        }
+        waiting = waiting_sources(db, session)
         verified = {
-            identifier: (digest, values)
-            for identifier, digest, values in db.execute(
-                """SELECT note_id,content,observed FROM knowledge_notes n
+            identifier: (digest, values, stamp)
+            for identifier, digest, values, stamp in db.execute(
+                """SELECT note_id,content,observed,source_stamp FROM knowledge_notes n
             WHERE bot_id=%s AND owner_id=%s AND NOT pending AND NOT EXISTS
                 (SELECT 1 FROM knowledge_operations o WHERE o.note_id=n.note_id AND o.status='pending')
             """,
                 session[2:],
             )
         }
-        for doc in snapshot.documents.values():
-            if not eligible(doc) or doc.id in waiting:
+        # Classify sources first so a new reading task can inherit in the same pass.
+        refreshed = False
+        for doc in sorted(snapshot.documents.values(), key=lambda d: d.kind == "task"):
+            if (
+                not eligible(doc)
+                or doc.id in waiting
+                or waiting.intersection(doc.sources)
+            ):
                 continue
             try:
-                if verified.get(doc.id) == (content(doc), labels(doc)):
+                if doc.kind == "task" and "source_id" in doc.fields and not refreshed:
+                    snapshot = scan(db, session, snapshot)
+                    refreshed = True
+                source = reading_source(doc, snapshot.documents)
+                stamp = source_stamp(session, doc, source) if source else None
+                if verified.get(doc.id) == (content(doc), labels(doc), stamp):
                     continue
                 state = observe(db, session, doc)
-                if state.pending:
+                if source and (state.pending or state.source_stamp != stamp):
+                    inherit(db, session, doc, state, config.vocabulary, source)
+                elif state.pending:
                     classify(db, session, doc, state, config.vocabulary)
                 db.commit()
             except INVALID:
