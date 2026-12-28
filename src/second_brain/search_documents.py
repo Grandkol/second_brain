@@ -15,7 +15,7 @@ from ruamel.yaml.error import YAMLError
 from second_brain.article_http import Unavailable, check_url
 from second_brain.privacy import open_folder, reply_sources
 from second_brain.task_versions import Connection, TaskSession
-from second_brain.tasks import frontmatter
+from second_brain.tasks import frontmatter, parse_task
 from second_brain.vault import read_document, walk_active
 
 
@@ -34,7 +34,7 @@ class Document:
         return str(self.fields.get("type", "note"))
 
     def saved(self, zone: str) -> date | None:
-        value = self.fields.get("created") or self.fields.get("saved_at")
+        value = self.fields.get("saved_at") or self.fields.get("created")
         if value is None:
             return None
         try:
@@ -84,6 +84,13 @@ def passages(doc: Document) -> Iterator[Passage]:
         "published",
         "year",
         "source_kind",
+        "revision",
+        "duration",
+        "video_id",
+        "completeness",
+        "publication_ids",
+        "reason",
+        "final_url",
         "original_message",
         "transcript",
         "comment",
@@ -104,7 +111,11 @@ def passages(doc: Document) -> Iterator[Passage]:
             if name:
                 yield Passage("repository", "", 0, len(name), name)
     for first, last, section, field in sections(doc):
-        for block in re.finditer(r"[^\n]+(?:\n[^\n]+)*", doc.body[first:last]):
+        # Empty lines split the block without shifting offsets in the original.
+        content = re.sub(
+            r"!\[\[[^\]\n]+\]\]", lambda m: "\n" * len(m[0]), doc.body[first:last]
+        )
+        for block in re.finditer(r"[^\n]+(?:\n[^\n]+)*", content):
             start = first + block.start()
             while start < first + block.end():
                 end = min(start + 1200, first + block.end())
@@ -116,19 +127,14 @@ def passages(doc: Document) -> Iterator[Passage]:
                     if split > start:
                         end = split + 1
                 text = doc.body[start:end]
-                if text.strip() and not text.startswith("![["):
+                if text.strip():
                     yield Passage(field, section, start, end, text)
                 start = end
 
 
-def sections(doc: Document) -> Iterator[tuple[int, int, str, str]]:
-    headings: dict[int, str] = {}
+def prose_lines(body: str) -> Iterator[tuple[int, str]]:
     fence = ""
-    start = 0
-    field = {"article": "author", "forward": "author", "summary": "summary"}.get(
-        doc.kind, "body"
-    )
-    for line in re.finditer(r"^.*$", doc.body, re.MULTILINE):
+    for line in re.finditer(r"^.*$", body, re.MULTILINE):
         text = line[0].lstrip(" ")
         if fence:
             if text.startswith(fence) and not text.strip(fence[0]).strip():
@@ -137,16 +143,34 @@ def sections(doc: Document) -> Iterator[tuple[int, int, str, str]]:
         if marker := re.match(r"`{3,}|~{3,}", text):
             fence = marker[0]
             continue
+        if not line[0].startswith(("    ", "\t")):
+            yield line.start(), text
+
+
+def sections(doc: Document) -> Iterator[tuple[int, int, str, str]]:
+    headings: dict[int, str] = {}
+    start = 0
+    field = {"article": "author", "forward": "author", "summary": "summary"}.get(
+        doc.kind, "body"
+    )
+    boundary = len(doc.body)
+    if doc.kind == "bookmark":
+        boundary = 0
+    elif field == "author":
+        marker = "!" + str(doc.fields.get("summary_link", ""))
+        if marker != "!" and marker in doc.body:
+            boundary = doc.body.rindex(marker) + len(marker)
+        elif isinstance(length := doc.fields.get("source_length"), int):
+            boundary = length
+    for offset, text in prose_lines(doc.body):
         if heading := re.match(r"^(#{1,6})[ \t]+(.+)", text):
-            if line.start() > start:
-                yield start, line.start(), " › ".join(headings.values()), field
-            start = line.start()
+            if offset > start:
+                yield start, offset, " › ".join(headings.values()), field
+            start = offset
             level = len(heading[1])
             headings = {n: s for n, s in headings.items() if n < level}
             headings[level] = heading[2].strip()
-            if headings[level] == "Мой комментарий" and start >= int(
-                str(doc.fields.get("source_length", 0))
-            ):
+            if headings[level] == "Мой комментарий" and start >= boundary:
                 field = "comment"
     yield start, len(doc.body), " › ".join(headings.values()), field
 
@@ -174,7 +198,22 @@ class Snapshot:
     incomplete: bool
 
 
-def scan(db: Connection, session: TaskSession) -> Snapshot:
+def indexed_words(db: Connection, session: TaskSession) -> dict[UUID, str]:
+    return dict(
+        db.execute(
+            """SELECT document_id,version FROM search_passages
+               WHERE bot_id=%s AND owner_id=%s AND field='title'""",
+            (session.bot_id, session.owner_id),
+        )
+    )
+
+
+def scan(
+    db: Connection, session: TaskSession, previous: Snapshot | None = None
+) -> Snapshot:
+    cached = (
+        {doc.version: doc for doc in previous.documents.values()} if previous else {}
+    )
     vault = session.vault
     if vault.resolve() != vault:
         raise OSError("Unsafe vault")
@@ -199,17 +238,12 @@ def scan(db: Connection, session: TaskSession) -> Snapshot:
                 continue
             try:
                 raw = read_document(vault, path)
-                fields, body = frontmatter(raw)
-                if fields.get("type", "note") not in (
-                    "note",
-                    "task",
-                    "article",
-                    "bookmark",
-                    "project",
-                    "forward",
-                    "summary",
-                ):
-                    continue
+                version = sha256(bytes(path) + b"\0" + raw).hexdigest()
+                known = cached.get(version)
+                if known:
+                    fields, body = known.fields, known.body
+                else:
+                    fields, body = frontmatter(raw)
                 identifier = UUID(str(fields["id"]))
                 duplicate = identifier in seen
                 seen.add(identifier)
@@ -221,6 +255,38 @@ def scan(db: Connection, session: TaskSession) -> Snapshot:
                     documents.pop(identifier, None)
                     incomplete = True
                     continue
+                if fields.get("type", "note") not in (
+                    "note",
+                    "task",
+                    "article",
+                    "bookmark",
+                    "project",
+                    "forward",
+                    "summary",
+                ):
+                    continue
+                if fields.get("type") == "task" and not known:
+                    parse_task(path, raw)
+                # A later Telegram comment is appended without changing the
+                # header. Trust the captured length only for a matching prefix.
+                if (
+                    not known
+                    and fields.get("type") in ("forward", "article")
+                    and "source_length" not in fields
+                    and "summary_link" not in fields
+                    and "\n\n## Мой комментарий\n" in body
+                ):
+                    saved = db.execute(
+                        """SELECT content FROM article_jobs JOIN telegram_captures USING(note_id)
+                           WHERE bot_id=%s AND chat_id=%s AND note_id=%s AND content IS NOT NULL""",
+                        (session.bot_id, session.owner_id, identifier),
+                    ).fetchone()
+                    if saved:
+                        original = saved[0].partition("\n---\n")[2]
+                        if original and body.startswith(
+                            original + "\n\n## Мой комментарий\n"
+                        ):
+                            fields = fields | {"source_length": len(original)}
                 size = fields.get("source_length", 0)
                 if type(size) is not int or not 0 <= size <= len(body) or b"\0" in raw:
                     raise ValueError("Invalid source")
@@ -235,7 +301,7 @@ def scan(db: Connection, session: TaskSession) -> Snapshot:
                             raise ValueError("Invalid metadata")
                 documents[identifier] = Document(
                     identifier,
-                    sha256(bytes(path) + b"\0" + raw).hexdigest(),
+                    version,
                     path,
                     fields,
                     body,

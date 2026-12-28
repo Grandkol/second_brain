@@ -1,11 +1,17 @@
 """PostgreSQL index derived from Markdown."""
 
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 
 from second_brain import search_vectors
-from second_brain.search_documents import Document, Passage, passages, scan
+from second_brain.search_documents import (
+    Document,
+    Passage,
+    indexed_words,
+    passages,
+    scan,
+)
 from second_brain.task_versions import Connection, TaskSession
 
 
@@ -31,15 +37,13 @@ def initialize_search(db: Connection) -> None:
         )
     """)
 
-
-def indexed_words(db: Connection, session: TaskSession) -> dict[UUID, str]:
-    return dict(
-        db.execute(
-            """SELECT document_id,version FROM search_passages
-               WHERE bot_id=%s AND owner_id=%s AND field='title'""",
-            (session.bot_id, session.owner_id),
-        )
-    )
+    db.execute("""
+        ALTER TABLE search_pending
+        ADD COLUMN IF NOT EXISTS lease uuid,
+        ADD COLUMN IF NOT EXISTS available_at timestamptz NOT NULL DEFAULT now(),
+        ADD COLUMN IF NOT EXISTS attempts int NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS outcomes text[] NOT NULL DEFAULT '{}'
+    """)
 
 
 def reconcile(
@@ -70,7 +74,8 @@ def reconcile(
             """INSERT INTO search_pending(bot_id,owner_id,document_id,version)
                SELECT %s,%s,* FROM unnest(%s::uuid[], %s::text[])
                ON CONFLICT(bot_id,owner_id,document_id) DO UPDATE
-               SET version=excluded.version,queued_at=now()
+               SET version=excluded.version,queued_at=now(),available_at=now(),
+                   lease=NULL,attempts=0,outcomes='{}'
                WHERE search_pending.version<>excluded.version""",
             (*owner, list(changes), list(changes.values())),
         )
@@ -127,35 +132,62 @@ def refresh_words(
 ) -> dict[UUID, Document] | None:
     owner = session.bot_id, session.owner_id
     with psycopg.connect(session.database, autocommit=True) as db:
-        # A dropped session releases the lock, leaving unfinished work on disk.
-        if db.execute(
-            "SELECT pg_try_advisory_lock(hashtextextended(%s,0))",
-            (lock_key(session),),
-        ).fetchone() != (True,):
-            return None
-        documents = scan(db, session).documents
+        db.execute("SET idle_in_transaction_session_timeout='15s'")
+        snapshot = scan(db, session)
+        documents = snapshot.documents
+        lease = uuid4()
         with db.transaction():
+            if db.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))",
+                (lock_key(session),),
+            ).fetchone() != (True,):
+                return None
             reconcile(db, session, documents)
-        pending = db.execute(
-            """SELECT document_id FROM search_pending WHERE bot_id=%s AND owner_id=%s
-               ORDER BY queued_at,document_id LIMIT %s""",
-            (*owner, batch_size),
-        ).fetchall()
-        if pending:
-            prepared = {key: list(passages(documents[key])) for (key,) in pending}
-            current = scan(db, session).documents
-            ready = {
-                k: parts
-                for k, parts in prepared.items()
-                if k in current
-                and current[k].version == documents[k].version
-                and current[k].private == documents[k].private
-            }
-            if ready:
+            pending = db.execute(
+                """WITH work AS (
+                    SELECT document_id FROM search_pending
+                    WHERE bot_id=%s AND owner_id=%s AND available_at<=now()
+                    ORDER BY queued_at,document_id LIMIT %s FOR UPDATE SKIP LOCKED
+                )
+                UPDATE search_pending SET
+                    lease=%s, available_at=now()+interval '1 minute', attempts=attempts+1,
+                    outcomes=CASE WHEN lease IS NULL THEN outcomes
+                                  ELSE array_append(outcomes,'expired') END
+                WHERE bot_id=%s AND owner_id=%s AND document_id IN (SELECT * FROM work)
+                RETURNING document_id""",
+                (*owner, batch_size, lease, *owner),
+            ).fetchall()
+        if not pending:
+            return documents
+        prepared = {key: list(passages(documents[key])) for (key,) in pending}
+        current = scan(db, session, snapshot).documents
+        for key, parts in prepared.items():
+            try:
                 with db.transaction():
-                    publish(db, session, ready, current)
-            documents = current
-        return documents
+                    db.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                        (lock_key(session),),
+                    )
+                    if not db.execute(
+                        """SELECT 1 FROM search_pending WHERE bot_id=%s AND owner_id=%s
+                           AND document_id=%s AND lease=%s AND available_at>now() FOR UPDATE""",
+                        (*owner, key, lease),
+                    ).fetchone():
+                        continue
+                    if current.get(key) == documents[key]:
+                        publish(db, session, {key: parts}, current)
+                        continue
+                outcome = "changed"
+            except psycopg.Error as error:
+                outcome = error.sqlstate or "database"
+            db.execute(
+                """UPDATE search_pending SET lease=NULL, queued_at=now(),
+                   available_at=now()+interval '5 seconds',
+                   outcomes=array_append(outcomes,%s)
+                   WHERE bot_id=%s AND owner_id=%s AND document_id=%s AND lease=%s""",
+                (outcome, *owner, key, lease),
+            )
+        return current
 
 
 def lexical(

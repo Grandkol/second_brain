@@ -24,6 +24,7 @@ from second_brain.notes import (
 from second_brain.preferences import read_preferences
 from second_brain.privacy import open_folder, privacy_mode
 from second_brain.reminders import reconcile
+from second_brain.search_documents import scan
 from second_brain.series import parse_task_schedule
 from second_brain.task_actions import action_buttons
 from second_brain.task_versions import Connection, TaskSession, remember
@@ -136,8 +137,12 @@ def private_task(db: Connection, session: TaskSession, note: Note) -> bool:
         private_folder = not open_folder(session.vault, TASKS)
     except FileNotFoundError:
         private_folder = False
+    # Include Telegram replies and album parents, also on publication and recovery.
+    source = scan(db, session).documents.get(note.identifier)
     return (
-        note.private
+        source is None
+        or source.private
+        or note.private
         or private_folder
         or privacy_mode(db, session.bot_id, session.owner_id)[0]
     )

@@ -35,7 +35,9 @@ def nearest(
     rows = db.execute(
         """
         WITH scores AS MATERIALIZED (
-            SELECT document_id,version,field,first_char,last_char,origin,heading,
+            SELECT document_id,
+                   max(version) FILTER (WHERE field='$document') OVER (PARTITION BY document_id) AS version,
+                   field,first_char,last_char,origin,heading,
                    1-(embedding <=> %(query)s::vector) AS score
             FROM search_vectors
             WHERE bot_id=%(bot)s AND owner_id=%(owner)s AND model=%(model)s

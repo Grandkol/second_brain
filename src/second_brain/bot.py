@@ -209,9 +209,12 @@ def create_dispatcher(
             or message.sender_chat is not None
         ):
             return
-        if database and await search.message(
-            bot, TaskSession(database, vault, bot.id, owner_id), message
-        ):
+        try:
+            if database and await search.message(
+                bot, TaskSession(database, vault, bot.id, owner_id), message
+            ):
+                return
+        except TelegramAPIError:
             return
         if database and (message.forward_origin or message.forward_date):
             try:
@@ -273,7 +276,7 @@ def create_dispatcher(
                 zone,
                 prompted is None,
                 message.reply_to_message.message_id
-                if message.reply_to_message
+                if message.reply_to_message and not prompted
                 else -1
                 if message.external_reply
                 else None,
@@ -472,7 +475,7 @@ def create_dispatcher(
                 zone,
                 False,
                 message.reply_to_message.message_id
-                if message.reply_to_message
+                if message.reply_to_message and not prompted
                 else -1
                 if message.external_reply
                 else None,
@@ -523,7 +526,7 @@ def create_dispatcher(
                 zone,
                 command is None and prompted is None,
                 message.reply_to_message.message_id
-                if message.reply_to_message
+                if message.reply_to_message and not prompted
                 else -1
                 if message.external_reply
                 else None,
@@ -773,12 +776,13 @@ def create_dispatcher(
         if data == "search" or data.startswith("search:"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
-            await search.choose(
-                bot,
-                TaskSession(database, vault, bot.id, owner_id),
-                message.message_id,
-                data,
-            )
+            with suppress(TelegramAPIError):
+                await search.choose(
+                    bot,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    message.message_id,
+                    data,
+                )
             return
         if match := re.fullmatch(r"set:([0-9a-f]{32}):(\d{1,4})", data):
             with suppress(TelegramAPIError, OSError):

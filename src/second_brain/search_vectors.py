@@ -10,7 +10,13 @@ from uuid import UUID
 import psycopg
 
 from second_brain import embeddings
-from second_brain.search_documents import Document, passages, scan, sections
+from second_brain.search_documents import (
+    Document,
+    indexed_words,
+    passages,
+    scan,
+    sections,
+)
 from second_brain.task_versions import Connection, TaskSession
 
 
@@ -109,15 +115,7 @@ def build(
             owner,
         )
         ready = indexed(db, session, model.key)
-        lexical: dict[UUID, str] = dict(
-            db.execute(
-                """
-            SELECT document_id,version FROM search_passages
-            WHERE bot_id=%s AND owner_id=%s AND field='title'
-        """,
-                (session.bot_id, session.owner_id),
-            )
-        )
+        lexical = indexed_words(db, session)
         pending = (
             d
             for d in documents.values()
@@ -168,32 +166,65 @@ def publish(
             """
             SELECT FROM search_passages
             WHERE bot_id=%s AND owner_id=%s AND document_id=%s
-              AND field='title' AND version=%s FOR SHARE
+              AND field='title' AND version=%s FOR UPDATE
         """,
             (session.bot_id, session.owner_id, doc.id, doc.version),
         ).fetchall():
             return
-        db.execute(
-            """
-            DELETE FROM search_vectors WHERE bot_id=%s AND owner_id=%s AND model=%s AND document_id=%s
-        """,
-            owner,
+        old = {
+            (field, first): (last, origin, heading, digest)
+            for field, first, last, origin, heading, digest in db.execute(
+                """SELECT field,first_char,last_char,origin,heading,digest
+                   FROM search_vectors WHERE bot_id=%s AND owner_id=%s AND model=%s
+                   AND document_id=%s AND digest IS NOT NULL""",
+                owner,
+            )
+        }
+        changed = [c for c in parts if old.get((c.field, c.first)) != c[2:-1]]
+        keep = {(c.field, c.first) for c in parts}
+        removed = old.keys() - keep
+        affected = {c.heading for c in changed}
+        affected.update(old[k][2] for k in removed)
+        affected.update(
+            old[c.field, c.first][2] for c in changed if (c.field, c.first) in old
+        )
+        if not affected:
+            db.execute(
+                """UPDATE search_vectors SET version=%s WHERE bot_id=%s AND owner_id=%s
+                   AND model=%s AND document_id=%s AND field='$document'""",
+                (doc.version, *owner),
+            )
+            return
+        cur.executemany(
+            """DELETE FROM search_vectors WHERE bot_id=%s AND owner_id=%s
+               AND model=%s AND document_id=%s AND field=%s AND first_char=%s""",
+            [(*owner, *key) for key in removed],
         )
         cur.executemany(
-            """
-            INSERT INTO search_vectors VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector)
-        """,
-            [(*owner, doc.version, *c[:-1], cached[c.digest]) for c in parts],
+            """INSERT INTO search_vectors VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector)
+               ON CONFLICT(bot_id,owner_id,model,document_id,field,first_char) DO UPDATE SET
+                 version=excluded.version,last_char=excluded.last_char,origin=excluded.origin,
+                 heading=excluded.heading,digest=excluded.digest,embedding=excluded.embedding""",
+            [(*owner, doc.version, *c[:-1], cached[c.digest]) for c in changed],
+        )
+        db.execute(
+            """DELETE FROM search_vectors WHERE bot_id=%s AND owner_id=%s AND model=%s
+               AND document_id=%s AND (field='$document' OR
+               (field='$section' AND first_char=ANY(%s)))""",
+            (*owner, list(affected)),
         )
         db.execute(
             """
             INSERT INTO search_vectors (bot_id,owner_id,model,document_id,version,field,first_char,last_char,embedding)
-            SELECT bot_id,owner_id,model,document_id,version,
-                CASE WHEN GROUPING(heading)=1 THEN '$document' ELSE '$section' END,
-                coalesce(heading,0), max(last_char),avg(embedding)
+            SELECT bot_id,owner_id,model,document_id,%s,'$document',0,max(last_char),avg(embedding)
             FROM search_vectors
-            WHERE bot_id=%s AND owner_id=%s AND model=%s AND document_id=%s
-            GROUP BY bot_id,owner_id,model,document_id,version, ROLLUP(heading)
+            WHERE bot_id=%s AND owner_id=%s AND model=%s AND document_id=%s AND digest IS NOT NULL
+            GROUP BY bot_id,owner_id,model,document_id
+            UNION ALL
+            SELECT bot_id,owner_id,model,document_id,%s,'$section',heading,max(last_char),avg(embedding)
+            FROM search_vectors
+            WHERE bot_id=%s AND owner_id=%s AND model=%s AND document_id=%s AND heading=ANY(%s)
+            GROUP BY bot_id,owner_id,model,document_id,heading
         """,
-            owner,
+            (doc.version, *owner, doc.version, *owner, list(affected)),
         )

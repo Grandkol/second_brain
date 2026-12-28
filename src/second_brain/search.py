@@ -10,10 +10,18 @@ import psycopg
 
 from second_brain.notes import task_source_url
 from second_brain.preferences import read_preferences
-from second_brain.search_documents import Document, Passage, scan, sections
+from second_brain.search_documents import (
+    Document,
+    Passage,
+    Snapshot,
+    indexed_words,
+    prose_lines,
+    scan,
+    sections,
+)
 from second_brain.search_semantic import encode_query, matches
 from second_brain.task_versions import TaskSession
-from second_brain.tasks import InvalidTask, fit, read_task
+from second_brain.tasks import InvalidTask, read_task
 
 LABELS = {
     "note": "Заметка",
@@ -150,27 +158,32 @@ def card(
     )
 
 
+class State(NamedTuple):
+    private: bool
+    query: str = ""
+    page: int = 0
+    filters: Filters = Filters()
+    previous: tuple[Location, ...] = ()
+
+
+def unchanged(session: TaskSession, snapshot: Snapshot) -> bool:
+    with psycopg.connect(session.database, autocommit=True) as db:
+        return scan(db, session, snapshot) == snapshot
+
+
 def results(
     session: TaskSession,
-    query: str,
-    private: bool,
+    state: State,
     zone: str,
-    page: int,
-    filters: Filters,
-    previous: tuple[Location, ...],
-) -> tuple[list[Card], bool] | None:
+) -> tuple[list[Card], bool, Snapshot] | None:
+    private, query, page, filters, previous = state
     with psycopg.connect(session.database, autocommit=True) as db:
         zone = read_preferences(db, session.bot_id, session.owner_id, zone).zone
         vector = encode_query(session, query)
         snapshot = scan(db, session)
         if not current(snapshot.documents, previous):
             return None
-        indexed: dict[UUID, str] = dict(
-            db.execute(
-                "SELECT document_id,version FROM search_passages WHERE bot_id=%s AND owner_id=%s AND field='title'",
-                (session.bot_id, session.owner_id),
-            ).fetchall()
-        )
+        indexed = indexed_words(db, session)
         documents = {
             k: v
             for k, v in snapshot.documents.items()
@@ -192,7 +205,7 @@ def results(
             )
         if incomplete:
             cards.append(Card("Обход ещё не завершён. Результаты неполные."))
-        return cards, len(hits) > start + 5
+        return cards, len(hits) > start + 5, snapshot
 
 
 def locate(doc: Document, offset: int = 0) -> Location:
@@ -200,6 +213,7 @@ def locate(doc: Document, offset: int = 0) -> Location:
 
 
 class Details(NamedTuple):
+    snapshot: Snapshot
     text: str
     related: list[Card]
     tasks: tuple[Location, ...] = ()
@@ -215,8 +229,17 @@ def relations(documents: dict[UUID, Document], private: bool) -> dict[UUID, set[
 
     def targets(item: Document) -> set[UUID]:
         ids = set(item.sources)
+        projects = item.fields.get("project_ids")
+        if isinstance(projects, list):
+            for value in projects:
+                try:
+                    ids.add(UUID(str(value)))
+                except ValueError:
+                    continue
+        prose = "\n".join(line for _, line in prose_lines(item.body))
+        prose = re.sub(r"(`+).*?\1", "", prose, flags=re.DOTALL)
         for link in re.finditer(
-            r"(?<!!)\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]", item.body
+            r"(?<![!\\])\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]", prose
         ):
             candidates = names.get(
                 link[1].strip().casefold().removesuffix(".md"), set()
@@ -241,7 +264,8 @@ def opened(
     session: TaskSession, location: Location, private: bool, parent: Location | None
 ) -> Details | None:
     with psycopg.connect(session.database, autocommit=True) as db:
-        documents = scan(db, session).documents
+        snapshot = scan(db, session)
+    documents = snapshot.documents
     doc = documents.get(location.id)
     if (
         not doc
@@ -276,9 +300,10 @@ def opened(
             None,
         )
         url = task_source_url(session, task) if source else ""
-        return Details(
-            fit(lock + task.card(source_url=url) + "\n" + str(doc.path), 8192), cards
-        )
+        text = lock + task.card(source_url=url)
+        if url and url not in text:
+            text += "\n🔗 " + url
+        return Details(snapshot, text + "\n" + str(doc.path), cards)
     tasks = tuple(locate(item) for item in linked if item.kind == "task")
     lines = [doc.title[:120]]
     for first, last, section, field in sections(doc):
@@ -294,7 +319,8 @@ def opened(
         lines.append("🔗 " + doc.url)
     lines.append(str(doc.path))
     return Details(
-        fit(lock + "\n".join(filter(None, lines)), 8192),
+        snapshot,
+        lock + "\n".join(filter(None, lines)),
         cards,
         tasks,
         supports_reminder(doc),

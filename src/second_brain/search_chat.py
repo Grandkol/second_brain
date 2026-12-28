@@ -4,7 +4,7 @@ import asyncio
 import re
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 from uuid import uuid4
 
 import psycopg
@@ -23,10 +23,13 @@ from second_brain.search import (
     LABELS,
     Filters,
     Location,
+    State,
     available_tags,
     opened,
     results,
+    unchanged,
 )
+from second_brain.search_documents import Snapshot
 from second_brain.task_versions import TaskSession
 
 PROMPT = "Поиск\n\nПришлите запрос в ответ на это сообщение."
@@ -36,16 +39,19 @@ UNAVAILABLE = "Поиск временно недоступен. Нет соед
 EXPIRED = "Это действие устарело. Начните поиск заново."
 
 
-class State(NamedTuple):
-    private: bool
-    query: str = ""
-    page: int = 0
-    filters: Filters = Filters()
-    previous: tuple[Location, ...] = ()
-
-
 class Action(NamedTuple):
-    command: str
+    command: Literal[
+        "cancel",
+        "open",
+        "remind",
+        "related",
+        "page",
+        "query",
+        "filters",
+        "period",
+        "kind",
+        "tags",
+    ]
     state: State
     location: Location | None = None
     offset: int = 0
@@ -92,6 +98,37 @@ class SearchChat:
         self.actions[sent.message_id] = Buttons(now + timedelta(minutes=15), choices)
         return sent.message_id
 
+    async def deliver(
+        self,
+        bot: Bot,
+        session: TaskSession,
+        state: State,
+        snapshot: Snapshot,
+        text: str,
+        rows: list[list[tuple[str, Action]]],
+    ) -> bool:
+        while text:
+            raw = text.encode("utf-16-le")
+            if not await asyncio.to_thread(unchanged, session, snapshot):
+                await self.stale(bot, session, state)
+                return False
+            if len(raw) <= 8192:
+                await self.send(bot, session, text, rows)
+                break
+            # Keep the address intact whenever it fits in its own message.
+            part = raw[:8192].decode("utf-16-le", errors="ignore")
+            split = part.rfind("\n")
+            if split <= 0:
+                split = 2 if part.startswith("🔗 ") else len(part)
+            await bot.send_message(
+                session.owner_id,
+                text[:split],
+                parse_mode=None,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+            text = text[split:].lstrip("\n")
+        return True
+
     async def prompt(self, bot: Bot, session: TaskSession, private: bool) -> None:
         await self.send(
             bot,
@@ -104,17 +141,13 @@ class SearchChat:
         result = await asyncio.to_thread(
             results,
             session,
-            state.query,
-            state.private,
+            state,
             self.zone,
-            state.page,
-            state.filters,
-            state.previous,
         )
         if result is None:
             await self.stale(bot, session, state)
             return
-        cards, more = result
+        cards, more, snapshot = result
         state = state._replace(previous=tuple(c.location for c in cards if c.location))
         last = len(state.previous) - 1
         if last < 0:
@@ -157,7 +190,8 @@ class SearchChat:
                         ("Далее", Action("page", state._replace(page=state.page + 1)))
                     )
                 rows.append(navigation)
-            await self.send(bot, session, card.text, rows)
+            if not await self.deliver(bot, session, state, snapshot, card.text, rows):
+                return
 
     async def filters(self, bot: Bot, session: TaskSession, action: Action) -> None:
         state = action.state
@@ -320,7 +354,10 @@ class SearchChat:
                 if index == start + 4 and len(details.related) > index + 1:
                     rows.append([("Далее", action._replace(offset=start + 5))])
                 rows.append([back])
-                await self.send(bot, session, card.text, rows)
+                if not await self.deliver(
+                    bot, session, state, details.snapshot, card.text, rows
+                ):
+                    return
             if not details.related[start:]:
                 await self.send(bot, session, "Связанные записи изменились.", [[back]])
             return
@@ -341,7 +378,7 @@ class SearchChat:
         if action.parent:
             rows.append([("К материалу", Action("open", state, action.parent))])
         rows.append([back])
-        await self.send(bot, session, details.text, rows)
+        await self.deliver(bot, session, state, details.snapshot, details.text, rows)
 
     async def choose(
         self, bot: Bot, session: TaskSession, message_id: int, data: str
@@ -368,9 +405,9 @@ class SearchChat:
                 await self.page(bot, session, state)
             elif action.command == "query":
                 await self.prompt(bot, session, state.private)
-            elif action.command != "cancel":
+            elif action.command in ("filters", "period", "kind", "tags"):
                 await self.filters(bot, session, action)
-            else:
+            elif action.command == "cancel":
                 del self.actions[message_id]
                 await bot.send_message(session.owner_id, "Поиск отменён.")
         except psycopg.Error:
@@ -379,6 +416,19 @@ class SearchChat:
             await bot.send_message(session.owner_id, EXPIRED)
 
     async def message(self, bot: Bot, session: TaskSession, message: Message) -> bool:
+        try:
+            return await self.handle_message(bot, session, message)
+        except psycopg.Error:
+            await bot.send_message(session.owner_id, UNAVAILABLE)
+        except OSError:
+            await bot.send_message(
+                session.owner_id, "Обход не завершён. Проверьте доступ к хранилищу."
+            )
+        return True
+
+    async def handle_message(
+        self, bot: Bot, session: TaskSession, message: Message
+    ) -> bool:
         query = (message.text or "").strip()
         previous: tuple[Location, ...] = ()
         filters = Filters()
@@ -394,12 +444,7 @@ class SearchChat:
                 await bot.send_message(session.owner_id, EXPIRED)
                 return True
             action = next(iter(choices.choices.values()))
-            try:
-                await self.open(bot, session, action, message)
-            except psycopg.Error:
-                await bot.send_message(session.owner_id, UNAVAILABLE)
-            except OSError:
-                await bot.send_message(session.owner_id, EXPIRED)
+            await self.open(bot, session, action, message)
             return True
         if (
             reply
@@ -436,14 +481,7 @@ class SearchChat:
         if not query:
             await self.prompt(bot, session, private)
             return True
-        try:
-            await self.page(
-                bot, session, State(private, query, filters=filters, previous=previous)
-            )
-        except psycopg.Error:
-            await bot.send_message(session.owner_id, UNAVAILABLE)
-        except OSError:
-            await bot.send_message(
-                session.owner_id, "Обход не завершён. Проверьте доступ к хранилищу."
-            )
+        await self.page(
+            bot, session, State(private, query, filters=filters, previous=previous)
+        )
         return True

@@ -308,10 +308,15 @@ def test_budget_and_unavailable_database(
     assert "Остаток $0,00" in zero
     assert app.message(query, 9).text == result.text
     assert app.message("/budget", 10).text == zero
+    app.click(result, "Фильтры")
+    app.click(app.messages[-1], "Период")
+    period = app.messages[-1]
     database.execute("ALTER DATABASE recovery ALLOW_CONNECTIONS false")
     try:
         assert "недоступен" in app.message(query, 11).text
         app.click(result, "Открыть")
+        assert "недоступен" in app.messages[-1].text
+        app.feed(answer(app, period, "01.13.2026", 12))
         assert "недоступен" in app.messages[-1].text
     finally:
         database.execute("ALTER DATABASE recovery ALLOW_CONNECTIONS true")
