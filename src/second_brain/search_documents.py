@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from ruamel.yaml.error import YAMLError
 
+from second_brain.mentions import KINDS
 from second_brain.notes import source_address
 from second_brain.privacy import open_folder, reply_sources
 from second_brain.task_versions import Connection, TaskSession
@@ -69,6 +70,7 @@ def passages(doc: Document) -> Iterator[Passage]:
     for key in (
         "tags",
         "categories",
+        *KINDS,
         "aliases",
         "author",
         "channel",

@@ -17,7 +17,7 @@ from aiogram.types import (
 )
 from psycopg.types.json import Jsonb
 
-from second_brain import knowledge
+from second_brain import knowledge, mentions
 from second_brain.knowledge import Labels, Settings
 from second_brain.notes import private_reply, valid_reply
 from second_brain.privacy import privacy_mode
@@ -99,22 +99,31 @@ class View:
             await asyncio.to_thread(self.bind, session, sent.message_id)
 
 
-def display(labels: Labels) -> str:
+def display(labels: Labels, synonyms: Labels | None = None) -> str:
     return "\n".join(
         filter(
             None,
             [
                 ", ".join(labels["categories"]),
-                ", ".join("#" + t for t in labels["tags"]),
+                ", ".join(
+                    "#" + " = ".join([t, *(synonyms or {}).get(t, [])])
+                    for t in labels["tags"]
+                ),
             ],
         )
     )
 
 
 def setup(
-    db: Connection, session: TaskSession, config: Settings, draft: Labels | None = None
+    db: Connection,
+    session: TaskSession,
+    config: Settings,
+    draft: Labels | None = None,
+    synonyms: Labels | None = None,
 ) -> View:
     vocab = draft or config.vocabulary
+    if synonyms is None:
+        synonyms = config.synonyms
     status = (
         "Включено"
         if config.enabled
@@ -125,11 +134,13 @@ def setup(
     if draft:
         status = "Проверьте новый словарь"
     view = View(
-        f"Организация знаний · {status}\n\n{display(vocab)}\n\nСовпадения в новых записях добавят категории и теги. Существующие записи останутся без изменений."
+        f"Организация знаний · {status}\n\n{display(vocab, synonyms)}\n\nСовпадения в новых записях добавят категории и теги. Существующие записи останутся без изменений."
     )
     rev = str(config.revision)
     if draft or not config.revision:
-        view.button(db, session, "Принять", "accept", rev=rev, labels=vocab)
+        view.button(
+            db, session, "Принять", "accept", rev=rev, labels=vocab, synonyms=synonyms
+        )
     else:
         view.button(
             db,
@@ -138,7 +149,9 @@ def setup(
             "toggle",
             rev=rev,
         )
-    view.button(db, session, "Изменить", "edit", rev=rev, labels=vocab)
+    view.button(
+        db, session, "Изменить", "edit", rev=rev, labels=vocab, synonyms=synonyms
+    )
     if draft or not config.revision:
         view.button(db, session, "Отложить", "later", rev=rev)
     return view
@@ -181,22 +194,30 @@ def action(session: TaskSession, message: int, data: str | Message) -> View:
         if command == "later":
             return View("Настройка отложена. Вернуться можно через /settings.")
         if command == "edit":
-            view = View(PROMPT + "\n\n" + display(payload["labels"]))
+            view = View(
+                PROMPT
+                + " Синонимы укажите через =, например #Python = Питон.\n\n"
+                + display(payload["labels"], payload.get("synonyms"))
+            )
             view.button(db, session, "", "reply", rev=payload["rev"])
             return view
         if isinstance(data, Message):
             if private_reply(db, session, data):
                 return View("🔒 Закрытые данные нельзя добавить в общий словарь.")
             try:
-                labels = knowledge.parse(data.text or "")
+                labels, synonyms = knowledge.dictionary(data.text or "")
             except ValueError:
                 return View(
                     "Проверьте список. Укажите от одного до трёх уровней. До 80 знаков на значение и 1500 на список."
                 )
-            return setup(db, session, config, labels)
+            return setup(db, session, config, labels, synonyms)
         if command == "accept":
             knowledge.configure(
-                db, session, payload["labels"], config.enabled or not config.revision
+                db,
+                session,
+                payload["labels"],
+                config.enabled or not config.revision,
+                payload.get("synonyms"),
             )
         elif command == "toggle":
             knowledge.configure(db, session, config.vocabulary, not config.enabled)
@@ -316,6 +337,9 @@ def controls(
         view.text += "\n\n" + (
             display(knowledge.labels(doc)) or "Категорий и тегов пока нет."
         )
+        for prop, label in mentions.KINDS.items():
+            if names := knowledge.labels(doc)[prop]:
+                view.text += f"\n{label} · " + ", ".join(names)
     payload = {
         "rev": str(config.revision),
         "id": str(doc.id),
@@ -430,7 +454,7 @@ def card(session: TaskSession, expected: Document) -> View:
             knowledge.observe(db, session, doc)
         except ValueError:
             return View(
-                "Проверьте свойства в Obsidian. Категории и теги должны быть строками или списками строк."
+                "Проверьте свойства в Obsidian. Проверьте категории, теги и списки упоминаний."
             )
         view = View(("🔒 " if doc.private else "") + "Разметка · " + doc.title[:120])
         controls(db, session, config, doc, view)

@@ -8,6 +8,7 @@ from uuid import UUID
 
 import psycopg
 
+from second_brain import knowledge, mentions
 from second_brain.notes import task_source_url
 from second_brain.preferences import read_preferences
 from second_brain.search_documents import (
@@ -22,6 +23,7 @@ from second_brain.search_documents import (
 from second_brain.search_semantic import encode_query, matches
 from second_brain.task_versions import TaskSession
 from second_brain.tasks import InvalidTask, fit, read_task
+from second_brain.vocabulary import Tags, normalized
 
 LABELS = {
     "note": "Заметка",
@@ -38,22 +40,41 @@ class Filters(NamedTuple):
     kind: str = ""
     tag: str = ""
     period: tuple[date, date] | None = None
+    category: str = ""
+    entity: tuple[str, str] | None = None
 
-    def includes(self, doc: Document, zone: str) -> bool:
+    def includes(self, doc: Document, zone: str, dictionary: Tags) -> bool:
         if self.kind and self.kind != doc.kind:
             return False
-        if self.tag and self.tag not in tags(doc):
+        if self.tag and not set(
+            map(normalized, dictionary.variants(self.tag))
+        ).intersection(map(normalized, values(doc, "tags"))):
             return False
+        if self.category and normalized(self.category) not in map(normalized, categories(doc)):
+            return False
+        if self.entity:
+            field, name = self.entity
+            if normalized(name) not in map(normalized, values(doc, field)):
+                return False
         if self.period:
             saved = doc.saved(zone)
             return saved is not None and self.period[0] <= saved <= self.period[1]
         return True
 
 
-def tags(doc: Document) -> list[str]:
-    value = doc.fields.get("tags")
+def values(doc: Document, field: str) -> list[str]:
+    value = doc.fields.get(field)
     values = value if isinstance(value, list) else [value]
     return [tag.strip() for tag in values if isinstance(tag, str) and tag.strip()]
+
+
+def categories(doc: Document) -> list[str]:
+    branches = []
+    for path in values(doc, "categories"):
+        parts = path.split("/")
+        if len(parts) <= 3 and all(parts):
+            branches.extend("/".join(parts[:end]) for end in range(1, len(parts)+1))
+    return branches
 
 
 class Location(NamedTuple):
@@ -78,16 +99,23 @@ def visible(doc: Document, private: bool, *, linked: bool = False) -> bool:
     )
 
 
-def available_tags(
+def available_values(
     session: TaskSession, private: bool, previous: tuple[Location, ...]
-) -> list[str] | None:
+) -> dict[str, list[str]] | None:
     with psycopg.connect(session.database, autocommit=True) as db:
         documents = scan(db, session).documents
+        dictionary = knowledge.settings(db, session).tags
     if not current(documents, previous):
         return None
-    return sorted(
-        {tag for d in documents.values() if visible(d, private) for tag in tags(d)}
-    )
+    choices: dict[str, set[str]] = {}
+    for doc in documents.values():
+        if visible(doc, private) and doc.private == private:
+            choices.setdefault("categories", set()).update(categories(doc))
+            for tag in values(doc, "tags"):
+                choices.setdefault("tags", set()).update(dictionary.variants(tag))
+            for field in mentions.KINDS:
+                choices.setdefault(field, set()).update(values(doc, field))
+    return {key: sorted(options) for key, options in choices.items()}
 
 
 class Card(NamedTuple):
@@ -179,11 +207,15 @@ def unchanged(session: TaskSession, snapshot: Snapshot) -> bool:
         return scan(db, session, snapshot) == snapshot
 
 
+class Ambiguity(NamedTuple):
+    names: list[str]
+
+
 def results(
     session: TaskSession,
     state: State,
     zone: str,
-) -> tuple[list[Card], bool, Snapshot] | None:
+) -> tuple[list[Card], bool, Snapshot] | Ambiguity | None:
     private, query, page, filters, previous = state
     with psycopg.connect(session.database, autocommit=True) as db:
         zone = read_preferences(db, session.bot_id, session.owner_id, zone).zone
@@ -191,14 +223,19 @@ def results(
         snapshot = scan(db, session)
         if not current(snapshot.documents, previous):
             return None
+        dictionary = knowledge.settings(db, session).tags
         indexed = indexed_words(db, session)
         documents = {
             k: v
             for k, v in snapshot.documents.items()
-            if visible(v, private) and filters.includes(v, zone)
+            if visible(v, private) and filters.includes(v, zone, dictionary)
         }
         incomplete = any(indexed.get(d.id) != d.version for d in documents.values())
-        hits, limitation = matches(db, session, query, documents, vector)
+        options = dictionary.options(query)
+        if len(options) > 1:
+            return Ambiguity(options)
+        terms = dictionary.variants(query)
+        hits, limitation = matches(db, session, query, documents, vector, terms)
         start = page * PAGE_SIZE
         links = relations(snapshot.documents, private)
         cards = []

@@ -1,5 +1,6 @@
 """Review a fixed set of suggestions through message-bound Telegram actions."""
 
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, NamedTuple
 from uuid import UUID, uuid4
@@ -8,7 +9,7 @@ import psycopg
 from aiogram.types import Message
 from psycopg.types.json import Jsonb
 
-from second_brain import knowledge
+from second_brain import knowledge, mentions
 from second_brain.knowledge_chat import REVIEW_PROMPT, STALE, View
 from second_brain.notes import private_reply
 from second_brain.privacy import privacy_mode
@@ -51,6 +52,10 @@ def groups(db: Connection, session: TaskSession) -> Groups:
             and knowledge.eligible(doc)
             and knowledge.content(doc) == digest
         ):
+            if prop in mentions.KINDS and not mentions.grounded(
+                knowledge.text(doc), value
+            ):
+                continue
             name = knowledge.normalized(value)
             if prop in knowledge.FIELDS or prop == "remove:categories":
                 try:
@@ -121,11 +126,15 @@ class Review:
             "categories": "добавить категорию",
             "remove:categories": "убрать категорию",
         }.get(self.key.field, "добавить упоминание")
+        if self.key.field in mentions.KINDS:
+            label += " · " + mentions.KINDS[self.key.field]
         view = View(
             ("🔒 " if self.key.private else "")
             + f"Предложения · {label} «{self.value}»\n"
             f"Выбрано {total - len(self.excluded)} из {total}\n"
         )
+        if self.key.field in mentions.KINDS:
+            view.text += "Для тёзок уточните имя в скобках через «Изменить».\n"
         end = self.start + PAGE_SIZE
         for i, (identifier, version) in enumerate(
             list(self.versions.items())[self.start : end], self.start + 1
@@ -232,8 +241,10 @@ def action(
         if private_reply(db, session, data) and not review.key.private:
             return View("🔒 Нельзя внести закрытую правку в открытую запись.")
         try:
-            review.value = edit(review.key.field, data.text or "")
+            review.value = edit(review.key, data.text or "")
         except ValueError:
+            if review.key.field in mentions.KINDS:
+                return View("Сохраните исходное упоминание и добавьте уточнение в скобках. До 80 знаков. Вернитесь в /review.")
             return View("Укажите одно значение до 80 знаков. Вернитесь в /review.")
         return review.show(db, session, candidates)
     if command == "expand":
@@ -271,7 +282,13 @@ def action(
     return View(STALE)
 
 
-def edit(prop: str, text: str) -> str:
+def edit(key: Key, text: str) -> str:
+    prop = key.field
+    if prop in mentions.KINDS:
+        value = " ".join(text.split())
+        if len(value)>80 or not re.fullmatch(re.escape(key.value) + r"(?: \([^()]+\))?", knowledge.normalized(value)):
+            raise ValueError("Invalid mention")
+        return value
     if prop == "tags":
         text = "#" + text.strip().removeprefix("#")
     values = knowledge.parse(text)
