@@ -30,7 +30,7 @@ from aiogram.types import (
     Update,
 )
 
-from second_brain import material_policy, progress
+from second_brain import knowledge_chat, material_policy, progress
 from second_brain.ai import AI, BudgetWarning, Provider
 from second_brain.ai_menu import ai_menu
 from second_brain.ai_provider import configured_provider
@@ -238,6 +238,13 @@ def create_dispatcher(
             return
         if database and message.reply_to_message:
             try:
+                if await knowledge_chat.handle(
+                    bot,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    message.reply_to_message.message_id,
+                    message,
+                ):
+                    return
                 ai = AI(
                     TaskSession(database, vault, bot.id, owner_id),
                     provider,
@@ -365,7 +372,12 @@ def create_dispatcher(
                 message.date,
                 text,
             )
-            await message.answer(answer)
+            await message.answer(
+                answer,
+                reply_markup=knowledge_chat.SETTINGS
+                if text.strip() == "/settings"
+                else None,
+            )
             return
         if database and (text in VIEWS or OPEN.fullmatch(text)):
             await show_view(bot, text)
@@ -773,6 +785,17 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch("knowledge(?::[0-9a-f]{32})?", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            with suppress(TelegramAPIError, OSError):
+                await knowledge_chat.handle(
+                    bot,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    message.message_id,
+                    data,
+                )
+            return
         if data == "search" or data.startswith("search:"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1067,7 +1090,7 @@ def create_dispatcher(
                     message.date,
                     data,
                 )
-                await message.answer(answer)
+                await message.answer(answer, reply_markup=knowledge_chat.SETTINGS)
             else:
                 await show_view(bot, data)
             return
@@ -1291,6 +1314,9 @@ def create_dispatcher(
             await synchronize(bot, owner_id, vault, database, clock(), rebuild=True)
             if schedules_ready:
                 schedules_ready.set()
+            else:
+                with suppress(psycopg.Error, OSError):
+                    await knowledge_chat.run(bot, session)
             if speech:
                 for message_id in await asyncio.to_thread(
                     interrupted_voice, database, bot.id, owner_id
@@ -1546,6 +1572,7 @@ def create_dispatcher(
         lock = "🔒 " if properties.get("private") else ""
         if lock and kind == "task":
             lock = "🔒 Приватная задача\n"
+        receipt = None
         if result is None:
             answer = SAVED if kind == "note" else "Задача уже была сохранена."
             if source_id:
@@ -1605,16 +1632,28 @@ def create_dispatcher(
             answer = lock + notice + answer
             if card:
                 try:
-                    await progress.finish(bot, database, card, answer, markup)
+                    delivered = await progress.finish(
+                        bot, database, card, answer, markup
+                    )
                 except TelegramBadRequest:
                     return
             else:
-                await bot.send_message(
+                delivered = await bot.send_message(
                     owner_id, answer, entities=heading(answer), reply_markup=markup
+                )
+            if (
+                kind == "note"
+                and markup
+                and (type(delivered) is int or isinstance(delivered, Message))
+            ):
+                receipt = (
+                    delivered if isinstance(delivered, int) else delivered.message_id,
+                    answer,
+                    markup.model_dump_json(exclude_none=True),
                 )
             if kind == "task" and properties.get("event_end"):
                 await warn_overlaps(bot, document_id)
-        await asyncio.to_thread(mark_answered, database, document_id)
+        await asyncio.to_thread(mark_answered, database, document_id, receipt)
 
     async def warn_overlaps(bot: Bot, *document_ids: UUID) -> None:
         assert database is not None
@@ -1717,6 +1756,14 @@ async def run_bot(
                         await send_part(bot, owner_id, warning.text, None, warning)
             await asyncio.sleep(1)
 
+    async def classify() -> None:
+        await schedules_ready.wait()
+        session = TaskSession(database, vault, bot.id, owner_id)
+        while True:
+            with suppress(psycopg.Error, OSError):
+                await knowledge_chat.run(bot, session)
+            await asyncio.sleep(2)
+
     async def index_search() -> None:
         await schedules_ready.wait()
         session = TaskSession(database, vault, bot.id, owner_id)
@@ -1814,6 +1861,7 @@ async def run_bot(
             asyncio.create_task(worker()),
             asyncio.create_task(articles()),
             asyncio.create_task(index_search()),
+            asyncio.create_task(classify()),
             asyncio.create_task(reports()),
             asyncio.create_task(refresh()),
         ]

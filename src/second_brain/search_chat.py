@@ -18,6 +18,7 @@ from aiogram.types import (
 from aiogram.utils.formatting import Bold, Text, TextLink, as_list
 from ruamel.yaml.error import YAMLError
 
+from second_brain import knowledge, knowledge_chat
 from second_brain.note_chat import navigate, propose
 from second_brain.note_reminders import remember_time
 from second_brain.search import (
@@ -48,6 +49,7 @@ class Action(NamedTuple):
     command: Literal[
         "cancel",
         "open",
+        "knowledge",
         "remind",
         "related",
         "page",
@@ -227,6 +229,7 @@ class SearchChat:
         title = "Связанные заметки" if parent else heading(items)
         blocks: list[Text] = [Bold("🔎 " + title)]
         rows = []
+        organizer = await asyncio.to_thread(knowledge_chat.available, session)
         for i, item in enumerate(items, 1):
             location = item.location
             assert location
@@ -253,6 +256,13 @@ class SearchChat:
             if item.linked:
                 label = "Связи" if number else "Связанные заметки"
                 choices.append((number + label, Action("related", state, location)))
+            if organizer and knowledge.eligible(snapshot.documents[location.id]):
+                choices.append(
+                    (
+                        number + "Разметка",
+                        Action("knowledge", state, location, parent=parent),
+                    )
+                )
             if choices:
                 rows.append(choices)
         rows.append(navigation)
@@ -407,6 +417,12 @@ class SearchChat:
         )
         if not details:
             await self.stale(bot, session, state)
+            return
+        if action.command == "knowledge":
+            card = await asyncio.to_thread(
+                knowledge_chat.card, session, details.snapshot.documents[location.id]
+            )
+            await card.send(bot, session)
             return
         if action.command == "remind" and details.remind:
             await self.remind(bot, session, action, reply)

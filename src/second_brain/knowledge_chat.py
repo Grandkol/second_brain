@@ -1,0 +1,427 @@
+"""Owner actions bound to a specific Telegram message and settings revision."""
+
+import asyncio
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import UUID, uuid4
+
+import psycopg
+from aiogram import Bot
+from aiogram.types import (
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
+from psycopg.types.json import Jsonb
+
+from second_brain import knowledge
+from second_brain.knowledge import Labels, Settings
+from second_brain.notes import private_reply, valid_reply
+from second_brain.privacy import privacy_mode
+from second_brain.search_documents import Document, scan
+from second_brain.search_index import refresh_words
+from second_brain.task_versions import Connection, TaskSession
+
+STALE = "Действие устарело. Откройте /settings или найдите запись через /search."
+PROMPT = "Ответьте полным списком через запятую. Укажите до трёх уровней категорий через / и поставьте # перед тегами."
+SETTINGS = InlineKeyboardMarkup(
+    inline_keyboard=[
+        [InlineKeyboardButton(text="Организация знаний", callback_data="knowledge")]
+    ]
+)
+
+
+@dataclass
+class View:
+    text: str
+    rows: list[list[InlineKeyboardButton]] = field(default_factory=list)
+    tokens: list[UUID] = field(default_factory=list)
+    prompt: bool = False
+
+    def button(
+        self,
+        db: Connection,
+        session: TaskSession,
+        label: str,
+        command: str,
+        **payload: Any,
+    ) -> None:
+        token = uuid4()
+        self.tokens.append(token)
+        db.execute(
+            """INSERT INTO knowledge_actions(bot_id,owner_id,token,command,payload)
+                      VALUES(%s,%s,%s,%s,%s)""",
+            (*session[2:], token, command, Jsonb(payload)),
+        )
+        if command == "reply":
+            self.prompt = True
+        else:
+            self.rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=label, callback_data=f"knowledge:{token.hex}"
+                    )
+                ]
+            )
+
+    @property
+    def markup(self) -> ForceReply | InlineKeyboardMarkup | None:
+        if self.prompt:
+            return ForceReply(force_reply=True)
+        return InlineKeyboardMarkup(inline_keyboard=self.rows) if self.rows else None
+
+    def bind(self, session: TaskSession, message: int) -> None:
+        with psycopg.connect(session.database) as db:
+            db.execute(
+                "UPDATE knowledge_actions SET message_id=%s WHERE token=ANY(%s)",
+                (message, self.tokens),
+            )
+
+    async def send(self, bot: Bot, session: TaskSession) -> None:
+        if len(self.text.encode("utf-16-le")) > 8192:
+            await bot.send_message(
+                session.owner_id,
+                "Список не помещается в одном сообщении. Проверьте свойства в Obsidian.",
+            )
+            return
+        sent = await bot.send_message(
+            session.owner_id,
+            self.text,
+            reply_markup=self.markup,
+            parse_mode=None,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        if self.tokens:
+            await asyncio.to_thread(self.bind, session, sent.message_id)
+
+
+def display(labels: Labels) -> str:
+    return "\n".join(
+        filter(
+            None,
+            [
+                ", ".join(labels["categories"]),
+                ", ".join("#" + t for t in labels["tags"]),
+            ],
+        )
+    )
+
+
+def setup(
+    db: Connection, session: TaskSession, config: Settings, draft: Labels | None = None
+) -> View:
+    vocab = draft or config.vocabulary
+    status = (
+        "Включено"
+        if config.enabled
+        else "На паузе"
+        if config.revision
+        else "Выберите стартовый словарь"
+    )
+    if draft:
+        status = "Проверьте новый словарь"
+    view = View(
+        f"Организация знаний · {status}\n\n{display(vocab)}\n\nСовпадения в новых записях добавят категории и теги. Существующие записи останутся без изменений."
+    )
+    rev = str(config.revision)
+    if draft or not config.revision:
+        view.button(db, session, "Принять", "accept", rev=rev, labels=vocab)
+    else:
+        view.button(
+            db,
+            session,
+            "Приостановить" if config.enabled else "Возобновить",
+            "toggle",
+            rev=rev,
+        )
+    view.button(db, session, "Изменить", "edit", rev=rev, labels=vocab)
+    if draft or not config.revision:
+        view.button(db, session, "Отложить", "later", rev=rev)
+    return view
+
+
+def action(session: TaskSession, message: int, data: str | Message) -> View:
+    with psycopg.connect(session.database) as db:
+        if isinstance(data, Message):
+            row = db.execute(
+                """SELECT payload FROM knowledge_actions WHERE bot_id=%s AND owner_id=%s
+                             AND message_id=%s AND command='reply'""",
+                (*session[2:], message),
+            ).fetchone()
+            if not row or not valid_reply(data, session):
+                return View(STALE)
+            command, payload = "reply", row[0]
+        elif data == "knowledge":
+            return setup(db, session, knowledge.settings(db, session))
+        else:
+            row = db.execute(
+                """SELECT command,payload FROM knowledge_actions WHERE bot_id=%s AND owner_id=%s
+                AND message_id=%s AND token=%s AND command<>'reply'""",
+                (*session[2:], message, UUID(data.split(":")[1])),
+            ).fetchone()
+            if not row:
+                return View(STALE)
+            command, payload = row
+        knowledge.lock(db, session)
+        config = knowledge.settings(db, session)
+        if str(config.revision) != payload["rev"]:
+            return View(STALE)
+        if "id" in payload:
+            return note_action(db, session, config, command, payload, data)
+        if command == "later":
+            return View("Настройка отложена. Вернуться можно через /settings.")
+        if command == "edit":
+            view = View(PROMPT + "\n\n" + display(payload["labels"]))
+            view.button(db, session, "", "reply", rev=payload["rev"])
+            return view
+        if isinstance(data, Message):
+            if private_reply(db, session, data):
+                return View("🔒 Закрытые данные нельзя добавить в общий словарь.")
+            try:
+                labels = knowledge.parse(data.text or "")
+            except ValueError:
+                return View(
+                    "Проверьте список. Укажите от одного до трёх уровней. До 80 знаков на значение и 1500 на список."
+                )
+            return setup(db, session, config, labels)
+        if command == "accept":
+            knowledge.configure(
+                db, session, payload["labels"], config.enabled or not config.revision
+            )
+        elif command == "toggle":
+            knowledge.configure(db, session, config.vocabulary, not config.enabled)
+        return setup(db, session, knowledge.settings(db, session))
+
+
+async def handle(
+    bot: Bot, session: TaskSession, message: int, data: str | Message
+) -> bool:
+    if isinstance(data, Message) and (
+        not data.reply_to_message or PROMPT not in (data.reply_to_message.text or "")
+    ):
+        return False
+    try:
+        view = await asyncio.to_thread(action, session, message, data)
+    except psycopg.Error:
+        if isinstance(data, Message):
+            raise
+        view = View(STALE)
+    except knowledge.INVALID:
+        view = View(STALE)
+    await view.send(bot, session)
+    if view.text == STALE or isinstance(data, str) and data.startswith("knowledge:"):
+        with suppress(psycopg.Error, OSError):
+            await asyncio.to_thread(refresh_words, session)
+    return True
+
+
+def receipts(session: TaskSession) -> list[tuple[int, View]]:
+    results = []
+    with psycopg.connect(session.database) as db:
+        config = knowledge.settings(db, session)
+        if not config.enabled:
+            return []
+        rows = db.execute(
+            """SELECT r.note_id,r.message_id,r.answer,r.markup
+              FROM knowledge_receipts r JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
+              WHERE r.bot_id=%s AND r.owner_id=%s AND NOT n.pending FOR UPDATE OF r""",
+            session[2:],
+        ).fetchall()
+        if not rows:
+            return []
+        snapshot = scan(db, session)
+        for identifier, message, answer, markup in rows:
+            doc = snapshot.documents.get(identifier)
+            if not doc:
+                continue
+            db.execute(
+                "DELETE FROM knowledge_receipts WHERE bot_id=%s AND owner_id=%s AND note_id=%s",
+                (*session[2:], identifier),
+            )
+            try:
+                values = knowledge.labels(doc)
+            except ValueError:
+                continue
+            if doc.private and "🔒" not in answer:
+                answer = "🔒 " + answer
+            if values["categories"]:
+                answer += "\n\n📂 " + " · ".join(
+                    v.replace("/", " → ") for v in values["categories"][:2]
+                )
+            if values["tags"]:
+                answer += "\n🏷 " + " · ".join(values["tags"][:5])
+            if db.execute(
+                """SELECT 1 FROM knowledge_suggestions WHERE bot_id=%s AND owner_id=%s
+               AND note_id=%s AND content=%s AND private=%s AND status='pending' LIMIT 1""",
+                (*session[2:], doc.id, knowledge.content(doc), doc.private),
+            ).fetchone():
+                answer += "\nЕсть предложения для проверки."
+            rows_old = InlineKeyboardMarkup.model_validate(markup).inline_keyboard
+            for row in rows_old:
+                for button in row:
+                    if button.text == "Изменить":
+                        button.text = "Исправить текст"
+            view = View(answer[:2000], rows_old)
+            controls(db, session, config, doc, view, receipt=True)
+            results.append((message, view))
+    return results
+
+
+async def run(bot: Bot, session: TaskSession) -> None:
+    from aiogram.exceptions import TelegramAPIError
+
+    from second_brain.notifications import heading
+
+    await asyncio.to_thread(knowledge.process, session)
+    for message, view in await asyncio.to_thread(receipts, session):
+        try:
+            assert isinstance(view.markup, InlineKeyboardMarkup)
+            await bot.edit_message_text(
+                view.text,
+                chat_id=session.owner_id,
+                message_id=message,
+                entities=heading(view.text),
+                reply_markup=view.markup,
+                parse_mode=None,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+            await asyncio.to_thread(view.bind, session, message)
+        except (TelegramAPIError, OSError):
+            continue
+
+
+def controls(
+    db: Connection,
+    session: TaskSession,
+    config: Settings,
+    doc: Document,
+    view: View,
+    *,
+    receipt: bool = False,
+) -> None:
+    if not receipt:
+        view.text += "\n\n" + (
+            display(knowledge.labels(doc)) or "Категорий и тегов пока нет."
+        )
+    payload = {
+        "rev": str(config.revision),
+        "id": str(doc.id),
+        "version": doc.version,
+        "private": doc.private,
+        "mode": privacy_mode(db, *session[2:])[0],
+    }
+    view.button(db, session, "Изменить", "change", **payload)
+    if not receipt:
+        view.button(db, session, "Классифицировать", "classify", **payload)
+    row = db.execute(
+        """SELECT o.operation FROM knowledge_operations o JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
+      WHERE o.bot_id=%s AND o.owner_id=%s AND o.note_id=%s AND o.status='applied' AND NOT o.manual
+        AND EXISTS(SELECT FROM jsonb_each(n.origins) f,jsonb_each_text(f.value) v WHERE v.value=o.operation::text)
+      ORDER BY o.created DESC LIMIT 1""",
+        (*session[2:], doc.id),
+    ).fetchone()
+    if row:
+        view.button(
+            db, session, "Отменить разметку", "undo", operation=str(row[0]), **payload
+        )
+
+
+def note_action(
+    db: Connection,
+    session: TaskSession,
+    config: Settings,
+    command: str,
+    payload: dict[str, Any],
+    data: str | Message,
+) -> View:
+    doc = scan(db, session).documents.get(UUID(payload["id"]))
+    if (
+        not config.enabled
+        or not doc
+        or not knowledge.eligible(doc)
+        or doc.version != payload["version"]
+        or doc.private != payload["private"]
+        or privacy_mode(db, *session[2:])[0] != payload["mode"]
+    ):
+        return View(STALE)
+    state = knowledge.observe(db, session, doc)
+    prefix = "🔒 " if doc.private else ""
+    if command == "change":
+        view = View(
+            prefix
+            + PROMPT
+            + " Для очистки пришлите знак минус.\n\n"
+            + display(state.observed)
+        )
+        view.button(db, session, "", "reply", **payload)
+        return view
+    if isinstance(data, Message):
+        if private_reply(db, session, data) and not doc.private:
+            return View("🔒 Нельзя внести закрытую правку в открытую запись.")
+        try:
+            target = (
+                knowledge.parse(data.text or "")
+                if data.text != "-"
+                else {"categories": [], "tags": []}
+            )
+        except ValueError:
+            return View("Проверьте список и глубину категорий до трёх уровней.")
+        view = View(
+            prefix
+            + "Сейчас\n"
+            + (display(state.observed) or "—")
+            + "\n\nПосле правки\n"
+            + (display(target) or "—")
+        )
+        view.button(db, session, "Сохранить разметку", "save", labels=target, **payload)
+        return view
+    if command == "undo":
+        knowledge.undo(db, session, doc, state, UUID(payload["operation"]))
+        title = "Разметка отменена."
+    elif command == "save":
+        knowledge.apply(
+            db, session, doc, state, payload["labels"], "Правка владельца", manual=True
+        )
+        title = "Разметка сохранена."
+    elif command == "classify":
+        knowledge.classify(db, session, doc, state, config.vocabulary)
+        title = "Классификация завершена."
+    else:
+        return View(STALE)
+    current = scan(db, session).documents.get(doc.id)
+    if not current or current.private != doc.private:
+        return View(STALE)
+    result = View(prefix + title)
+    controls(db, session, config, current, result)
+    return result
+
+
+def available(session: TaskSession) -> bool:
+    with psycopg.connect(session.database) as db:
+        return knowledge.settings(db, session).enabled
+
+
+def card(session: TaskSession, expected: Document) -> View:
+    with psycopg.connect(session.database) as db:
+        knowledge.lock(db, session)
+        config = knowledge.settings(db, session)
+        doc = scan(db, session).documents.get(expected.id)
+        if (
+            not config.enabled
+            or not doc
+            or doc != expected
+            or not knowledge.eligible(doc)
+        ):
+            return View(STALE)
+        try:
+            knowledge.observe(db, session, doc)
+        except ValueError:
+            return View(
+                "Проверьте свойства в Obsidian. Категории и теги должны быть строками или списками строк."
+            )
+        view = View(("🔒 " if doc.private else "") + "Разметка · " + doc.title[:120])
+        controls(db, session, config, doc, view)
+        return view

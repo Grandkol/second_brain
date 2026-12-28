@@ -1,7 +1,9 @@
 import ctypes
 import json
 import os
+import re
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
@@ -33,7 +35,9 @@ def changed(task: Task, changes: dict[str, object]) -> Task:
         raise InvalidTask("Invalid update") from error
 
 
-def patch_header(document: bytes, changes: dict[str, object]) -> bytes:
+def patch_header(
+    document: bytes, changes: dict[str, object], *, keep_comments: bool = False
+) -> bytes:
     # Patch only the value ranges reported by YAML. Keep the original encoding,
     # newlines, comments, unknown properties and body, including trailing spaces.
     prefix, newline, rest = document.decode().partition("\n")
@@ -55,7 +59,22 @@ def patch_header(document: bytes, changes: dict[str, object]) -> bytes:
             raise InvalidTask("Ambiguous YAML")
         while end > start and header[end - 1].isspace():
             end -= 1
-        header = header[:start] + pending.pop(key.value) + header[end:]
+        replacement = pending.pop(key.value)
+        if keep_comments and value.id == "sequence":
+            # Comments between items belong to the sequence range, even
+            # those following its final scalar. Exclude quoted tag text.
+            cursor = start
+            comments = []
+            for item in value.value:
+                stop = item.start_mark.index
+                if stop < cursor or item.anchor:
+                    raise InvalidTask("Ambiguous YAML")
+                comments.extend(re.findall(r"(?<!\S)#[^\r\n]*", header[cursor:stop]))
+                cursor = item.end_mark.index
+            comments.extend(re.findall(r"(?<!\S)#[^\r\n]*", header[cursor:end]))
+            for comment in comments:
+                replacement += newline + " " * value.start_mark.column + comment
+        header = header[:start] + replacement + header[end:]
     for name, encoded in pending.items():
         header += f"{newline}{name}: {encoded}"
     raw = (prefix + newline + header + separator + body).encode()
@@ -94,7 +113,12 @@ def matches(directory: int, name: str, expected: bytes, fd: int | None = None) -
 
 
 def replace_document(
-    vault: Path, path: Path, expected: bytes | None, updated: bytes
+    vault: Path,
+    path: Path,
+    expected: bytes | None,
+    updated: bytes,
+    *,
+    authorize: Callable[[], bool] | None = None,
 ) -> None:
     with document_directory(vault, path) as directory:
         name = path.name
@@ -113,6 +137,8 @@ def replace_document(
             temporary = f".{uuid4().hex}.tmp"
             os.link(f"/proc/self/fd/{fd}", temporary, dst_dir_fd=directory)
             try:
+                if authorize is not None and not authorize():
+                    raise OSError("Document no longer authorized")
                 with document_directory(vault, path) as current:
                     if (
                         not os.path.sameopenfile(directory, current)
