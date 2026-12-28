@@ -147,7 +147,12 @@ def valid(value: Object, data: Object) -> bool:
 
 
 def available(
-    db: Connection, ai: AI, doc: Document, config: knowledge.Settings
+    db: Connection,
+    ai: AI,
+    doc: Document,
+    config: knowledge.Settings,
+    *,
+    enqueue: bool = False,
 ) -> bool:
     session = ai.session
     if (
@@ -182,10 +187,10 @@ def available(
     return bool(
         db.execute(
             """SELECT 1 FROM knowledge_notes n WHERE bot_id=%s AND owner_id=%s AND note_id=%s
-        AND content=%s AND NOT pending AND example_revision IS NULL
+        AND content=%s AND NOT pending AND (example_revision IS NULL OR %s)
         AND NOT EXISTS (SELECT FROM knowledge_suggestions s WHERE (s.bot_id,s.owner_id,s.note_id,s.content)=
             (n.bot_id,n.owner_id,n.note_id,n.content))""",
-            (*session[2:], doc.id, knowledge.content(doc)),
+            (*session[2:], doc.id, knowledge.content(doc), enqueue),
         ).fetchone()
     )
 
@@ -214,12 +219,18 @@ def queue(ai: AI, candidates: list[Document], config: knowledge.Settings) -> Non
                 is None
             ):
                 continue
-            if not ai._allowed(db, partial(available, ai=ai, doc=doc, config=config)):
+            if not ai._allowed(
+                db, partial(available, ai=ai, doc=doc, config=config, enqueue=True)
+            ):
                 continue
             job = identifier(doc)
             db.execute(
                 """INSERT INTO ai_jobs(bot_id,owner_id,test,job,kind,priority,state,output_limit,access_epoch,revision,subject,source_version,dictionary)
-              VALUES(%s,%s,%s,%s,'knowledge',2,'waiting',%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+              SELECT %s,%s,%s,%s,'knowledge',2,
+                  CASE WHEN example_revision IS NULL THEN 'waiting' ELSE 'local' END,
+                  %s,%s,%s,%s,%s,%s FROM knowledge_notes
+                  WHERE bot_id=%s AND owner_id=%s AND note_id=%s AND content=%s
+                  ON CONFLICT DO NOTHING""",
                 (
                     *ai.owner,
                     job,
@@ -229,6 +240,9 @@ def queue(ai: AI, candidates: list[Document], config: knowledge.Settings) -> Non
                     doc.id,
                     doc.version,
                     config.revision,
+                    *ai.session[2:],
+                    doc.id,
+                    knowledge.content(doc),
                 ),
             )
 
@@ -296,6 +310,17 @@ def run(ai: AI, job: UUID) -> None:
 
 def process(ai: AI) -> None:
     with psycopg.connect(ai.session.database) as db:
+        # A local check can span worker restarts. Keep it out of the paid
+        # queue until the indexer has finished, without rescanning history.
+        db.execute(
+            """UPDATE ai_jobs j SET state='waiting'
+            WHERE bot_id=%s AND owner_id=%s AND test=%s AND kind='knowledge' AND state='local'
+            AND NOT EXISTS (SELECT FROM knowledge_notes n JOIN knowledge_settings s
+                USING(bot_id,owner_id)
+                WHERE n.bot_id=j.bot_id AND n.owner_id=j.owner_id AND n.note_id=j.subject
+                AND s.enabled AND s.revision=j.dictionary AND n.example_revision=j.dictionary)""",
+            ai.owner,
+        )
         rows = db.execute(
             """SELECT job FROM ai_jobs WHERE bot_id=%s AND owner_id=%s AND test=%s
               AND kind='knowledge' AND state='waiting' ORDER BY position""",

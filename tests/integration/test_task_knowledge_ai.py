@@ -710,3 +710,52 @@ def test_same_excerpt_is_not_billed_after_edits_outside_the_sample(
     app.restart()
     assert len(wire.requests) == 1
     assert "Потрачено $0,10" in app.message("/budget", 3).text
+
+
+@pytest.mark.parametrize("change", ["ready", "pause", "closed", "zero", "local"])
+def test_delayed_index_precedes_optional_external_analysis(
+    tmp_path: Path, change: str
+) -> None:
+    from unittest.mock import patch
+
+    from second_brain import knowledge, knowledge_ai
+    from second_brain.ai import AI
+    from second_brain.task_versions import TaskSession
+    from tests.integration.scenario import DB
+    from tests.integration.test_task_personal_rules import mark
+    from tests.integration.test_task_search import record
+    from tests.integration.test_task_search_semantic import Topics
+    from tests.test_capture import OWNER
+
+    wire = Classifier()
+    app = Scenario(tmp_path, provider=wire.provider())
+    enable(app)
+    with patch("second_brain.embeddings.configured", return_value=Topics()):
+        sources = [
+            record(tmp_path / f"source{i}.md", f"прогноз снега {i}") for i in range(3)
+        ]
+        app.restart()
+        for source in sources:
+            mark(source)
+        app.restart()
+        app.message("/ai разметка вкл", 2)
+        note = record(
+            tmp_path / "new.md", SAMPLE + (" blizzard" if change == "local" else "")
+        )
+        session = TaskSession(DB, tmp_path, app.bot.id, OWNER)
+        ai = AI(session, app.provider, lambda: app.now)
+        knowledge.process(session, ai)
+        knowledge_ai.process(ai)
+        assert not wire.requests
+        if change == "closed":
+            note.write_text(note.read_text().replace("id:", "private: true\nid:"))
+        if change == "pause":
+            choose(app, "Пауза фоновой обработки", app.message("/ai", 3))
+            choose(app, "Возобновить фон", app.message("/ai", 4))
+        if change == "zero":
+            app.message("/budget разметка 0", 3)
+        app.restart()
+        app.restart()
+        assert len(wire.requests) == int(change == "ready")
+        if change == "local":
+            assert "Похожие подтверждённые примеры" in app.message("/review", 5).text

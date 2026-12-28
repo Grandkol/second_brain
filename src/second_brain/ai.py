@@ -134,7 +134,7 @@ def revoke_ai(
     db.execute(
         """UPDATE ai_jobs SET state='denied', blocked=NULL
         WHERE bot_id=%s AND owner_id=%s AND test=coalesce(%s,test)
-        AND state IN ('waiting','approval','approved','temporary','key')""",
+        AND state IN ('waiting','local','approval','approved','temporary','key')""",
         (bot_id, owner_id, test),
     )
 
@@ -243,7 +243,7 @@ class AI:
         state = Account(*row)
         db.execute(
             """UPDATE ai_jobs SET state='stale',blocked=NULL WHERE bot_id=%s AND owner_id=%s AND test=%s
-            AND (state IN ('approval','approved') OR (kind='knowledge' AND state='waiting')) AND revision<>%s""",
+            AND (state IN ('approval','approved') OR (kind='knowledge' AND state IN ('waiting','local'))) AND revision<>%s""",
             (*self.owner, state.revision),
         )
         return state
