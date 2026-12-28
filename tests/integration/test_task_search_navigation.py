@@ -296,3 +296,206 @@ def test_semantic_navigation_keeps_scope_and_selected_tag(tmp_path: Path) -> Non
         assert "выпал снег" in opened.text and "🔒" in opened.text
         back = click(app, opened, "К результатам")
         assert [m.text for m in back] == [m.text for m in second]
+
+
+def test_private_reminder_inherits_telegram_reply_source(tmp_path: Path) -> None:
+    from tests.test_capture import incoming
+
+    app = Scenario(tmp_path)
+    parent = incoming(message_id=80, text="/note Берег", date=app.sent)
+    app.feed(parent)
+    (source,) = tmp_path.rglob("*.md")
+    app.feed(
+        incoming(
+            message_id=81,
+            text="/note Причал",
+            date=app.sent,
+            reply_to_message=parent.message,
+        )
+    )
+    source.write_text(source.read_text().replace("---\n", "---\nprivate: true\n", 1))
+    app.restart()
+    (note,) = search(app, "/private причал")
+    (choose,) = click(app, note, "Напомнить")
+    app.click(choose, "Завтра в 10:00")
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    assert read(task)["private"] is True
+    assert "🔒" in choose.text and "🔒" in app.messages[-1].text
+
+
+def test_stop_private_page_and_relations_when_scope_changes(tmp_path: Path) -> None:
+    from aiogram import Bot
+
+    marker = tmp_path / ".private"
+    marker.touch()
+    record(tmp_path / "Hub.md", "Садоводство [[Seed]] [[Plot]]")
+    record(tmp_path / "Seed.md", "Зелёные семена")
+    record(tmp_path / "Plot.md", "Зелёные участки")
+    app = Scenario(tmp_path)
+    exchange = app.exchange
+
+    async def revoke(bot: Bot, method: object, **kwargs: object) -> object:
+        result = await exchange(bot, method, **kwargs)
+        if isinstance(method, SendMessage):
+            marker.unlink(missing_ok=True)
+        return result
+
+    with patch.object(app, "exchange", revoke):
+        first, stale = search(app, "/private зелёные")
+    assert "🔒" in first.text and "Обновить" in visible(stale)
+    assert "Зелёные" not in stale.text
+    marker.touch()
+    (hub,) = search(app, "/private садоводство")
+    with patch.object(app, "exchange", revoke):
+        first, stale = click(app, hub, "Связанные заметки")
+    assert "🔒" in first.text and "Обновить" in visible(stale)
+    assert "Seed" not in stale.text and "Plot" not in stale.text
+
+
+def test_long_search_address_and_rejected_send_preserve_alarm(tmp_path: Path) -> None:
+    from aiogram import Bot
+    from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+
+    url = "https://example.invalid/path?content=" + "a" * 3920 + "&final=1"
+    record(tmp_path / "Moon.md", "Сияние " * 120, f"type: article\nurl: {url}\n")
+    app = Scenario(tmp_path)
+    app.message("/task Завтра в 15:00 проверить трубы", 45)
+    app.restart()
+    hits = search(app, "/search сияние")
+    assert url in "\n".join(h.text for h in hits)
+    assert all(len(h.text.encode("utf-16-le")) <= 8192 for h in hits)
+    opened = click(app, hits[-1], "Открыть")
+    assert url in "\n".join(h.text for h in opened)
+    assert all(len(h.text.encode("utf-16-le")) <= 8192 for h in opened)
+
+    async def reject(bot: Bot, method: object, **kwargs: object) -> object:
+        if isinstance(method, SendMessage):
+            if "Сияние" in method.text:
+                raise TelegramRetryAfter(method, "Too many requests", retry_after=1)
+            raise TelegramBadRequest(method, "Rejected")
+        return True
+
+    with patch.object(app, "exchange", reject):
+        assert not search(app, "/search сияние")
+        assert not click(app, hits[-1], "Фильтры")
+    assert "Совпадений нет" in app.message("/search ежевика", 52).text
+    (alarm,) = app.tick("2026-10-06T15:00+03:00")
+    assert "трубы" in alarm.text
+
+
+def test_saved_day_wins_over_forward_date(tmp_path: Path) -> None:
+    record(
+        tmp_path / "Post.md",
+        "Тюльпан",
+        "type: forward\ncreated: 2026-10-03T20:59:59Z\nsaved_at: 2026-10-03T21:00:00Z\n",
+    )
+    app = Scenario(tmp_path)
+    (post,) = search(app, "/search тюльпан")
+    (menu,) = click(app, post, "Фильтры")
+    (prompt,) = click(app, menu, "Период")
+    app.feed(answer(app, prompt, "04.10.2026", 22))
+    assert "04.10.2026" in app.messages[-1].text and "Тюльпан" in app.messages[-1].text
+
+
+def test_invalid_task_and_custom_duplicate_hide_dependents(tmp_path: Path) -> None:
+    task = record(tmp_path / "Plan.md", "Сено забрать", "type: task\nstatus: broken\n")
+    hay = record(tmp_path / "Field.md", "Сено полевое")
+    key = read(hay)["id"]
+    copy = tmp_path / "Copy.md"
+    copy.write_text(f"---\nid: {key}\ntype: custom\nprivate: true\n---\nСено спорное")
+    record(tmp_path / "Barn.md", "Сено в сарае", f"source_id: {key}\n")
+    record(tmp_path / "Good.md", "Сено сухое")
+    app = Scenario(tmp_path)
+    output = "\n".join(h.text for h in search(app, "/search сено"))
+    assert "сухое" in output and "неполн" in output
+    assert not any(
+        word in output for word in ("спорное", "забрать", "полевое", "сарае")
+    )
+    copy.unlink()
+    task.write_text(task.read_text().replace("broken", "active"))
+    app.restart()
+    assert len(search(app, "/search сено")) == 4
+
+
+def test_creation_prompts_are_not_missing_sources(tmp_path: Path) -> None:
+    from tests.test_capture import incoming
+
+    app = Scenario(tmp_path)
+    app.feed(answer(app, app.message("/note", 61), "Сапфир крупный", 62))
+    app.feed(answer(app, app.message("/task", 63), "Сапфир купить", 64))
+    app.restart()
+    hits = search(app, "/search сапфир")
+    assert len(hits) == 2 and all("Сапфир" in hit.text for hit in hits)
+    parent = incoming(message_id=55, text="Неизвестный источник").message
+    app.feed(
+        incoming(
+            message_id=65,
+            text="/note Сапфир скрытый",
+            date=app.sent,
+            reply_to_message=parent,
+        )
+    )
+    app.restart()
+    output = "\n".join(h.text for h in search(app, "/search сапфир"))
+    assert "скрытый" not in output and "неполн" in output
+
+
+def test_project_links_survive_rename_and_code_examples_are_not_links(
+    tmp_path: Path,
+) -> None:
+    project = record(tmp_path / "Projects/Garden.md", "Розы", "type: project\n")
+    record(tmp_path / "Code.md", "Только пример", "private: true\n")
+    record(
+        tmp_path / "Article.md",
+        "Весна\n\n~~~md\n[[Code]]\n~~~\n\n`[[Code]]` \\[[Code]]",
+        f"private: true\ntype: article\nproject_ids: [{read(project)['id']}]\nprojects: ['[[Old]]']\n",
+    )
+    app = Scenario(tmp_path)
+    (article,) = search(app, "/search весна")
+    (linked,) = click(app, article, "Связанные заметки")
+    assert "Garden" in linked.text
+    (hit,) = search(app, "/search розы")
+    (back,) = click(app, hit, "Связанные заметки")
+    assert "Article" in back.text
+    (private,) = search(app, "/private весна")
+    assert "Связанные заметки" not in visible(private)
+
+
+def test_author_comment_heading_needs_saved_boundary(tmp_path: Path) -> None:
+    body = "## Мой комментарий\n\nАвторская фраза\n\n## Дальше\n\nВывод"
+    record(tmp_path / "Raw.md", body, "type: article\n")
+    record(
+        tmp_path / "Old.md",
+        body + "\n\n![[Summary]]\n\n## Мой комментарий\n\nЗаметка владельца",
+        "type: article\nsummary_link: '[[Summary]]'\n",
+    )
+    record(
+        tmp_path / "New.md",
+        body + "\n\n## Мой комментарий\n\nЗаметка владельца",
+        f"type: article\nsource_length: {len(body)}\n",
+    )
+    app = Scenario(tmp_path)
+    for query in ("авторская", "вывод"):
+        hits = search(app, "/search " + query)
+        assert len(hits) == 3 and all("в тексте автора" in hit.text for hit in hits)
+    comments = search(app, "/search владельца")
+    assert len(comments) == 2 and all("в комментарии" in hit.text for hit in comments)
+
+
+def test_attachment_keeps_caption_and_saved_properties(tmp_path: Path) -> None:
+    record(tmp_path / "Field.md", "![[HiddenPhoto.jpg]]\nЛесной пейзаж")
+    record(
+        tmp_path / "Code.md",
+        "Репозиторий",
+        "type: article\nsource_kind: github\nrevision: oct12tag\n",
+    )
+    record(
+        tmp_path / "Birds.md",
+        "Кукушки",
+        "type: article\nsource_kind: youtube\nduration: PT9M32S\n",
+    )
+    app = Scenario(tmp_path)
+    for word in ("пейзаж", "oct12tag", "PT9M32S"):
+        (hit,) = search(app, "/search " + word)
+        assert word in hit.text
+    assert "Совпадений нет" in app.message("/search HiddenPhoto.jpg").text

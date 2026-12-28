@@ -95,6 +95,7 @@ def test_benchmark_gate_requires_every_direction_load_and_signal() -> None:
         "empty": 9,
         "fast": 67,
         "signals_ok": 1,
+        "alarm1_overlap_us": 10,
     }
     words = good | {"ru_en": 0, "en_ru": 0}
     assert eligible(good, words)
@@ -104,6 +105,7 @@ def test_benchmark_gate_requires_every_direction_load_and_signal() -> None:
         {"empty": 8},
         {"fast": 66},
         {"signals_ok": 0},
+        {"alarm1_overlap_us": 0},
     ):
         assert not eligible(good | change, words)
     assert not eligible(good, good)
@@ -129,6 +131,7 @@ def test_benchmark_smoke_uses_dispatcher_and_timed_signals(tmp_path: Path) -> No
 
     with patch("second_brain.embeddings.configured", return_value=Topics()):
         metrics = trial(tmp_path, seed, background=True)
+    assert 0 < metrics["alarm1_overlap_us"] <= metrics["build_ms"] * 1000
     assert metrics["signals_ok"] and metrics["signals"] == 2
     assert metrics["empty"] == metrics["en_ru"] == 1
     assert metrics["errors"] == 0 and metrics["scans"] > 0
@@ -159,6 +162,7 @@ def test_benchmark_ranks_only_complete_pairs() -> None:
         "empty": 9,
         "fast": 67,
         "signals_ok": 1,
+        "alarm1_overlap_us": 10,
         "p95_ms": 710,
         "peak_kib": 950000,
     }

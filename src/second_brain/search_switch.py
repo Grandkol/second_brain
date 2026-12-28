@@ -9,8 +9,9 @@ import psycopg
 
 from second_brain import embeddings, search_index, search_vectors
 from second_brain.local_model import PROFILES
-from second_brain.search_documents import scan
-from second_brain.task_versions import TaskSession
+from second_brain.search_documents import indexed_words, scan
+from second_brain.task_versions import Connection, TaskSession
+from second_brain.vault import walk_active
 
 
 class SwitchError(ValueError):
@@ -53,6 +54,31 @@ def switch(session: TaskSession, name: str) -> None:
         raise SwitchError("Локальная модель недоступна.") from None
 
 
+def revision(db: Connection, session: TaskSession) -> tuple[object, ...]:
+    # Compare file identities and policy inputs without reading Markdown or
+    # resolving reply chains under the handover lock.
+    files = {}
+    for folder, dirs, names in walk_active(session.vault):
+        for name in dirs + names:
+            if name in dirs or name == ".private" or name.lower().endswith(".md"):
+                path = folder / name
+                stat = path.lstat()
+                files[path] = stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns
+    owner = session.bot_id, session.owner_id
+    policies = db.execute(
+        """SELECT c.note_id,c.xmin::text,f.message_id,f.xmin::text
+           FROM telegram_captures c LEFT JOIN forward_parts f ON f.note_id=c.note_id
+           WHERE c.bot_id=%s AND c.chat_id=%s""",
+        owner,
+    )
+    conflicts = db.execute(
+        """SELECT task_id FROM task_heads WHERE bot_id=%s AND owner_id=%s
+           AND conflict IS NOT NULL""",
+        owner,
+    )
+    return files, set(policies), set(conflicts)
+
+
 def rebuild(session: TaskSession, name: str) -> None:
     owner = session.bot_id, session.owner_id
     with psycopg.connect(session.database, autocommit=True) as db:
@@ -83,15 +109,18 @@ def rebuild(session: TaskSession, name: str) -> None:
                 raise SwitchError("Дождитесь фоновой сверки и повторите команду.")
             if not search_vectors.build(session, documents, model):
                 continue
+            before = revision(db, session)
+            snapshot = scan(db, session)
+            if snapshot.incomplete or snapshot.documents != documents:
+                continue
+            versions = {k: v.version for k, v in documents.items()}
             with db.transaction():
                 db.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (key,)
                 )
-                snapshot = scan(db, session)
-                if snapshot.incomplete or snapshot.documents != documents:
+                if revision(db, session) != before:
                     continue
-                versions = {k: v.version for k, v in documents.items()}
-                if search_index.indexed_words(db, session) != versions:
+                if indexed_words(db, session) != versions:
                     continue
                 if search_vectors.indexed(db, session, model.key) != versions:
                     continue

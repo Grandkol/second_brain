@@ -203,3 +203,19 @@ def test_invalid_metadata_does_not_block_healthy_results(tmp_path: Path) -> None
     refresh(TaskSession(DB, tmp_path, app.bot.id, OWNER))
     (hit,) = search(app, "/search клёна")
     assert "Маркер поля" in hit.text
+
+
+def test_unindexable_record_cannot_block_other_publications(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    session = TaskSession(DB, tmp_path, app.bot.id, OWNER)
+    # A single title with enough distinct lexemes exceeds PostgreSQL's tsvector limit.
+    text = " ".join(f"term{i}" for i in range(80000))
+    bad = record(tmp_path / "Big.md", "Палитра", f"title: {text}\n")
+    record(tmp_path / "Small.md", "Сапфир")
+    refresh(session, batch_size=32)
+    hits = search(app, "/search сапфир")
+    assert "Сапфир" in hits[0].text and "неполн" in hits[-1].text
+    bad.write_text(bad.read_text().replace(text, "Цвета"))
+    refresh(session, batch_size=32)
+    (fixed,) = search(app, "/search палитра")
+    assert "Цвета" in fixed.text

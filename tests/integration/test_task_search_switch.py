@@ -305,3 +305,39 @@ def test_rollback_rechecks_words_after_temporary_edit(
         assert "Снова снег" in word.text
         (meaning,) = search(app, "/search blizzard")
         assert "Снова снег" in meaning.text
+
+
+def test_incremental_sections_keep_unmodified_hits_and_drop_removed_ones(
+    tmp_path: Path,
+) -> None:
+    note = record(
+        tmp_path / "Field.md", "## Лес\n\nЛежит снег\n\n## Дом\n\nМедные трубы"
+    )
+
+    class Limited(Forecast):
+        reject_repeated = False
+
+        def encode(self, texts: list[str], *, query: bool) -> list[list[float]]:
+            if self.reject_repeated and not query and any("трубы" in t for t in texts):
+                raise TimeoutError
+            return super().encode(texts, query=query)
+
+    model = Limited("e5")
+    with patch("second_brain.embeddings.configured", return_value=model):
+        app = Scenario(tmp_path)
+        session = TaskSession(DB, tmp_path, app.bot.id, OWNER)
+        model.reject_repeated = True
+        note.write_text(note.read_text().replace("Лежит снег", "Растёт дуб"))
+        refresh(session)
+        assert "Совпадений нет" in app.message("/search blizzard").text
+        (hit,) = search(app, "/search trumpet")
+        assert "Медные трубы" in hit.text
+        app.click(hit, "Открыть")
+        assert "Дом" in app.messages[-1].text
+        note.write_text(
+            note.read_text().partition("## Дом")[0] + "## Парк\n\nВыпал снег"
+        )
+        refresh(session)
+        assert "Совпадений нет" in app.message("/search trumpet", 52).text
+        (hit,) = search(app, "/search blizzard")
+        assert "Выпал снег" in hit.text

@@ -89,6 +89,7 @@ def eligible(row: dict[str, int], words: dict[str, int]) -> bool:
         and row["empty"] >= 9
         and row["fast"] >= 67
         and row["signals_ok"] == 1
+        and row["alarm1_overlap_us"] > 0
     )
 
 
@@ -127,7 +128,7 @@ def trial(
         "signals_ok": 1,
     }
 
-    def signal(minute: int) -> None:
+    def signal(minute: int) -> tuple[float, float]:
         due = f"2026-10-05T22:0{minute}:00Z"
         start = monotonic()
         delivered = app.tick(due)
@@ -142,6 +143,7 @@ def trial(
             or latency[0] >= 60000
         ):
             metrics["signals_ok"] = 0
+        return start, app.attempted[id(delivered[0])] if delivered else start
 
     stop = Event()
 
@@ -153,15 +155,25 @@ def trial(
                 if stop.wait(1):
                     break
 
-    def initialize() -> int:
+    started = Event()
+
+    def initialize() -> tuple[float, float]:
         start = monotonic()
+        started.set()
         refresh(session)
-        return ceil((monotonic() - start) * 1000)
+        return start, monotonic()
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         building = pool.submit(initialize)
-        signal(1)
-        metrics["build_ms"] = building.result()
+        started.wait()
+        due, attempted = signal(1)
+        start, end = building.result()
+        metrics["build_ms"] = ceil((end - start) * 1000)
+        metrics["alarm1_start_us"] = int((due - start) * 1_000_000)
+        metrics["alarm1_attempt_us"] = int((attempted - start) * 1_000_000)
+        metrics["alarm1_overlap_us"] = max(
+            0, int((min(end, attempted) - due) * 1_000_000)
+        )
         unload()
         with psycopg.connect(scenario.DB) as db:
             size = db.execute(
@@ -207,7 +219,8 @@ def trial(
     updated = first._replace(quote="Пометка редакции SBUPDATE.")
     path.write_text(path.read_text().replace(first.quote, updated.quote))
     changed = snapshot(vault)
-    metrics["update_ms"] = initialize()
+    start, end = initialize()
+    metrics["update_ms"] = ceil((end - start) * 1000)
     if not measure(app, "SBUPDATE", updated).hit or snapshot(vault) != changed:
         raise RuntimeError("Update control failed")
     unload()
@@ -240,7 +253,9 @@ LOADS = (False, True)
 def rank(rows: dict[tuple[str, bool], dict[str, int]]) -> list[str]:
     if rows.keys() != {(name, bg) for name in PROFILES for bg in LOADS}:
         raise ValueError("Missing condition")
-    if any(not row["signals_ok"] for row in rows.values()):
+    if any(
+        not row["signals_ok"] or row["alarm1_overlap_us"] <= 0 for row in rows.values()
+    ):
         return []
     scores = {}
     for model in PROFILES[1:]:
