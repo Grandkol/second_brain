@@ -74,6 +74,8 @@ def suggest(
         excluded = set(map(knowledge.normalized, current[field])) | set(
             blocked.get(field, [])
         )
+        if field == "tags":
+            excluded = config.tags.excluded(list(excluded))
         if len(set(decisions)) == 3 and knowledge.normalized(value) not in excluded:
             knowledge.suggest(
                 db,

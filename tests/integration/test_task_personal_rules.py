@@ -158,7 +158,9 @@ def test_nearest_manual_examples_only_suggest_within_scope(tmp_path: Path) -> No
     from tests.integration.test_task_search_semantic import Topics
 
     app = Scenario(tmp_path)
-    enable(app)
+    choose(app, "Изменить", settings(app))
+    answer(app, "Обучение, #Python = Питон")
+    choose(app, "Принять")
     with patch("second_brain.embeddings.configured", return_value=Topics()):
         sources = [
             record(tmp_path / f"Source{i}.md", f"прогноз снега {i}") for i in range(3)
@@ -171,10 +173,11 @@ def test_nearest_manual_examples_only_suggest_within_scope(tmp_path: Path) -> No
         assert all("tags:" in path.read_text() for path in auto)
         for source in sources:
             mark(source)
+            source.write_text(source.read_text().replace("id:", "tags: [Python]\nid:"))
         app.restart()
         auto_neighbor = record(tmp_path / "Session.md", "recorded clicks")
         closed = record(tmp_path / "Closed.md", "blizzard", "private: true\n")
-        target = record(tmp_path / "Storm.md", "blizzard")
+        target = record(tmp_path / "Storm.md", "blizzard", "tags: [Питон]\n")
         app.restart()
         assert "tags:" not in auto_neighbor.read_text()
         assert (
@@ -187,6 +190,8 @@ def test_nearest_manual_examples_only_suggest_within_scope(tmp_path: Path) -> No
             and "Обучение" in suggested.text
         )
         assert "Storm" in suggested.text and "Closed" not in suggested.text
+        assert "отложено" in choose(app, "Далее", suggested).text
+        suggested = app.message("/review", 6)
         original = sources[1].read_bytes()
         sources[1].write_text(sources[1].read_text().replace("[Обучение]", "[]"))
         assert "Предложений пока нет" in app.message("/review", 7).text
@@ -253,13 +258,17 @@ def test_database_snapshot_restores_rules_and_manual_exclusions(
     primary = tmp_path / "source"
     primary.mkdir()
     app = Scenario(primary)
-    enable(app)
+    choose(app, "Изменить", settings(app))
+    answer(app, "Обучение, #Python = Питон, #FastAPI")
+    choose(app, "Принять")
     examples(app)
     choose(app, "Принять", app.message("/review"))
     blocked = record(primary / "Blocked.md", "Python")
     app.restart()
     assert "Обучение" in blocked.read_text()
-    blocked.write_text(blocked.read_text().replace('["Обучение"]', "[]"))
+    blocked.write_text(
+        blocked.read_text().replace('["Обучение"]', "[]").replace('["Python"]', "[]")
+    )
     app.restart()
     choose(app, "Приостановить", settings(app))
     peer = copytree(primary, tmp_path / "restored")
@@ -282,10 +291,13 @@ def test_database_snapshot_restores_rules_and_manual_exclusions(
     assert untouched.read_bytes() == before
     choose(restored, "Возобновить", settings(restored))
     exception = peer / "Blocked.md"
-    exception.write_text(exception.read_text() + " ещё Python")
+    exception.write_text(exception.read_text() + " ещё Питон")
     new = record(peer / "After.md", "Python")
+    by_alias = record(peer / "Alias.md", "Питон")
     restored.restart()
     assert "Обучение" in new.read_text() and "Обучение" not in exception.read_text()
+    assert 'tags: ["Python"]' in by_alias.read_text()
+    assert "tags: []" in exception.read_text()
     assert untouched.read_bytes() == before
 
 
