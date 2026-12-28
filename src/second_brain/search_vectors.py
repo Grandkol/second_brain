@@ -3,7 +3,7 @@
 from bisect import bisect_right
 from collections.abc import Iterator
 from hashlib import sha256
-from itertools import batched
+from itertools import batched, islice
 from typing import NamedTuple
 from uuid import UUID
 
@@ -16,6 +16,12 @@ from second_brain.task_versions import Connection, TaskSession
 
 def initialize(db: Connection) -> None:
     db.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS search_models (
+            bot_id bigint, owner_id bigint, active text NOT NULL, previous text,
+            PRIMARY KEY (bot_id,owner_id)
+        )
+    """)
     db.execute("""
         CREATE TABLE IF NOT EXISTS search_vectors (
             bot_id bigint, owner_id bigint, model text, document_id uuid,
@@ -75,17 +81,22 @@ def indexed(db: Connection, session: TaskSession, model: str) -> dict[UUID, str]
     )
 
 
-def embed(session: TaskSession, documents: dict[UUID, Document]) -> None:
-    model = embeddings.configured(session)
-    if model is not None:
-        try:
-            build(session, documents, model)
-        except embeddings.Unavailable:
-            return
+def embed(
+    session: TaskSession, documents: dict[UUID, Document], batch_size: int | None
+) -> None:
+    try:
+        if model := embeddings.configured(session):
+            build(session, documents, model, batch_size=batch_size)
+    except embeddings.Unavailable:
+        return
 
 
 def build(
-    session: TaskSession, documents: dict[UUID, Document], model: embeddings.Embeddings
+    session: TaskSession,
+    documents: dict[UUID, Document],
+    model: embeddings.Embeddings,
+    *,
+    batch_size: int | None = None,
 ) -> bool:
     owner = session.bot_id, session.owner_id, model.key
     with psycopg.connect(session.database, autocommit=True) as db:
@@ -112,7 +123,7 @@ def build(
             for d in documents.values()
             if ready.get(d.id) != d.version and lexical.get(d.id) == d.version
         )
-        for group in batched(pending, 32):
+        for group in batched(islice(pending, batch_size), 32):
             # Keep expensive inference outside transactions. Reuse unchanged text
             # within the same model and document, even after a move.
             staged = []
