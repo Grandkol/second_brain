@@ -36,7 +36,8 @@ type Groups = dict[Key, dict[str, Candidate]]
 
 def groups(db: Connection, session: TaskSession) -> Groups:
     rows = db.execute(
-        """SELECT note_id,content,private,field,value,reason FROM knowledge_suggestions
+        """SELECT note_id,s.content,private,field,value,reason,n.source_stamp FROM knowledge_suggestions s
+           LEFT JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
            WHERE bot_id=%s AND owner_id=%s AND status='pending' ORDER BY value""",
         session[2:],
     ).fetchall()
@@ -44,7 +45,7 @@ def groups(db: Connection, session: TaskSession) -> Groups:
         return {}
     docs = scan(db, session).documents
     result: Groups = {}
-    for identifier, digest, private, prop, value, reason in rows:
+    for identifier, digest, private, prop, value, reason, stamp in rows:
         doc = docs.get(identifier)
         if (
             doc
@@ -55,6 +56,14 @@ def groups(db: Connection, session: TaskSession) -> Groups:
             if prop in mentions.KINDS and not mentions.grounded(
                 knowledge.text(doc), value
             ):
+                continue
+            try:
+                source = knowledge.reading_source(doc, docs)
+                if source and knowledge.source_stamp(session, doc, source) != stamp:
+                    continue
+                if stamp and not source:
+                    continue
+            except knowledge.INVALID:
                 continue
             name = knowledge.normalized(value)
             if prop in knowledge.FIELDS or prop == "remove:categories":
@@ -244,7 +253,9 @@ def action(
             review.value = edit(review.key, data.text or "")
         except ValueError:
             if review.key.field in mentions.KINDS:
-                return View("Сохраните исходное упоминание и добавьте уточнение в скобках. До 80 знаков. Вернитесь в /review.")
+                return View(
+                    "Сохраните исходное упоминание и добавьте уточнение в скобках. До 80 знаков. Вернитесь в /review."
+                )
             return View("Укажите одно значение до 80 знаков. Вернитесь в /review.")
         return review.show(db, session, candidates)
     if command == "expand":
@@ -286,7 +297,9 @@ def edit(key: Key, text: str) -> str:
     prop = key.field
     if prop in mentions.KINDS:
         value = " ".join(text.split())
-        if len(value)>80 or not re.fullmatch(re.escape(key.value) + r"(?: \([^()]+\))?", knowledge.normalized(value)):
+        if len(value) > 80 or not re.fullmatch(
+            re.escape(key.value) + r"(?: \([^()]+\))?", knowledge.normalized(value)
+        ):
             raise ValueError("Invalid mention")
         return value
     if prop == "tags":

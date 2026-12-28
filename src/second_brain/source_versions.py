@@ -15,6 +15,7 @@ from uuid import UUID, uuid5
 from second_brain import material_policy
 from second_brain.article_content import Article, escape
 from second_brain.article_paths import IMAGES, TELEGRAM_FILES
+from second_brain.knowledge import FIELDS as LABEL_FIELDS
 from second_brain.material_actions import projects
 from second_brain.notes import Note
 from second_brain.privacy import open_folder
@@ -108,7 +109,10 @@ def archive(vault: Path, note: Note, base: str) -> dict[Path, bytes]:
         return {}
     path = HISTORY / note.identifier.hex / f"v{version}.md"
     files: dict[Path, bytes] = {}
-    fields["source_keys"] = list(frontmatter(base.encode())[0])
+    # Labels describe the live document and may have been removed since capture.
+    fields["source_keys"] = [
+        k for k in frontmatter(base.encode())[0] if k not in LABEL_FIELDS
+    ]
     summary = summary_file(vault, note.identifier, version, note.private)
     if summary is not None and "summary_link" in fields:
         target = path.with_name(f"summary-v{version}.md")
@@ -519,7 +523,7 @@ def restored(vault: Path, note: Note, raw: bytes, now: datetime) -> str:
     if not isinstance(keys, list):
         raise TypeError("Missing version data")
     check_files(vault, fields, body, note.identifier, note.private)
-    new = {k: fields[k] for k in keys}
+    new = {k: fields[k] for k in keys if k not in LABEL_FIELDS}
     new.update(type=fields["original_type"], private=active["private"])
     return render(
         note.identifier,

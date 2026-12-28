@@ -285,19 +285,22 @@ class Receipt(NamedTuple):
     standalone_id: UUID | None = None
     card: "MessageKey | None" = None
 
-    async def send(self, bot: Bot, owner_id: int, database: str) -> None:
+    async def send(self, bot: Bot, owner_id: int, database: str) -> int | None:
+        message_id = None
         disabled = LinkPreviewOptions(is_disabled=True)
         if self.text and self.card:
             from second_brain.progress import finish
 
-            await finish(bot, database, self.card, self.text, self.markup)
+            result = await finish(bot, database, self.card, self.text, self.markup)
+            message_id = result if isinstance(result, int) else result.message_id
         elif self.text:
-            await bot.send_message(
+            sent = await bot.send_message(
                 owner_id,
                 self.text,
                 reply_markup=self.markup,
                 link_preview_options=disabled,
             )
+            message_id = sent.message_id
         if self.event:
             vault, task_id, now = self.event
             session = TaskSession(database, vault, bot.id, owner_id)
@@ -313,6 +316,7 @@ class Receipt(NamedTuple):
 
         if self.standalone_id:
             await asyncio.to_thread(mark_sent, database, self.standalone_id)
+        return message_id
 
 
 def mark_sent(database: str, identifier: UUID) -> None:
