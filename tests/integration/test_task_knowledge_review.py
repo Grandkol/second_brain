@@ -131,7 +131,7 @@ def test_rejection_survives_rename_and_formatting_without_lifting_manual_ban(
 ) -> None:
     app = Scenario(tmp_path)
     enable(app)
-    path = record(tmp_path / "Field.md", "Python и #Рысь")
+    path = record(tmp_path / "Field.md", "Введение\n\n## Python и #Рысь")
     app.restart()
     assert app.read()["tags"] == ["Python"]
     path.write_text(path.read_text().replace('tags: ["Python"]', "tags: []"))
@@ -145,7 +145,7 @@ def test_rejection_survives_rename_and_formatting_without_lifting_manual_ban(
     folder = tmp_path / "Другие"
     folder.mkdir()
     path = path.rename(folder / "Набросок.md")
-    path.write_text(path.read_text().replace("Python и", "**Python**  и"))
+    path.write_text(path.read_text().replace("## Python и", "### **Python**  и"))
     app.restart()
     assert "Предложений пока нет" in app.message("/review", 3).text
     path.write_text(path.read_text() + "\nНовый подход к Python.")

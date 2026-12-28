@@ -127,7 +127,7 @@ def choices(
 
 
 def term_for(doc: Document, vocabulary: knowledge.Labels) -> str | None:
-    text = re.sub(r"https?://\S+|!\[\[.*?\]\]|`[^`]*`", " ", knowledge.text(doc))
+    text = knowledge.matching_text(knowledge.text(doc))
     body = knowledge.normalized(text)
     tags = [t for t in vocabulary["tags"] if knowledge.matches(body, t)]
     if tags:

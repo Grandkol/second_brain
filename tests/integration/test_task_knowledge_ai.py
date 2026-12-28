@@ -669,3 +669,44 @@ def test_unverified_grandparent_task_blocks_external_reply(tmp_path: Path) -> No
     knowledge.process(session, ai)
     knowledge_ai.process(ai)
     assert not wire.requests
+
+
+@pytest.mark.parametrize("edit", ["heading", "quote", "attachment"])
+def test_formatting_does_not_repeat_paid_analysis(tmp_path: Path, edit: str) -> None:
+    from tests.integration.test_task_search import record
+
+    wire = Classifier()
+    app = Scenario(tmp_path, provider=wire.provider())
+    enable(app)
+    app.message("/ai разметка вкл", 2)
+    note = record(tmp_path / "long.md", "Введение\n\n## Методы\n" + SAMPLE * 40)
+    app.restart()
+    assert len(wire.requests) == 1
+    text = note.read_text()
+    if edit == "heading":
+        text = text.replace("## Методы", "### Методы")
+    elif edit == "quote":
+        text = text.replace("\nРазбираем", "\n> Разбираем")
+    else:
+        text += "\n![[photo.jpg]]"
+    note.write_text(text)
+    app.restart()
+    assert len(wire.requests) == 1
+    assert "Потрачено $0,10" in app.message("/budget", 3).text
+
+
+def test_same_excerpt_is_not_billed_after_edits_outside_the_sample(
+    tmp_path: Path,
+) -> None:
+    from tests.integration.test_task_search import record
+
+    wire = Classifier()
+    app = Scenario(tmp_path, provider=wire.provider())
+    enable(app)
+    app.message("/ai разметка вкл", 2)
+    note = record(tmp_path / "long.md", SAMPLE * 40)
+    app.restart()
+    note.write_text(note.read_text() + " Новый абзац за пределами выборки.")
+    app.restart()
+    assert len(wire.requests) == 1
+    assert "Потрачено $0,10" in app.message("/budget", 3).text

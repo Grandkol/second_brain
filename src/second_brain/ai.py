@@ -759,7 +759,7 @@ class AI:
                     ).encode()
                 ).hexdigest()
                 previous = db.execute(
-                    """SELECT fingerprint,state,result,revision,kind,priority,access_epoch FROM ai_jobs
+                    """SELECT fingerprint,state,result,revision,kind,priority,access_epoch,subject FROM ai_jobs
                     WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s""",
                     key,
                 ).fetchone()
@@ -802,6 +802,12 @@ class AI:
                         > model.knowledge_capacity(test=self.owner[2])
                     ):
                         return self._stop_waiting(db, request.identifier, "unavailable")
+                    if db.execute(
+                        """SELECT 1 FROM ai_jobs WHERE bot_id=%s AND owner_id=%s AND test=%s
+                        AND kind='knowledge' AND subject=%s AND job<>%s AND fingerprint=%s""",
+                        (*self.owner, previous[7], request.identifier, fingerprint),
+                    ).fetchone():
+                        return self._stop_waiting(db, request.identifier, "stale")
                     reason = self.knowledge_blocked(db, state, day, upper)
                     if reason:
                         return self._stop_waiting(db, request.identifier, reason)

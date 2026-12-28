@@ -270,22 +270,34 @@ def source_stamp(session: TaskSession, doc: Document, source: Document) -> str:
     return sha256(repr(values).encode()).hexdigest()
 
 
-def text(doc: Document) -> str:
+def material_lines(doc: Document) -> str:
     body = doc.body
     if doc.fields.get("source_kind") == "github":
         body = body.replace("Языки и технологии — нет сведений", "")
     if doc.kind == "bookmark":
         body = body.removeprefix(str(doc.fields.get("reason", "")))
-    return " ".join(
-        " ".join(
-            [str(doc.fields.get(k, "")) for k in ("title", "comment", "transcript")]
-            + [body]
-        ).split()
+    return "\n".join(
+        [str(doc.fields.get(k, "")) for k in ("title", "comment", "transcript")]
+        + [body]
     )
 
 
+def text(doc: Document) -> str:
+    return " ".join(material_lines(doc).split())
+
+
+def matching_text(material: str) -> str:
+    return re.sub(r"https?://\S+|!\[\[.*?\]\]|\x60[^\x60]*\x60", " ", material)
+
+
 def content(doc: Document) -> str:
-    meaningful = re.sub(r"[*~\x60]|(?m:^[#]+ )", "", text(doc).casefold())
+    material = re.sub(
+        r"!\[\[.*?\]\]|!\[[^\]\n]*\]\([^\n)]*\)", " ", material_lines(doc)
+    )
+    plain = re.sub(
+        r"(?m)^[ \t]*(?:>[ \t]*)*(?:#{1,6}[ \t]+|[-+*][ \t]+)?", "", material
+    )
+    meaningful = normalized(re.sub(r"[*~\x60]", "", plain))
     return sha256(meaningful.encode()).hexdigest()
 
 
@@ -729,9 +741,7 @@ def classify(
         assert source is not None
         return inherit(db, session, doc, state, vocabulary, source)
     material = text(doc)
-    body = normalized(
-        re.sub(r"https?://\S+|!\[\[.*?\]\]|\x60[^\x60]*\x60", " ", material)
-    )
+    body = normalized(matching_text(material))
     uncertain = bool(
         re.search(
             r"\?|\b(?:не|нет|без|или|возможно|наверное|вероятно|сомневаюсь|может быть|not|no|or|maybe|without)\b",
