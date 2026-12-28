@@ -538,7 +538,7 @@ def test_bookmark_has_no_charge_until_content_then_match_stays_local(
     app.message(url)
     app.message(url, 6)
     assert asyncio.run(process(app))
-    app.click(app.messages[-1], "Открыть материал")
+    app.click(app.messages[-1], "Ссылка и версии")
     assert not analyze(app) and len(model.inputs) == 1
     assert len(list((tmp_path / "05 Конспекты").glob("*.md"))) == 1
 
@@ -562,7 +562,10 @@ def test_unverified_answer_links_to_original_without_creating_file(
     assert "Нужна проверка" in card.text and "12 минут" not in card.text
     assert not list((tmp_path / "05 Конспекты").glob("*.md"))
     app.click(card, "Оригинал")
-    assert FACT in app.messages[-1].text
+    assert (
+        FACT not in app.messages[-1].text
+        and "http://example.test/notes" in app.messages[-1].text
+    )
     assert len(model.inputs) == 1 and not analyze(app)
 
 

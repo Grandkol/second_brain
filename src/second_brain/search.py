@@ -21,26 +21,17 @@ from second_brain.search_documents import (
 )
 from second_brain.search_semantic import encode_query, matches
 from second_brain.task_versions import TaskSession
-from second_brain.tasks import InvalidTask, read_task
+from second_brain.tasks import InvalidTask, fit, read_task
 
 LABELS = {
     "note": "Заметка",
-    "task": "Задача",
     "article": "Статья",
     "bookmark": "Закладка",
     "forward": "Пересылка",
     "project": "Проект",
-    "summary": "Конспект",
 }
-REASONS = {
-    "title": "слова в названии",
-    "body": "слова в тексте",
-    "comment": "слова в комментарии",
-    "author": "слова в тексте автора",
-    "summary": "слова в конспекте",
-    "url": "часть адреса",
-    "repository": "имя репозитория",
-}
+PAGE_SIZE = 5
+LINKS = {"article", "bookmark"}
 
 
 class Filters(NamedTuple):
@@ -80,6 +71,13 @@ def current(documents: dict[UUID, Document], previous: tuple[Location, ...]) -> 
     )
 
 
+def visible(doc: Document, private: bool, *, linked: bool = False) -> bool:
+    # Tasks are reachable via their source, never standalone search hits.
+    return (not private or doc.private) and (
+        doc.kind in LABELS or (linked and doc.kind == "task")
+    )
+
+
 def available_tags(
     session: TaskSession, private: bool, previous: tuple[Location, ...]
 ) -> list[str] | None:
@@ -88,7 +86,7 @@ def available_tags(
     if not current(documents, previous):
         return None
     return sorted(
-        {tag for d in documents.values() if not private or d.private for tag in tags(d)}
+        {tag for d in documents.values() if visible(d, private) for tag in tags(d)}
     )
 
 
@@ -97,6 +95,10 @@ class Card(NamedTuple):
     location: Location | None = None
     remind: bool = False
     linked: bool = False
+    kind: str = ""
+    url: str = ""
+    task: Location | None = None
+    title: str = ""
 
 
 def supports_reminder(doc: Document) -> bool:
@@ -120,41 +122,47 @@ def excerpt(text: str, offset: int, limit: int) -> str:
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
-def card(
-    doc: Document, p: Passage, query: str, zone: str, semantic: bool = False
-) -> Card:
-    label = LABELS.get(doc.kind, "Заметка")
-    if doc.fields.get("source_kind") == "github":
-        label += " · GitHub"
-    if date := doc.saved(zone):
-        label += f" · {date:%d.%m.%Y}"
-    reason = (
-        "точный адрес"
-        if p.field == "url" and query == doc.url
-        else REASONS.get(p.field, "слова в свойствах")
-    )
-    if semantic:
-        reason = (
-            "по смыслу в README"
-            if p.field == "author" and doc.fields.get("source_kind") == "github"
-            else reason.replace("слова", "по смыслу")
-        )
-    lock = "🔒 " if doc.private else ""
-    lines = [lock + f"{doc.title[:120]} · {label}", p.section[:240], reason]
+def display_title(doc: Document) -> str:
+    title = " ".join(doc.title.split())
+    if doc.kind == "forward" and title == doc.path.stem and doc.fields.get("published"):
+        title = title.removeprefix(f"{str(doc.fields['published'])[:10]} ")
+    label = "Задача" if doc.kind == "task" else LABELS[doc.kind]
+    if (
+        not title
+        or title
+        in {doc.url, f"{label} {doc.id}", f"{label} {doc.id.hex[:8]}", str(doc.id)}
+        or re.fullmatch(r"\d{8}-\d{6}-[a-f0-9-]{36}", title)
+    ):
+        return label
+    return fit(title, 160)
+
+
+def card(doc: Document, p: Passage, query: str, zone: str) -> Card:
     anchor = max(p.text.casefold().find(query.split()[0].casefold()), 0)
-    if p.field != "url":
-        lines.append(excerpt(p.text, anchor, 260))
-    if doc.kind == "bookmark":
-        lines.append("Текст страницы не сохранён.")
-    if doc.url:
-        lines.append("🔗 " + doc.url)
-    offset = (
-        p.start + anchor if p.field in ("body", "author", "summary", "comment") else 0
-    )
+    offset = p.start + anchor if p.field in ("body", "author", "comment") else 0
+    title = display_title(doc)
+    lines = []
+    if doc.kind in LINKS and not doc.url:
+        lines.append("Ссылка недоступна")
+    if p.field in ("comment", "meta.comment"):
+        lines.append("💬 " + fit(" ".join(excerpt(p.text, anchor, 160).split()), 340))
+    elif doc.kind not in LINKS:
+        section = p.section.removeprefix(doc.title + " › ")
+        if section and section != title:
+            lines.append(fit(section, 140))
+        if p.field not in ("title", "url"):
+            quote = " ".join(excerpt(p.text, anchor, 180).split())
+            if quote and quote not in (title, section, doc.url):
+                lines.append(fit(quote, 380))
+    if date := doc.saved(zone):
+        title += f" · {date:%d.%m.%Y}"
     return Card(
-        "\n".join(filter(None, lines)),
+        "\n".join(lines),
         locate(doc, offset),
         supports_reminder(doc),
+        kind=doc.kind,
+        url=doc.url,
+        title=title,
     )
 
 
@@ -187,16 +195,27 @@ def results(
         documents = {
             k: v
             for k, v in snapshot.documents.items()
-            if (not private or v.private) and filters.includes(v, zone)
+            if visible(v, private) and filters.includes(v, zone)
         }
         incomplete = any(indexed.get(d.id) != d.version for d in documents.values())
         hits, limitation = matches(db, session, query, documents, vector)
-        start = page * 5
+        start = page * PAGE_SIZE
         links = relations(snapshot.documents, private)
-        cards = [
-            card(doc, p, query, zone, semantic)._replace(linked=doc.id in links)
-            for doc, p, semantic in hits[start : start + 5]
-        ]
+        cards = []
+        for doc, passage in hits[start : start + PAGE_SIZE]:
+            related = links.get(doc.id, set())
+            tasks = [
+                snapshot.documents[k]
+                for k in related
+                if snapshot.documents[k].kind == "task"
+            ]
+            task = locate(tasks[0]) if doc.kind in LINKS and len(tasks) == 1 else None
+            cards.append(
+                card(doc, passage, query, zone)._replace(
+                    linked=bool(related) and (len(related) > 1 or task is None),
+                    task=task,
+                )
+            )
         if limitation:
             cards.append(Card(limitation))
         if snapshot.incomplete:
@@ -205,7 +224,7 @@ def results(
             )
         if incomplete:
             cards.append(Card("Обход ещё не завершён. Результаты неполные."))
-        return cards, len(hits) > start + 5, snapshot
+        return cards, len(hits) > start + PAGE_SIZE, snapshot
 
 
 def locate(doc: Document, offset: int = 0) -> Location:
@@ -218,6 +237,7 @@ class Details(NamedTuple):
     related: list[Card]
     tasks: tuple[Location, ...] = ()
     remind: bool = False
+    back: Location | None = None
 
 
 def relations(documents: dict[UUID, Document], private: bool) -> dict[UUID, set[UUID]]:
@@ -250,11 +270,11 @@ def relations(documents: dict[UUID, Document], private: bool) -> dict[UUID, set[
 
     links: dict[UUID, set[UUID]] = {}
     for item in documents.values():
-        if private and not item.private:
+        if not visible(item, private, linked=True):
             continue
         for target in targets(item):
             other = documents.get(target)
-            if other and item.id != target and (not private or other.private):
+            if other and item.id != target and visible(other, private, linked=True):
                 links.setdefault(item.id, set()).add(target)
                 links.setdefault(target, set()).add(item.id)
     return links
@@ -269,21 +289,27 @@ def opened(
     doc = documents.get(location.id)
     if (
         not doc
+        or not visible(doc, private, linked=parent is not None)
         or locate(doc, location.offset) != location
-        or (private and not doc.private)
     ):
         return None
     ids = relations(documents, private).get(doc.id, set())
     linked = sorted((documents[key] for key in ids), key=lambda d: d.path)
     if parent and not any(locate(other, parent.offset) == parent for other in linked):
         return None
+    back = (
+        parent
+        if parent and documents[parent.id].kind in {"note", "project", "forward"}
+        else None
+    )
     cards = [
         Card(
-            ("🔒 " if item.private else "")
-            + item.title[:120]
-            + " · "
-            + LABELS[item.kind],
+            "",
             locate(item),
+            supports_reminder(item),
+            kind=item.kind,
+            url=item.url,
+            title=display_title(item),
         )
         for item in linked
     ]
@@ -303,8 +329,16 @@ def opened(
         text = lock + task.card(source_url=url)
         if url and url not in text:
             text += "\n🔗 " + url
-        return Details(snapshot, text + "\n" + str(doc.path), cards)
+        return Details(snapshot, text + "\n" + str(doc.path), cards, back=back)
     tasks = tuple(locate(item) for item in linked if item.kind == "task")
+    if doc.kind in LINKS:
+        return Details(
+            snapshot,
+            lock + (doc.url or "Ссылка недоступна"),
+            cards,
+            tasks,
+            supports_reminder(doc),
+        )
     lines = [doc.title[:120]]
     for first, last, section, field in sections(doc):
         if first <= location.offset < last:
@@ -324,4 +358,5 @@ def opened(
         cards,
         tasks,
         supports_reminder(doc),
+        back,
     )

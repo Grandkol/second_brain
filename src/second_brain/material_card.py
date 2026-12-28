@@ -10,7 +10,7 @@ from second_brain.ai import AI
 from second_brain.article_access import allowed
 from second_brain.article_documents import Receipt
 from second_brain.delivery import MessageKey
-from second_brain.notes import button
+from second_brain.notes import button, material_label
 from second_brain.source_matches import INVALID
 from second_brain.summary_source import source
 from second_brain.task_versions import Connection
@@ -85,10 +85,13 @@ def material_card(
         def action(label: str, choice: str) -> None:
             rows.append([material_button(label, choice, operation)])
 
+        source_button = button(material_label(False), "open", operation)
         if not any(
-            b.text in ("Оригинал", "Открыть материал") for line in rows for b in line
+            b.callback_data == source_button.callback_data
+            for line in rows
+            for b in line
         ):
-            rows.append([button("Оригинал", "open", operation)])
+            rows.append([source_button])
         if state in ("waiting", "running", "paused", "publishing"):
             text += "\nГотовлю конспект…"
             action("Остановить анализ", "stop")

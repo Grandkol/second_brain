@@ -24,7 +24,7 @@ from second_brain.article_documents import Receipt
 from second_brain.article_retry import controls
 from second_brain.bulk import IDLE, close, current, expire, schedule_daily
 from second_brain.forwards import forward_controls
-from second_brain.notes import button
+from second_brain.notes import button, material_label
 from second_brain.preferences import read_preferences
 from second_brain.privacy import privacy_mode
 from second_brain.source_matches import INVALID
@@ -257,7 +257,8 @@ def details(
     for i, r in items[start : start + 5]:
         lines.append(f"{i}. {r.state} · {r.title[:180]}")
         if r.state in ("Сохранено", "Совпадение"):
-            buttons.append([button(f"{i}. Открыть материал", "open", r.material)])
+            label = material_label(r.forward)
+            buttons.append([button(f"{i}. {label}", "open", r.material)])
         if r.identifier in summaries:
             buttons.append([control(f"{i}. Конспект", "card", summaries[r.identifier])])
         if r.state == "Нужен выбор" and r.token:

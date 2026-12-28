@@ -64,7 +64,7 @@ def test_one_shot_private_match_waits_for_private_mode(tmp_path: Path) -> None:
         app.message("/private_on", 3)
         app.click(result, "2. Выбрать действие")
         assert REPO in app.messages[-1].text
-        app.click(app.messages[-1], "Открыть материал")
+        app.click(app.messages[-1], "Ссылка и версии")
         assert not asyncio.run(process(app))
         assert app.read()["url"] == REPO
 

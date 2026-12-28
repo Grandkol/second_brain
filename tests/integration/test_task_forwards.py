@@ -337,7 +337,11 @@ def test_my_thought_is_separate_from_original_quote(
         assert post.read_text().count("## Мой комментарий\n\nМоя мысль на завтра") == 1
         assert post.read_bytes().startswith(original)
         app.restart()
-        assert "в комментарии" in app.message("/search мысль", 152).text
+        result = app.message("/search мысль", 152)
+        assert "↪️ Текст автора" in result.text
+        assert [
+            line for line in result.text.splitlines() if line.startswith("💬 ")
+        ] == ["💬 Моя мысль на завтра"]
     assert not list((desktop / "04 Задачи").glob("*.md"))
 
 

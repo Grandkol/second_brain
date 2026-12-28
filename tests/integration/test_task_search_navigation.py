@@ -1,4 +1,5 @@
 import asyncio
+import re
 from datetime import datetime
 from pathlib import Path
 from shutil import copytree
@@ -27,13 +28,14 @@ def test_five_then_two_distinct_results_and_return(tmp_path: Path) -> None:
         record(tmp_path / f"Sample{n}.md", "Кристалл\n\n## Цвет\n\nКристалл")
     app = Scenario(tmp_path)
     first = search(app, "/search кристалл")
-    assert len(first) == 5
-    second = click(app, first[-1], "Далее")
-    assert len(second) == 2 and "Далее" not in visible(second[-1])
-    assert {m.text.split()[0] for m in first + second} == {
+    assert len(first) == 1 and "5 результатов" in first[0].text
+    second = click(app, first[0], "Далее")
+    assert len(second) == 1 and "Далее" not in visible(second[0])
+    assert sorted(re.findall(r"Sample\d", first[0].text + second[0].text)) == [
         f"Sample{i}" for i in range(7)
-    }
-    (opened,) = click(app, second[0], "Открыть")
+    ]
+    (opened,) = click(app, second[0], "1. Читать")
+    assert opened.text.splitlines()[0] in second[0].text
     assert "Кристалл" in opened.text
     back = click(app, opened, "К результатам")
     assert [m.text for m in back] == [m.text for m in second]
@@ -74,24 +76,32 @@ def test_private_filters_include_local_days_and_reset_only_filters(
     app = Scenario(tmp_path)
     first = search(app, "/private клубника")
     second = click(app, first[-1], "Далее")
-    assert len(second) == 2
+    assert len(second) == 1 and second[0].text.count("🔒") == 2
     (menu,) = click(app, second[-1], "Фильтры")
     (kinds,) = click(app, menu, "Тип")
     notes = click(app, kinds, "Заметка")
-    assert len(notes) == 5 and "Назад" not in visible(notes[-1])
+    assert (
+        len(notes) == 1
+        and notes[0].text.count("🔒") == 5
+        and "Назад" not in visible(notes[-1])
+    )
     (menu,) = click(app, notes[-1], "Фильтры")
     (tags,) = click(app, menu, "Тег")
     assert "скрытый" not in visible(tags)
     garden = click(app, tags, "грядка")
-    assert len(garden) == 5 and "Далее" not in visible(garden[-1])
+    assert (
+        len(garden) == 1
+        and garden[0].text.count("🔒") == 5
+        and "Далее" not in visible(garden[-1])
+    )
     (menu,) = click(app, garden[-1], "Фильтры")
     (prompt,) = click(app, menu, "Период")
     start = len(app.messages)
     app.feed(answer(app, prompt, "04.10.2026 – 05.10.2026", 71))
     selected = app.messages[start:]
-    assert len(selected) == 2
-    assert {m.text.split()[1] for m in selected} == {"First", "Last"}
-    (opened,) = click(app, selected[-1], "Открыть")
+    (page,) = selected
+    assert page.text.count("🔒") == 2 and "First" in page.text and "Last" in page.text
+    (opened,) = click(app, page, "2. Читать")
     returned = click(app, opened, "К результатам")
     assert [m.text for m in returned] == [m.text for m in selected]
     (menu,) = click(app, returned[-1], "Фильтры")
@@ -117,22 +127,22 @@ def test_private_links_hide_ambiguous_names_and_stale_text(tmp_path: Path) -> No
     record(vault / "Other.md", "Цветоводство общая")
     app = Scenario(vault)
     (hub,) = search(app, "/private цветоводство")
-    (article,) = click(app, hub, "Открыть")
+    (article,) = click(app, hub, "Читать")
     (seed,) = click(app, article, "Связанные заметки")
     assert "Seed" in seed.text and "🔒" in seed.text
-    (target,) = click(app, seed, "Открыть")
+    (target,) = click(app, seed, "Читать")
     assert "Семена" in target.text
     source = vault / "Seed.md"
     source.write_text(source.read_text().replace("private: true", "private: false"))
-    (stale,) = click(app, seed, "Открыть")
+    (stale,) = click(app, seed, "Читать")
     assert "Семена" not in stale.text
     refreshed = click(app, stale, "Обновить")
     assert len(refreshed) == 1 and "общая" not in refreshed[0].text
-    (current,) = click(app, refreshed[0], "Открыть")
+    (current,) = click(app, refreshed[0], "Читать")
     assert "Связанные заметки" not in visible(current)
     path = vault / "Hub.md"
     path.write_text(path.read_text().replace("Цветоводство", "Огород"))
-    (stale,) = click(app, refreshed[0], "Открыть")
+    (stale,) = click(app, refreshed[0], "Читать")
     assert "Цветоводство" not in stale.text and "Обновить" in visible(stale)
 
 
@@ -156,16 +166,19 @@ def test_updated_article_opens_task_and_survives_completion(tmp_path: Path) -> N
     desktop = copytree(vault, tmp_path / "desktop")
     hit = next(m for m in search(app, "/search сияние") if URL in m.text)
     assert URL in hit.text
-    (material,) = click(app, hit, "Открыть")
-    assert URL in material.text and "Северное сияние" in material.text
-    (linked,) = click(app, material, "Открыть задачу")
+    assert "Читать" not in visible(hit) and "Северное сияние" not in hit.text
+    (linked,) = click(app, hit, "Открыть задачу")
     assert (
         URL in linked.text
         and "Прочитать" in linked.text
         and "07.10.2026" in linked.text
     )
-    (back,) = click(app, linked, "К материалу")
-    assert back.text == material.text
+    assert "К материалу" not in visible(linked)
+    (source,) = click(app, linked, "Связанные заметки")
+    assert URL in source.text and "Северное сияние" not in source.text
+    assert "Читать" not in visible(source) and "Открыть" not in visible(source)
+    (back,) = click(app, linked, "К результатам")
+    assert back.text == hit.text
     for path in vault.rglob("*.md"):
         assert path.read_bytes() == (desktop / path.relative_to(vault)).read_bytes()
     app.click(app.open_task(app.message("/tasks", 16)), "Выполнено")
@@ -189,7 +202,7 @@ def test_choose_reminder_once_for_saved_article(tmp_path: Path) -> None:
     app.click(first, "Отмена")
     app.click(first, "Завтра в 10:00")
     assert list(vault.rglob("*.md")) == [article]
-    (material,) = click(app, hit, "Открыть")
+    (material,) = search(app, "/search пчёлах")
     (choose,) = click(app, material, "Напомнить")
     app.click(material, "Напомнить")
     assert "Когда напомнить" not in app.messages[-1].text
@@ -245,16 +258,18 @@ def test_changed_private_page_offers_refresh_without_old_links(tmp_path: Path) -
     record(tmp_path / "Other.md", "Кристалл открытый")
     app = Scenario(tmp_path)
     first = search(app, "/private кристалл")
-    assert len(first) == 5
-    (linked,) = click(app, first[-1], "Связанные заметки")
+    assert len(first) == 1 and first[0].text.count("🔒") == 5
+    (linked,) = click(app, first[0], "5. Связи")
     assert "Quartz" in linked.text
-    changed = tmp_path / (first[0].text.split()[1] + ".md")
+    changed = tmp_path / (re.findall(r"Note\d", first[0].text)[0] + ".md")
     changed.write_text(changed.read_text().replace("private: true", "private: false"))
     (stale,) = click(app, first[-1], "Далее")
     assert "Обновить" in visible(stale) and "Кристалл" not in stale.text
     refreshed = click(app, stale, "Обновить")
-    assert len(refreshed) == 5 and all(
-        "🔒" in m.text and "открытый" not in m.text for m in refreshed
+    assert (
+        len(refreshed) == 1
+        and refreshed[0].text.count("🔒") == 5
+        and "открытый" not in refreshed[0].text
     )
     assert "Далее" not in visible(refreshed[-1])
 
@@ -283,16 +298,16 @@ def test_semantic_navigation_keeps_scope_and_selected_tag(tmp_path: Path) -> Non
     with patch("second_brain.embeddings.configured", return_value=Topics()):
         app = Scenario(tmp_path)
         found = search(app, "/private blizzard")
-        assert len(found) == 5 and all("по смыслу" in m.text for m in found)
+        assert len(found) == 1 and found[0].text.count("🔒") == 5
         (menu,) = click(app, found[-1], "Фильтры")
         (tags,) = click(app, menu, "Тег")
         first = click(app, tags, "погода")
         second = click(app, first[-1], "Далее")
-        assert len(first) == 5 and len(second) == 2
-        assert {m.text.split()[1] for m in first + second} == {
+        assert len(first) == len(second) == 1
+        assert sorted(re.findall(r"Drift\d", first[0].text + second[0].text)) == [
             f"Drift{i}" for i in range(7)
-        }
-        (opened,) = click(app, second[-1], "Открыть")
+        ]
+        (opened,) = click(app, second[0], "1. Читать")
         assert "выпал снег" in opened.text and "🔒" in opened.text
         back = click(app, opened, "К результатам")
         assert [m.text for m in back] == [m.text for m in second]
@@ -324,7 +339,9 @@ def test_private_reminder_inherits_telegram_reply_source(tmp_path: Path) -> None
 
 
 def test_stop_private_page_and_relations_when_scope_changes(tmp_path: Path) -> None:
-    from aiogram import Bot
+    from second_brain.search import unchanged
+    from second_brain.search_documents import Snapshot
+    from second_brain.task_versions import TaskSession
 
     marker = tmp_path / ".private"
     marker.touch()
@@ -332,23 +349,19 @@ def test_stop_private_page_and_relations_when_scope_changes(tmp_path: Path) -> N
     record(tmp_path / "Seed.md", "Зелёные семена")
     record(tmp_path / "Plot.md", "Зелёные участки")
     app = Scenario(tmp_path)
-    exchange = app.exchange
 
-    async def revoke(bot: Bot, method: object, **kwargs: object) -> object:
-        result = await exchange(bot, method, **kwargs)
-        if isinstance(method, SendMessage):
-            marker.unlink(missing_ok=True)
-        return result
+    def revoke(session: TaskSession, snapshot: Snapshot) -> bool:
+        marker.unlink()
+        return unchanged(session, snapshot)
 
-    with patch.object(app, "exchange", revoke):
-        first, stale = search(app, "/private зелёные")
-    assert "🔒" in first.text and "Обновить" in visible(stale)
-    assert "Зелёные" not in stale.text
+    with patch("second_brain.search_chat.unchanged", revoke):
+        (stale,) = search(app, "/private зелёные")
+    assert "Обновить" in visible(stale) and "Зелёные" not in stale.text
     marker.touch()
     (hub,) = search(app, "/private садоводство")
-    with patch.object(app, "exchange", revoke):
-        first, stale = click(app, hub, "Связанные заметки")
-    assert "🔒" in first.text and "Обновить" in visible(stale)
+    with patch("second_brain.search_chat.unchanged", revoke):
+        (stale,) = click(app, hub, "Связанные заметки")
+    assert "Обновить" in visible(stale)
     assert "Seed" not in stale.text and "Plot" not in stale.text
 
 
@@ -361,23 +374,20 @@ def test_long_search_address_and_rejected_send_preserve_alarm(tmp_path: Path) ->
     app = Scenario(tmp_path)
     app.message("/task Завтра в 15:00 проверить трубы", 45)
     app.restart()
-    hits = search(app, "/search сияние")
-    assert url in "\n".join(h.text for h in hits)
-    assert all(len(h.text.encode("utf-16-le")) <= 8192 for h in hits)
-    opened = click(app, hits[-1], "Открыть")
-    assert url in "\n".join(h.text for h in opened)
-    assert all(len(h.text.encode("utf-16-le")) <= 8192 for h in opened)
+    (hit,) = search(app, "/search сияние")
+    assert hit.entities and any(e.url == url for e in hit.entities)
+    assert len(hit.text.encode("utf-16-le")) <= 8192 and "Читать" not in visible(hit)
 
     async def reject(bot: Bot, method: object, **kwargs: object) -> object:
         if isinstance(method, SendMessage):
-            if "Сияние" in method.text:
+            if "Moon" in method.text:
                 raise TelegramRetryAfter(method, "Too many requests", retry_after=1)
             raise TelegramBadRequest(method, "Rejected")
         return True
 
     with patch.object(app, "exchange", reject):
         assert not search(app, "/search сияние")
-        assert not click(app, hits[-1], "Фильтры")
+        assert not click(app, hit, "Фильтры")
     assert "Совпадений нет" in app.message("/search ежевика", 52).text
     (alarm,) = app.tick("2026-10-06T15:00+03:00")
     assert "трубы" in alarm.text
@@ -414,7 +424,8 @@ def test_invalid_task_and_custom_duplicate_hide_dependents(tmp_path: Path) -> No
     copy.unlink()
     task.write_text(task.read_text().replace("broken", "active"))
     app.restart()
-    assert len(search(app, "/search сено")) == 4
+    (recovered,) = search(app, "/search сено")
+    assert "3 результата" in recovered.text and "забрать" not in recovered.text
 
 
 def test_creation_prompts_are_not_missing_sources(tmp_path: Path) -> None:
@@ -425,7 +436,11 @@ def test_creation_prompts_are_not_missing_sources(tmp_path: Path) -> None:
     app.feed(answer(app, app.message("/task", 63), "Сапфир купить", 64))
     app.restart()
     hits = search(app, "/search сапфир")
-    assert len(hits) == 2 and all("Сапфир" in hit.text for hit in hits)
+    assert (
+        len(hits) == 1
+        and "Сапфир крупный" in hits[0].text
+        and "купить" not in hits[0].text
+    )
     parent = incoming(message_id=55, text="Неизвестный источник").message
     app.feed(
         incoming(
@@ -477,9 +492,13 @@ def test_author_comment_heading_needs_saved_boundary(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     for query in ("авторская", "вывод"):
         hits = search(app, "/search " + query)
-        assert len(hits) == 3 and all("в тексте автора" in hit.text for hit in hits)
+        assert (
+            len(hits) == 1
+            and "3 результата" in hits[0].text
+            and "💬" not in hits[0].text
+        )
     comments = search(app, "/search владельца")
-    assert len(comments) == 2 and all("в комментарии" in hit.text for hit in comments)
+    assert len(comments) == 1 and comments[0].text.count("💬 Заметка владельца") == 2
 
 
 def test_attachment_keeps_caption_and_saved_properties(tmp_path: Path) -> None:
@@ -495,7 +514,11 @@ def test_attachment_keeps_caption_and_saved_properties(tmp_path: Path) -> None:
         "type: article\nsource_kind: youtube\nduration: PT9M32S\n",
     )
     app = Scenario(tmp_path)
-    for word in ("пейзаж", "oct12tag", "PT9M32S"):
+    for word, expected in [
+        ("пейзаж", "пейзаж"),
+        ("oct12tag", "Code"),
+        ("PT9M32S", "Birds"),
+    ]:
         (hit,) = search(app, "/search " + word)
-        assert word in hit.text
+        assert expected in hit.text
     assert "Совпадений нет" in app.message("/search HiddenPhoto.jpg").text

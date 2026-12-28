@@ -50,7 +50,7 @@ def nearest(
                   OVER (PARTITION BY document_id, coalesce(heading,first_char)) AS section_score
             FROM scores
         )
-        SELECT c.document_id,c.version,c.field,p.section,c.first_char,c.last_char,
+        SELECT c.document_id,c.version,c.score,c.field,p.section,c.first_char,c.last_char,
             substring(p.content FROM c.first_char-c.origin+1 FOR c.last_char-c.first_char)
         FROM context c JOIN search_passages p
             ON p.bot_id=%(bot)s AND p.owner_id=%(owner)s
@@ -75,11 +75,14 @@ def nearest(
             "ids": list(documents),
         },
     )
-    found: dict[UUID, Passage] = {}
-    for key, version, *data in rows:
+    found: dict[UUID, tuple[float, Passage]] = {}
+    for key, version, score, *data in rows:
         if documents[key].version == version:
-            found.setdefault(key, Passage(*data))
-    return found
+            found.setdefault(key, (score, Passage(*data)))
+    # Apply the relative cutoff only to semantic candidates in the current
+    # scope. Exact words and URLs remain independently eligible.
+    best = max((score for score, _ in found.values()), default=0.0)
+    return {key: p for key, (score, p) in found.items() if score >= best - 0.15}
 
 
 def matches(
@@ -88,7 +91,7 @@ def matches(
     query: str,
     documents: dict[UUID, Document],
     vector: Query | None | embeddings.Unavailable,
-) -> tuple[list[tuple[Document, Passage, bool]], str | None]:
+) -> tuple[list[tuple[Document, Passage]], str | None]:
     words = {doc.id: p for doc, p in lexical(db, session, query, documents)}
     warning = None
     if isinstance(vector, embeddings.Unavailable):
@@ -124,7 +127,7 @@ def matches(
                 and meaning.field in ("body", "author", "comment", "summary")
             )
         ):
-            hits.append((documents[key], meaning, True))
+            hits.append((documents[key], meaning))
         elif word:
-            hits.append((documents[key], word, False))
+            hits.append((documents[key], word))
     return hits, warning

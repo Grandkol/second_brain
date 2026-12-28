@@ -15,12 +15,16 @@ from aiogram.types import (
     LinkPreviewOptions,
     Message,
 )
+from aiogram.utils.formatting import Bold, Text, TextLink, as_list
 from ruamel.yaml.error import YAMLError
 
 from second_brain.note_chat import navigate, propose
 from second_brain.note_reminders import remember_time
 from second_brain.search import (
     LABELS,
+    LINKS,
+    PAGE_SIZE,
+    Card,
     Filters,
     Location,
     State,
@@ -31,6 +35,7 @@ from second_brain.search import (
 )
 from second_brain.search_documents import Snapshot
 from second_brain.task_versions import TaskSession
+from second_brain.tasks import fit
 
 PROMPT = "Поиск\n\nПришлите запрос в ответ на это сообщение."
 TIME = "Напоминание из поиска. Ответьте датой и временем, например «завтра в 14:30»."
@@ -64,6 +69,34 @@ class Buttons(NamedTuple):
     choices: dict[str, Action]
 
 
+def heading(cards: list[Card]) -> str:
+    if len(cards) == 1:
+        card = cards[0]
+        if card.kind in LINKS and card.url:
+            return "Найдена ссылка"
+        if card.kind == "project":
+            return "Найден проект"
+        return "Найдена " + LABELS[card.kind].lower()
+    return f"Найдено {len(cards)} " + (
+        "результата" if len(cards) < 5 else "результатов"
+    )
+
+
+def result_block(item: Card, number: str) -> Text:
+    assert item.location
+    icon = {"task": "📅", "project": "📁", "forward": "↪️"}.get(item.kind, "📝")
+    if item.kind in LINKS:
+        icon = "🔗"
+    lock = "🔒 " if item.location.private else ""
+    lines: list[Text] = [Bold(f"{number}{lock}{icon} {item.title}")]
+    if item.text:
+        lines.append(Text(item.text))
+    if item.url:
+        # Keep the complete destination even if five long URLs share a page.
+        lines.append(TextLink(fit(item.url, 240), url=item.url))
+    return as_list(*lines)
+
+
 class SearchChat:
     def __init__(self, clock: Callable[[], datetime], zone: str) -> None:
         self.clock = clock
@@ -74,7 +107,7 @@ class SearchChat:
         self,
         bot: Bot,
         session: TaskSession,
-        text: str,
+        text: str | Text,
         rows: list[list[tuple[str, Action]]],
     ) -> int:
         now = self.clock()
@@ -88,9 +121,11 @@ class SearchChat:
                 choices[token] = action
                 buttons.append(InlineKeyboardButton(text=label, callback_data=token))
             keyboard.append(buttons)
+        body, entities = text.render() if isinstance(text, Text) else (text, None)
         sent = await bot.send_message(
             session.owner_id,
-            text,
+            body,
+            entities=entities,
             parse_mode=None,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard),
@@ -149,8 +184,7 @@ class SearchChat:
             return
         cards, more, snapshot = result
         state = state._replace(previous=tuple(c.location for c in cards if c.location))
-        last = len(state.previous) - 1
-        if last < 0:
+        if not state.previous:
             options = [("Изменить запрос", Action("query", state))]
             if state.filters != Filters():
                 options.append(
@@ -168,30 +202,65 @@ class SearchChat:
                 text += "\nСреди проверенных записей совпадений нет."
             await self.send(bot, session, text, [options])
             return
-        for index, card in enumerate(cards):
-            if not card.location:
-                await bot.send_message(session.owner_id, card.text)
-                continue
-            rows = [[("Открыть", Action("open", state, card.location))]]
-            if card.remind:
-                rows[0].append(("Напомнить", Action("remind", state, card.location)))
-            if card.linked:
-                rows.append(
-                    [("Связанные заметки", Action("related", state, card.location))]
+        navigation = [("Фильтры", Action("filters", state))]
+        if state.page:
+            navigation.append(
+                ("Назад", Action("page", state._replace(page=state.page - 1)))
+            )
+        if more:
+            navigation.append(
+                ("Далее", Action("page", state._replace(page=state.page + 1)))
+            )
+        await self.send_results(bot, session, state, snapshot, cards, navigation)
+
+    async def send_results(
+        self,
+        bot: Bot,
+        session: TaskSession,
+        state: State,
+        snapshot: Snapshot,
+        cards: list[Card],
+        navigation: list[tuple[str, Action]],
+        parent: Location | None = None,
+    ) -> None:
+        items = [c for c in cards if c.location]
+        title = "Связанные заметки" if parent else heading(items)
+        blocks: list[Text] = [Bold("🔎 " + title)]
+        rows = []
+        for i, item in enumerate(items, 1):
+            location = item.location
+            assert location
+            number = f"{i}. " if len(items) > 1 else ""
+            blocks.append(result_block(item, number))
+            choices = []
+            if item.kind not in LINKS:
+                label = "Задача" if item.kind == "task" else "Читать"
+                choices.append(
+                    (number + label, Action("open", state, location, parent=parent))
                 )
-            if index == last:
-                navigation = [("Фильтры", Action("filters", state))]
-                if state.page:
-                    navigation.append(
-                        ("Назад", Action("page", state._replace(page=state.page - 1)))
+            if item.task:
+                label = "Задача" if number else "Открыть задачу"
+                choices.append(
+                    (number + label, Action("open", state, item.task, parent=location))
+                )
+            if item.remind:
+                choices.append(
+                    (
+                        number + "Напомнить",
+                        Action("remind", state, location, parent=parent),
                     )
-                if more:
-                    navigation.append(
-                        ("Далее", Action("page", state._replace(page=state.page + 1)))
-                    )
-                rows.append(navigation)
-            if not await self.deliver(bot, session, state, snapshot, card.text, rows):
-                return
+                )
+            if item.linked:
+                label = "Связи" if number else "Связанные заметки"
+                choices.append((number + label, Action("related", state, location)))
+            if choices:
+                rows.append(choices)
+        rows.append(navigation)
+        blocks.extend(Text("⚠️ ", c.text) for c in cards if not c.location)
+        if not await asyncio.to_thread(unchanged, session, snapshot):
+            await self.stale(bot, session, state)
+            return
+        await self.send(bot, session, as_list(*blocks, sep="\n\n"), rows)
 
     async def filters(self, bot: Bot, session: TaskSession, action: Action) -> None:
         state = action.state
@@ -345,27 +414,24 @@ class SearchChat:
         back = ("К результатам", Action("page", state))
         if action.command == "related":
             start = action.offset
-            for index, card in enumerate(details.related[start : start + 5], start):
-                rows = [
-                    [("Открыть", Action("open", state, card.location, parent=location))]
-                ]
-                if index == start and start:
-                    rows.append([("Назад", action._replace(offset=start - 5))])
-                if index == start + 4 and len(details.related) > index + 1:
-                    rows.append([("Далее", action._replace(offset=start + 5))])
-                rows.append([back])
-                if not await self.deliver(
-                    bot, session, state, details.snapshot, card.text, rows
-                ):
-                    return
-            if not details.related[start:]:
+            page = details.related[start : start + PAGE_SIZE]
+            if not page:
                 await self.send(bot, session, "Связанные записи изменились.", [[back]])
+                return
+            navigation = [back]
+            if start:
+                navigation.append(("Назад", action._replace(offset=start - PAGE_SIZE)))
+            if len(details.related) > start + PAGE_SIZE:
+                navigation.append(("Далее", action._replace(offset=start + PAGE_SIZE)))
+            await self.send_results(
+                bot, session, state, details.snapshot, page, navigation, location
+            )
             return
         rows = []
         if details.remind:
             rows.append([("Напомнить", action._replace(command="remind"))])
         if details.related:
-            rows.append([("Связанные заметки", Action("related", state, location))])
+            rows.append([("Связанные заметки", action._replace(command="related"))])
         if len(details.tasks) == 1:
             rows.append(
                 [
@@ -375,8 +441,8 @@ class SearchChat:
                     )
                 ]
             )
-        if action.parent:
-            rows.append([("К материалу", Action("open", state, action.parent))])
+        if details.back:
+            rows.append([("К материалу", Action("open", state, details.back))])
         rows.append([back])
         await self.deliver(bot, session, state, details.snapshot, details.text, rows)
 

@@ -188,9 +188,9 @@ def test_post_album_repository_and_video_report(tmp_path: Path) -> None:
     with patch("asyncio.BaseEventLoop.getaddrinfo", side_effect=AssertionError):
         assert asyncio.run(process(app))
     question = app.messages[-1]
-    assert "Открыть материал" in visible(question)
-    app.click(question, "Открыть материал")
-    assert "Guide" in app.messages[-1].text
+    assert "Ссылка и версии" in visible(question)
+    app.click(question, "Ссылка и версии")
+    assert "Guide" not in app.messages[-1].text and REPO in app.messages[-1].text
     opened = app.messages[-1]
     download(
         app,
@@ -211,8 +211,9 @@ def test_post_album_repository_and_video_report(tmp_path: Path) -> None:
     assert "Совпадение" in app.messages[-1].text
     app.click(report, "Открыть материалы")
     details = app.messages[-1]
-    for i, marker in enumerate(("Пост", "Небо", "Guide", "Guide to stars"), 1):
-        app.click(details, f"{i}. Открыть материал")
+    for i, marker in enumerate(("Пост", "Небо", REPO, video), 1):
+        label = "Открыть материал" if i < 3 else "Ссылка и версии"
+        app.click(details, f"{i}. {label}")
         assert marker in app.messages[-1].text
     app.click(active, "Завершить сбор")
     app.restart()
@@ -281,7 +282,7 @@ def test_slow_page_warnings_and_decision_after_report(tmp_path: Path) -> None:
     app.message(HTTP, 5)
     assert asyncio.run(process(app))
     question = app.messages[-1]
-    assert "Открыть материал" in visible(question)
+    assert "Ссылка и версии" in visible(question)
     app.message(HTTP + "/slow", 6)
     assert app.messages[-1] is question
 
@@ -315,7 +316,7 @@ def test_slow_page_warnings_and_decision_after_report(tmp_path: Path) -> None:
             details = app.messages[-1]
             assert "Закладка" in details.text and "Неполная запись" in details.text
             assert "Повторить вложения" in visible(details)
-            await asyncio.to_thread(app.click, question, "Открыть материал")
+            await asyncio.to_thread(app.click, question, "Ссылка и версии")
             alerts = await asyncio.to_thread(app.tick, "2026-10-05T22:30Z")
             assert len(alerts) == 1 and "звонок" in alerts[0].text
             assert not task.done()
@@ -573,11 +574,12 @@ def test_repository_plan_confirmed_during_capture_counts_one_update(
     assert "Сбор завершён · 1 материал" in report.text
     assert "Сохранено — 1 · Совпадений — 0" in report.text
     app.click(report, "Открыть материалы")
-    app.click(app.messages[-1], "1. Открыть материал")
-    assert "Manual" in app.messages[-1].text
+    app.click(app.messages[-1], "1. Ссылка и версии")
+    assert REPO in app.messages[-1].text and "Manual" not in app.messages[-1].text
     app.click(app.messages[-1], "История версий")
     app.click(app.messages[-1], "Версия 1")
-    assert "Guide" in app.messages[-1].text
+    assert REPO in app.messages[-1].text and "Guide" not in app.messages[-1].text
+    assert "Восстановить" in visible(app.messages[-1])
     assert read(source)["version"] == 2 and read(source)["id"] == initial["id"]
     (archive,) = (tmp_path / "09 Архив").rglob("v1.md")
     assert read(archive)["source_id"] == initial["id"]

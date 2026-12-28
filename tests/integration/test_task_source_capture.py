@@ -185,7 +185,7 @@ def test_reading_comment_and_resent_link(tmp_path: Path) -> None:
     app.click(app.messages[-1], "Подтвердить обновление")
     app.restart()
     card = app.open_task(app.message("/tasks", 15))
-    assert URL in card.text and "Читать статью" in visible(card)
+    assert URL in card.text and "Читать статью" not in visible(card)
     assert read(task)["source_id"] == read(article)["id"]
     assert read(task)["due"] == "2026-10-07"
     assert read(task)["body"] == "Прочитать завтра"

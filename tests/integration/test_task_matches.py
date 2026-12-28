@@ -39,8 +39,11 @@ def test_repeated_url_is_found_offline_and_opened_without_writes(
         )
         assert COPY in visible(choice)
         app.restart()
-        app.click(choice, "Открыть материал")
-        assert "Запись автора" in app.messages[-1].text
+        app.click(choice, "Ссылка и версии")
+        assert (
+            "Запись автора" not in app.messages[-1].text
+            and original in app.messages[-1].text
+        )
         app.click(choice, COPY)
         assert not asyncio.run(process(app))
     assert list(tmp_path.rglob("*.md")) == [renamed] and renamed.read_bytes() == before
@@ -77,10 +80,10 @@ def test_explicit_copy_is_once_and_next_input_selects_the_target(
     app.message(URL, 4)
     assert asyncio.run(process(app))
     selection = app.messages[-1]
-    assert "Открыть материал" not in visible(selection)
+    assert "Ссылка и версии" not in visible(selection)
     app.click(selection, "Небо")
-    app.click(app.messages[-1], "Открыть материал")
-    assert "Вторая" in app.messages[-1].text
+    app.click(app.messages[-1], "Ссылка и версии")
+    assert "Вторая" not in app.messages[-1].text and URL in app.messages[-1].text
 
 
 @pytest.mark.parametrize("difference", ["order", "replacement", "missing"])
@@ -228,7 +231,7 @@ def test_equal_rows_keep_comment_and_task_on_selected_row_until_confirmation(
         assert "Подтвердить привязку" in visible(app.messages[-1])
         app.click(review, "Добавить мысль")
         assert "Подтвердить привязку" in visible(app.messages[-1])
-        app.click(review, "Открыть материал")
+        app.click(review, "Ссылка и версии")
         assert saved.read_bytes() == before and not list(
             (tmp_path / "04 Задачи").glob("*.md")
         )
@@ -321,7 +324,7 @@ def test_replayed_input_and_old_actions_hide_restricted_candidates(
         start = len(app.messages)
         app.message(URL, 2)
         app.message(URL, 3)
-        app.click(review, "Открыть материал")
+        app.click(review, "Ссылка и версии")
         app.click(review, "Добавить мысль")
         app.click(review, "Создать задачу")
         app.click(review, COPY)
@@ -466,7 +469,7 @@ def test_private_match_does_not_follow_old_buttons_out_of_private_mode(
         assert COPY in visible(card) and "🔒" in card.text
         app.message("/private_off", 4)
         start = len(app.messages)
-        app.click(card, "Открыть материал")
+        app.click(card, "Ссылка и версии")
         app.click(card, COPY)
         app.message(URL, 3)
         assert not asyncio.run(process(app))

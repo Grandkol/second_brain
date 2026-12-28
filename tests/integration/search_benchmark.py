@@ -24,6 +24,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from second_brain.local_model import local_model
+from second_brain.search import card
 from second_brain.search_index import refresh
 from second_brain.task_versions import TaskSession
 from tests.integration import scenario
@@ -40,38 +41,38 @@ class Outcome(NamedTuple):
 
 def measure(app: Scenario, query: str, target: Target | None) -> Outcome:
     first = len(app.messages)
-    start = monotonic()
-    app.message("/search " + query, 1000 + first)
-    cards = app.messages[first:]
-    ms = ceil((app.attempted[id(cards[-1])] - start) * 1000)
-    empty = [c.text for c in cards] == ["Совпадений нет. Измените запрос."]
-    if not empty and any("Открыть" not in visible(c).splitlines() for c in cards):
+    # The Telegram reply contains the URL only. Inspect the selected passage
+    # before presentation so a correct URL with the wrong section still fails.
+    with patch("second_brain.search.card", wraps=card) as selected:
+        start = monotonic()
+        app.message("/search " + query, 1000 + first)
+    messages = app.messages[first:]
+    if len(messages) != 1:
+        return Outcome(False, 0, error=True)
+    message = messages[0]
+    ms = ceil((app.attempted[id(message)] - start) * 1000)
+    empty = message.text == "Совпадений нет. Измените запрос."
+    if not empty and (
+        "Фильтры" not in visible(message).splitlines() or "⚠️" in message.text
+    ):
         return Outcome(False, ms, error=True)
     if target is None or empty:
         return Outcome(target is None and empty, ms)
-    link = "🔗 " + target.url
-    for card in cards[:5]:
-        lines = card.text.splitlines()
-        if link not in lines:
+    for call in selected.call_args_list[:5]:
+        doc, passage, _, _ = call.args
+        if (
+            doc.id != target.uid
+            or doc.url != target.url
+            or target.url not in message.text.splitlines()
+        ):
             continue
-        if target.section in ("", "Мой комментарий"):
-            if "Текст страницы не сохранён." not in lines:
-                continue
-            if target.section and not any("в комментарии" in line for line in lines):
-                continue
-            if not target.section and "точный адрес" not in lines:
-                continue
-        expected = {target.section, target.quote, link} - {""}
-        if not expected <= set(lines):
-            continue
-        app.click(card, "Открыть")
-        opened = app.messages[-1].text.splitlines()
-        source = app.vault / opened[-1]
+        if not target.section:
+            return Outcome(passage.field == "url" and query == target.url, ms)
+        if target.section == "Мой комментарий" and passage.field != "comment":
+            return Outcome(False, ms)
         return Outcome(
-            expected <= set(opened)
-            and source.parent == app.vault
-            and source.is_file()
-            and source.read_text().splitlines()[1] == f"id: {target.uid}",
+            passage.section == target.section
+            and target.quote in passage.text.splitlines(),
             ms,
         )
     return Outcome(False, ms)
