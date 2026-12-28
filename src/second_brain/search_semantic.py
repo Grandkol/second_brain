@@ -19,10 +19,10 @@ class Query(NamedTuple):
 def encode_query(
     session: TaskSession, query: str
 ) -> Query | None | embeddings.Unavailable:
-    model = embeddings.configured(session)
-    if not model:
-        return None
     try:
+        model = embeddings.configured(session)
+        if not model:
+            return None
         (vector,) = embeddings.vectors(model, [query], query=True)
     except embeddings.Unavailable:
         return embeddings.Unavailable()

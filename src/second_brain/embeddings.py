@@ -5,7 +5,9 @@ from math import hypot, isfinite
 from pathlib import Path
 from typing import Protocol
 
-from second_brain.local_model import local_model
+import psycopg
+
+from second_brain.local_model import PROFILES, local_model
 from second_brain.task_versions import TaskSession
 
 
@@ -16,10 +18,38 @@ class Embeddings(Protocol):
     def encode(self, texts: list[str], *, query: bool) -> list[list[float]]: ...
 
 
+def profile(name: str) -> Embeddings:
+    return local_model(Path(os.getenv("SEARCH_MODELS_DIR", "")), name)
+
+
+def resolve(key: str) -> Embeddings:
+    for name in PROFILES:
+        model = profile(name)
+        if model.key == key:
+            return model
+    raise Unavailable
+
+
 def configured(session: TaskSession) -> Embeddings | None:
-    if name := os.getenv("SEARCH_MODEL"):
-        return local_model(Path(os.getenv("SEARCH_MODELS_DIR", "")), name)
-    return None
+    name = os.getenv("SEARCH_MODEL")
+    if not name:
+        return None
+    with psycopg.connect(session.database, autocommit=True) as db:
+        row = db.execute(
+            "SELECT active FROM search_models WHERE bot_id=%s AND owner_id=%s",
+            (session.bot_id, session.owner_id),
+        ).fetchone()
+        if not row:
+            if name not in PROFILES:
+                raise Unavailable
+            row = db.execute(
+                """INSERT INTO search_models (bot_id,owner_id,active) VALUES (%s,%s,%s)
+                   ON CONFLICT(bot_id,owner_id) DO UPDATE SET active=search_models.active
+                   RETURNING active""",
+                (session.bot_id, session.owner_id, profile(name).key),
+            ).fetchone()
+            assert row
+    return resolve(row[0])
 
 
 class Unavailable(Exception):

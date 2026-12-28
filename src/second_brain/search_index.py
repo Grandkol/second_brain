@@ -32,17 +32,21 @@ def initialize_search(db: Connection) -> None:
     """)
 
 
+def indexed_words(db: Connection, session: TaskSession) -> dict[UUID, str]:
+    return dict(
+        db.execute(
+            """SELECT document_id,version FROM search_passages
+               WHERE bot_id=%s AND owner_id=%s AND field='title'""",
+            (session.bot_id, session.owner_id),
+        )
+    )
+
+
 def reconcile(
     db: Connection, session: TaskSession, documents: dict[UUID, Document]
 ) -> None:
     owner = session.bot_id, session.owner_id
-    indexed: dict[UUID, str] = dict(
-        db.execute(
-            """SELECT document_id,version FROM search_passages
-               WHERE bot_id=%s AND owner_id=%s AND field='title'""",
-            owner,
-        ).fetchall()
-    )
+    indexed = indexed_words(db, session)
     missing = list(indexed.keys() - documents.keys())
     if missing:
         db.execute(
@@ -109,14 +113,26 @@ def publish(
 
 
 def refresh(session: TaskSession, *, batch_size: int | None = None) -> None:
+    documents = refresh_words(session, batch_size=batch_size)
+    if documents is not None:
+        search_vectors.embed(session, documents, batch_size)
+
+
+def lock_key(session: TaskSession) -> str:
+    return f"search:{session.bot_id}:{session.owner_id}"
+
+
+def refresh_words(
+    session: TaskSession, *, batch_size: int | None = None
+) -> dict[UUID, Document] | None:
     owner = session.bot_id, session.owner_id
     with psycopg.connect(session.database, autocommit=True) as db:
         # A dropped session releases the lock, leaving unfinished work on disk.
         if db.execute(
             "SELECT pg_try_advisory_lock(hashtextextended(%s,0))",
-            (f"search:{session.bot_id}:{session.owner_id}",),
+            (lock_key(session),),
         ).fetchone() != (True,):
-            return
+            return None
         documents = scan(db, session).documents
         with db.transaction():
             reconcile(db, session, documents)
@@ -139,8 +155,7 @@ def refresh(session: TaskSession, *, batch_size: int | None = None) -> None:
                 with db.transaction():
                     publish(db, session, ready, current)
             documents = current
-
-    search_vectors.embed(session, documents)
+        return documents
 
 
 def lexical(
