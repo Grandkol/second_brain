@@ -720,8 +720,10 @@ def classify(
         | set(map(normalized, state.observed["tags"]))
         | set(state.blocked.get("tags", []))
     )
-    for value in set(re.findall(r"(?<![\w#])#([\w-]{1,80})(?![\w-])", material)):
-        if normalized(value) not in known:
+    for value in set(
+        re.findall(r"(?<![\w#])#(\.?[\w-]{1,80}(?:\+\+|#)?)(?![\w+#-])", material)
+    ):
+        if len(value) <= 80 and normalized(value) not in known:
             suggest(db, session, doc, "tags", value, "Новый тег в тексте")
     for key, value, reason in mentions.proposals(material):
         if normalized(value) not in map(normalized, state.observed[key]):

@@ -105,9 +105,27 @@ class Review:
             not self.key.private
             and not self.mode
             and self.key.field in config.vocabulary
+            and (self.key.field != "tags" or not config.tags.options(self.value))
             and knowledge.normalized(self.value)
             not in map(knowledge.normalized, config.vocabulary[self.key.field])
         )
+
+    def alias(
+        self, config: knowledge.Settings, candidates: dict[str, Candidate]
+    ) -> str:
+        if (
+            self.key.private
+            or self.mode
+            or self.key.field != "tags"
+            or self.value not in config.vocabulary["tags"]
+            or config.tags.options(self.key.value)
+        ):
+            return ""
+        for identifier, version in self.versions.items():
+            item = candidates.get(identifier)
+            if item and item.doc.version == version and identifier not in self.excluded:
+                return item.spellings[0]
+        return ""
 
     def save(self, db: Connection, session: TaskSession) -> dict[str, str]:
         token = uuid4()
@@ -181,7 +199,11 @@ class Review:
             if self.key.field != "remove:categories":
                 view.button(db, session, "Изменить", "edit", **payload)
             view.button(db, session, "Отклонить", "reject", **payload)
-            if self.can_expand(knowledge.settings(db, session)):
+            config = knowledge.settings(db, session)
+            if alias := self.alias(config, candidates):
+                view.text += f" Синоним «{alias}» для «{self.value}» расширит поиск без изменения файлов."
+                view.button(db, session, "Добавить синоним", "alias", **payload)
+            if self.can_expand(config):
                 view.text += " Добавление в словарь действует на будущие совпадения и не меняет эти файлы."
                 view.button(db, session, "Добавить в словарь", "expand", **payload)
         view.button(db, session, "Далее", "next", **payload)
@@ -204,6 +226,10 @@ def open_queue(db: Connection, session: TaskSession, after: Key | None = None) -
         privacy_mode(db, *session[2:])[0],
         items[0][1].spellings[0],
     )
+    if key.field == "tags":
+        options = knowledge.settings(db, session).tags.options(review.value)
+        if len(options) == 1:
+            review.value = options[0]
     return review.show(db, session, queue[key])
 
 
@@ -244,6 +270,8 @@ def action(
     if command == "edit":
         prefix = "🔒 " if review.key.private else ""
         view = View(prefix + REVIEW_PROMPT + "\n" + review.value)
+        if review.key.field == "tags" and not review.key.private and not review.mode:
+            view.text += "\nУкажите известный тег, чтобы предложить синоним."
         view.button(db, session, "", "reply", **review.save(db, session))
         return view
     if isinstance(data, Message):
@@ -251,6 +279,13 @@ def action(
             return View("🔒 Нельзя внести закрытую правку в открытую запись.")
         try:
             review.value = edit(review.key, data.text or "")
+            if review.key.field == "tags":
+                options = knowledge.settings(db, session).tags.options(review.value)
+                if len(options) > 1:
+                    return View(
+                        "Укажите основной тег вместо неоднозначного синонима. Вернитесь в /review."
+                    )
+                review.value = options[0] if options else review.value.replace(" ", "-")
         except ValueError:
             if review.key.field in mentions.KINDS:
                 return View(
@@ -258,12 +293,18 @@ def action(
                 )
             return View("Укажите одно значение до 80 знаков. Вернитесь в /review.")
         return review.show(db, session, candidates)
-    if command == "expand":
+    if command in ("expand", "alias"):
         config = knowledge.settings(db, session)
-        if not review.can_expand(config):
+        if command == "alias":
+            alias = review.alias(config, candidates)
+            if not alias:
+                return View(STALE)
+            config.synonyms.setdefault(review.value, []).append(alias)
+        elif review.can_expand(config):
+            config.vocabulary[review.key.field].append(review.value)
+        else:
             return View(STALE)
-        config.vocabulary[review.key.field].append(review.value)
-        knowledge.configure(db, session, config.vocabulary, True)
+        knowledge.configure(db, session, config.vocabulary, True, config.synonyms)
         view = review.show(db, session, candidates)
         view.text = "Добавлено в словарь. Файлы не изменены.\n\n" + view.text
         return view

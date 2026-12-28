@@ -65,6 +65,8 @@ def test_ambiguous_synonym_requires_a_choice_and_keeps_language_symbols(
         and "second" not in result.text
         and "conflict" not in result.text
     )
+    private = app.message("/private Рубин")
+    assert "Ruby" not in visible(private) and "Gem" not in visible(private)
     for term, name in (("C++", "plus"), ("C#", "sharp"), ("C", "plain")):
         found = app.message("/search " + term)
         assert "Найдена заметка" in found.text and name in found.text
@@ -136,7 +138,7 @@ def test_grounding_disambiguation_private_filters_and_undo(tmp_path: Path) -> No
         if not i:
             choose(app, "Исключить 2")
         choose(app, "Изменить")
-        preview = answer(app, f"Алексей Иванов ({qualifier})", 101+i)
+        preview = answer(app, f"Алексей Иванов ({qualifier})", 101 + i)
         assert qualifier in preview.text and "словарь" not in visible(preview)
         result = choose(app, "Принять")
         assert "Изменено 1" in result.text
@@ -165,10 +167,20 @@ def test_grounding_disambiguation_private_filters_and_undo(tmp_path: Path) -> No
 
 def test_parent_and_synonym_filter_one_page_of_links_and_notes(tmp_path: Path) -> None:
     url = "https://example.invalid/trees"
-    record(tmp_path / "Site.md", "Сад", f"type: article\nurl: {url}\ncategories: [Наука/Ботаника]\ntags: ELM\nsb_plants: [Вяз]\n")
-    record(tmp_path / "Sketch.md", "Сад", "categories: [Наука/Полевые/Образцы]\ntags: [Дуб]\n")
+    record(
+        tmp_path / "Site.md",
+        "Сад",
+        f"type: article\nurl: {url}\ncategories: [Наука/Ботаника]\ntags: ELM\nsb_products: [Elm]\n",
+    )
+    record(
+        tmp_path / "Sketch.md",
+        "Сад",
+        "categories: [Наука/Полевые/Образцы]\ntags: [Дуб]\n",
+    )
     for i in range(5):
-        record(tmp_path / f"Other{i}.md", "Сад", "categories: [НаукаДома]\ntags: [Вяз]\n")
+        record(
+            tmp_path / f"Other{i}.md", "Сад", "categories: [НаукаДома]\ntags: [Вяз]\n"
+        )
     record(tmp_path / "Draft.md", "Сад", "type: summary\ncategories: [Наука]\n")
     app = Scenario(tmp_path)
     approve(app, "#Elm = Вяз, #Дуб")
@@ -179,10 +191,80 @@ def test_parent_and_synonym_filter_one_page_of_links_and_notes(tmp_path: Path) -
     choose(app, "Фильтры")
     choose(app, "Категория")
     selected = choose(app, "Наука")
-    assert "Sketch" in selected.text and url in selected.text and "2 результата" in selected.text
+    assert (
+        "Sketch" in selected.text
+        and url in selected.text
+        and "2 результата" in selected.text
+    )
     assert "Other" not in selected.text and "Draft" not in selected.text
     choose(app, "Фильтры")
     choose(app, "Тег")
     filtered = choose(app, "Вяз")
-    assert "Найдена ссылка" in filtered.text and filtered.text.count(url)==1
+    assert "Найдена ссылка" in filtered.text and filtered.text.count(url) == 1
     assert "Читать" not in visible(filtered)
+    direct = app.message("/search Наука")
+    assert "Sketch" in direct.text and url in direct.text and "Other" not in direct.text
+
+
+def test_review_offers_new_spelling_as_an_alias_of_an_approved_tag(
+    tmp_path: Path,
+) -> None:
+    app = Scenario(tmp_path)
+    approve(app, "#Machine Learning")
+    assert "#Machine-Learning = Machine Learning" in settings(app).text
+    note = record(tmp_path / "Old.md", "Семинар #ML")
+    original = note.read_bytes()
+    app.restart()
+    group = app.message("/review")
+    choose(app, "Изменить", group)
+    preview = answer(app, "machine learning", 101)
+    assert "Machine-Learning" in preview.text and "ML" in preview.text
+    choose(app, "Добавить синоним", preview)
+    assert note.read_bytes() == original
+    assert "Machine-Learning = Machine Learning = ML" in settings(app).text
+    later = record(tmp_path / "Later.md", "ML")
+    app.restart()
+    assert 'tags: ["Machine-Learning"]' in later.read_text()
+    assert "Old" in app.message("/search Machine Learning").text
+    private = record(tmp_path / "Private.md", "#Секрет", "private: true\n")
+    app.restart()
+    private_group = app.message("/review")
+    if "🔒" not in private_group.text:
+        private_group = choose(app, "Далее")
+    choose(app, "Изменить", private_group)
+    private_preview = answer(app, "ML", 102)
+    assert "синоним" not in visible(private_preview) and "словарь" not in visible(
+        private_preview
+    )
+    assert "Секрет" not in settings(app).text and "tags:" not in private.read_text()
+
+
+def test_punctuation_survives_hashtags_and_identical_embeddings(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from tests.integration.test_task_search_semantic import Topics
+
+    class SameVector(Topics):
+        def encode(self, texts: list[str], *, query: bool) -> list[list[float]]:
+            return [[1.0] + [0.0] * 383 for _ in texts]
+
+    with patch("second_brain.embeddings.configured", return_value=SameVector()):
+        app = Scenario(tmp_path)
+        approve(app, "#Python")
+        record(tmp_path / "One.md", "Сборка #C++")
+        record(tmp_path / "Two.md", "Сборка #C#")
+        record(tmp_path / "Three.md", "Сборка C")
+        record(tmp_path / "Four.md", "Сборка .NET")
+        record(tmp_path / "Five.md", "Сборка Net")
+        app.restart()
+        for term, name in (
+            ("C++", "One"),
+            ("C#", "Two"),
+            ("C", "Three"),
+            (".NET", "Four"),
+            ("Net", "Five"),
+        ):
+            found = app.message("/search " + term)
+            assert "Найдена заметка" in found.text and name in found.text
+        assert "«C#»" in app.message("/review").text
+        assert "«C++»" in choose(app, "Далее").text

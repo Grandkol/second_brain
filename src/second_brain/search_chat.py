@@ -189,6 +189,9 @@ class SearchChat:
             await self.stale(bot, session, state)
             return
         if isinstance(result, Ambiguity):
+            if not await asyncio.to_thread(unchanged, session, result.snapshot):
+                await self.stale(bot, session, state)
+                return
             rows = [
                 [
                     (
@@ -339,7 +342,9 @@ class SearchChat:
         elif action.command in ("entity", "tags", "categories"):
             selected = action.field or action.command
             values = choices.get(selected, [])
-            title = {"categories": "Выберите категорию", "tags": "Выберите тег"}.get(selected, "Выберите имя")
+            title = {"categories": "Выберите категорию", "tags": "Выберите тег"}.get(
+                selected, "Выберите имя"
+            )
             if not values:
                 title = "Нет доступных значений."
             start = action.offset
@@ -379,7 +384,12 @@ class SearchChat:
                     ("Период", Action("period", state)),
                 ]
             )
-            rows.append([("Категория", Action("categories", state)), ("Сущность", Action("entity", state))])
+            rows.append(
+                [
+                    ("Категория", Action("categories", state)),
+                    ("Сущность", Action("entity", state)),
+                ]
+            )
             rows.append([("Сбросить фильтры", Action("page", reset))])
         rows.append([back])
         await self.send(bot, session, ("🔒 " if state.private else "") + title, rows)
@@ -525,7 +535,14 @@ class SearchChat:
                 await self.page(bot, session, state)
             elif action.command == "query":
                 await self.prompt(bot, session, state.private)
-            elif action.command in ("filters", "period", "kind", "tags", "entity", "categories"):
+            elif action.command in (
+                "filters",
+                "period",
+                "kind",
+                "tags",
+                "entity",
+                "categories",
+            ):
                 await self.filters(bot, session, action)
             elif action.command == "cancel":
                 del self.actions[message_id]

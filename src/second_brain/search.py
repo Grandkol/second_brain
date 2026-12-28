@@ -50,7 +50,9 @@ class Filters(NamedTuple):
             map(normalized, dictionary.variants(self.tag))
         ).intersection(map(normalized, values(doc, "tags"))):
             return False
-        if self.category and normalized(self.category) not in map(normalized, categories(doc)):
+        if self.category and normalized(self.category) not in map(
+            normalized, categories(doc)
+        ):
             return False
         if self.entity:
             field, name = self.entity
@@ -69,11 +71,11 @@ def values(doc: Document, field: str) -> list[str]:
 
 
 def categories(doc: Document) -> list[str]:
-    branches = []
+    branches: list[str] = []
     for path in values(doc, "categories"):
         parts = path.split("/")
         if len(parts) <= 3 and all(parts):
-            branches.extend("/".join(parts[:end]) for end in range(1, len(parts)+1))
+            branches.extend("/".join(parts[:end]) for end in range(1, len(parts) + 1))
     return branches
 
 
@@ -209,6 +211,7 @@ def unchanged(session: TaskSession, snapshot: Snapshot) -> bool:
 
 class Ambiguity(NamedTuple):
     names: list[str]
+    snapshot: Snapshot
 
 
 def results(
@@ -233,7 +236,19 @@ def results(
         incomplete = any(indexed.get(d.id) != d.version for d in documents.values())
         options = dictionary.options(query)
         if len(options) > 1:
-            return Ambiguity(options)
+            scoped = [
+                name
+                for name in options
+                if any(
+                    doc.private == private
+                    and Filters(tag=name).includes(doc, zone, dictionary)
+                    for doc in documents.values()
+                )
+            ]
+            if scoped:
+                return Ambiguity(scoped, snapshot)
+            # No confirmed meaning in this scope. Match just the spelling.
+            vector = None
         terms = dictionary.variants(query)
         hits, limitation = matches(db, session, query, documents, vector, terms)
         start = page * PAGE_SIZE
