@@ -16,7 +16,7 @@ pytestmark = pytest.mark.usefixtures("database", "offline_ai")
 
 
 class Forecast:
-    threshold = 0.6
+    threshold = heading_threshold = 0.6
 
     def __init__(self, name: str) -> None:
         self.key = name

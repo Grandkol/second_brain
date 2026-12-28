@@ -15,7 +15,7 @@ pytestmark = pytest.mark.usefixtures("database", "offline_ai")
 
 class Topics:
     key = "test-topics"
-    threshold = 0.6
+    threshold = heading_threshold = 0.6
 
     def encode(self, texts: list[str], *, query: bool) -> list[list[float]]:
         result = []
@@ -208,3 +208,46 @@ def test_semantic_scope_after_delayed_response_and_access_change(
             "snow-address",
         )
     )
+
+
+def test_minilm_rejects_weak_neighbors_but_keeps_exact_terms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def encode(texts: list[str], *, query: bool) -> list[list[float]]:
+        def topic(text: str) -> list[float]:
+            if query:
+                return [0.0, 1.0] if "sailboat" in text else [1.0, 0.0]
+            return [1.0, 2.0] if "яхты" in text else [0.0, -1.0]
+
+        return [topic(text) + [0.0] * 382 for text in texts]
+
+    monkeypatch.setenv("SEARCH_MODEL", "minilm")
+    record(tmp_path / "Harbor.md", "## Причал\n\nШвартовка яхты у пирса.")
+    with patch("second_brain.local_model.LocalModel.encode", side_effect=encode):
+        app = Scenario(tmp_path)
+        assert "Совпадений нет" in search(app, "/search submarine repairs")[0].text
+        assert "яхты" in search(app, "/search docking a sailboat")[0].text
+        assert "яхты" in search(app, "/search швартовка")[0].text
+
+
+def test_minilm_requires_stronger_similarity_for_standalone_headings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def encode(texts: list[str], *, query: bool) -> list[list[float]]:
+        def topic(text: str) -> list[float]:
+            if query:
+                return [3.0, 4.0] if "travel" in text else [1.0, 0.0]
+            return [3.0, 4.0] if "Путешествия" in text else [0.0, -1.0]
+
+        return [topic(text) + [0.0] * 382 for text in texts]
+
+    monkeypatch.setenv("SEARCH_MODEL", "minilm")
+    record(tmp_path / "Путешествия.md", "Отель у озера.")
+    record(tmp_path / "Journal.md", "## Путешествия\n\nБилеты в музей.")
+    record(tmp_path / "Guide.md", "## Экскурсии\nПутешествия на воздушном шаре.")
+    with patch("second_brain.local_model.LocalModel.encode", side_effect=encode):
+        app = Scenario(tmp_path)
+        (hit,) = search(app, "/search balloon flights")
+        assert "воздушном шаре" in hit.text
+        assert len(search(app, "/search travel")) == 3
+        assert len(search(app, "/search путешествия")) == 3

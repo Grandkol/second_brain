@@ -14,6 +14,7 @@ from second_brain.task_versions import TaskSession
 class Embeddings(Protocol):
     key: str
     threshold: float
+    heading_threshold: float
 
     def encode(self, texts: list[str], *, query: bool) -> list[list[float]]: ...
 

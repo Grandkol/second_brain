@@ -13,6 +13,7 @@ from second_brain.task_versions import Connection, TaskSession
 class Query(NamedTuple):
     model: str
     threshold: float
+    heading_threshold: float
     vector: list[float]
 
 
@@ -26,7 +27,7 @@ def encode_query(
         (vector,) = embeddings.vectors(model, [query], query=True)
     except embeddings.Unavailable:
         return embeddings.Unavailable()
-    return Query(model.key, model.threshold, vector)
+    return Query(model.key, model.threshold, model.heading_threshold, vector)
 
 
 def nearest(
@@ -54,7 +55,10 @@ def nearest(
         FROM context c JOIN search_passages p
             ON p.bot_id=%(bot)s AND p.owner_id=%(owner)s
             AND (p.document_id,p.version,p.field,p.first_char)=(c.document_id,c.version,c.field,c.origin)
-        WHERE c.score >= %(threshold)s AND c.score <= 1
+        WHERE c.score <= 1 AND c.score >= CASE
+            WHEN c.field='title' OR (c.heading=c.origin AND strpos(p.content, chr(10))=0)
+                THEN %(heading_threshold)s
+            ELSE %(threshold)s END
         ORDER BY 0.90*c.score
             + 0.06*coalesce(nullif(c.section_score, 'NaN'), c.score)
             + 0.04*coalesce(nullif(c.document_score, 'NaN'), c.score)
@@ -65,6 +69,7 @@ def nearest(
             "query": str(query.vector),
             "model": query.model,
             "threshold": query.threshold,
+            "heading_threshold": query.heading_threshold,
             "bot": session.bot_id,
             "owner": session.owner_id,
             "ids": list(documents),
