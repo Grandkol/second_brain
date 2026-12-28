@@ -38,6 +38,5 @@ def vectors(model: Embeddings, texts: list[str], *, query: bool) -> list[list[fl
                 raise Unavailable
             result.append([value / length for value in vector])
         return result
-    except Exception:
-        # Never pass model diagnostics (possibly including input) to the bot.
+    except Exception:  # noqa: BLE001 - decoder failures may include source text
         raise Unavailable from None

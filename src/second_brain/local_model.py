@@ -109,7 +109,7 @@ class LocalModel:
                 return response
             finally:
                 timeout.cancel()
-        except Exception:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             self.close()
             raise OSError("Local model unavailable") from None
         finally:
