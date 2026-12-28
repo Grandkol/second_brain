@@ -26,6 +26,7 @@ from second_brain.search_index import refresh_words
 from second_brain.task_versions import Connection, TaskSession
 
 STALE = "Действие устарело. Откройте /settings или найдите запись через /search."
+REVIEW_PROMPT = "Ответьте одним значением для выбранных записей."
 PROMPT = "Ответьте полным списком через запятую. Укажите до трёх уровней категорий через / и поставьте # перед тегами."
 SETTINGS = InlineKeyboardMarkup(
     inline_keyboard=[
@@ -144,7 +145,12 @@ def setup(
 
 
 def action(session: TaskSession, message: int, data: str | Message) -> View:
+    from second_brain import review
+
     with psycopg.connect(session.database) as db:
+        knowledge.lock(db, session)
+        if data == "/review":
+            return review.open_queue(db, session)
         if isinstance(data, Message):
             row = db.execute(
                 """SELECT payload FROM knowledge_actions WHERE bot_id=%s AND owner_id=%s
@@ -165,10 +171,11 @@ def action(session: TaskSession, message: int, data: str | Message) -> View:
             if not row:
                 return View(STALE)
             command, payload = row
-        knowledge.lock(db, session)
         config = knowledge.settings(db, session)
         if str(config.revision) != payload["rev"]:
             return View(STALE)
+        if "review" in payload:
+            return review.action(db, session, command, payload, data)
         if "id" in payload:
             return note_action(db, session, config, command, payload, data)
         if command == "later":
@@ -200,7 +207,10 @@ async def handle(
     bot: Bot, session: TaskSession, message: int, data: str | Message
 ) -> bool:
     if isinstance(data, Message) and (
-        not data.reply_to_message or PROMPT not in (data.reply_to_message.text or "")
+        not data.reply_to_message
+        or not any(
+            p in (data.reply_to_message.text or "") for p in (PROMPT, REVIEW_PROMPT)
+        )
     ):
         return False
     try:
@@ -328,7 +338,7 @@ def controls(
         view.button(db, session, "Классифицировать", "classify", **payload)
     row = db.execute(
         """SELECT o.operation FROM knowledge_operations o JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
-      WHERE o.bot_id=%s AND o.owner_id=%s AND o.note_id=%s AND o.status='applied' AND NOT o.manual
+      WHERE o.bot_id=%s AND o.owner_id=%s AND o.note_id=%s AND o.status='applied' AND (NOT o.manual OR o.batch IS NOT NULL)
         AND EXISTS(SELECT FROM jsonb_each(n.origins) f,jsonb_each_text(f.value) v WHERE v.value=o.operation::text)
       ORDER BY o.created DESC LIMIT 1""",
         (*session[2:], doc.id),
