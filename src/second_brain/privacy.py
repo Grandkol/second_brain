@@ -154,6 +154,7 @@ def reply_sources(
     reply_to: int | None,
     *,
     include_private: bool = False,
+    direct_only: bool = False,
 ) -> set[UUID] | None:
     sources: set[UUID] = set()
     # Several parts of an album can refer to the same parent. Only a
@@ -181,7 +182,7 @@ def reply_sources(
         ).fetchone()
         if not row or not isinstance(row[0], UUID):
             return None
-        if row[6]:
+        if row[6] and not direct_only:
             pending.extend(
                 (int(str(parent)), False)
                 for (parent,) in db.execute(
@@ -214,7 +215,9 @@ def reply_sources(
                     sources.add(UUID(str(plan["task_id"])))
             except (KeyError, ValueError):
                 return None
-        if row[2] is not None:
+        # Search resolves each parent once from Markdown, including album
+        # parts. A batch has no Markdown record to continue from.
+        if row[2] is not None and (not direct_only or row[4]):
             pending.append((int(str(row[2])), False))
     return sources
 

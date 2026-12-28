@@ -201,9 +201,7 @@ def relations(documents: dict[UUID, Document], private: bool) -> dict[UUID, set[
             names.setdefault(key.casefold(), set()).add(item.id)
 
     def targets(item: Document) -> set[UUID]:
-        ids = set()
-        if source := item.fields.get("source_id"):
-            ids.add(UUID(str(source)))
+        ids = set(item.sources)
         for link in re.finditer(
             r"(?<!!)\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]", item.body
         ):
