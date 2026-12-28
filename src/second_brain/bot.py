@@ -210,6 +210,18 @@ def create_dispatcher(
         ):
             return
         try:
+            if (
+                database
+                and (message.text or "").strip() == "/review"
+                and not message.forward_origin
+            ):
+                await knowledge_chat.handle(
+                    bot,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    message.message_id,
+                    "/review",
+                )
+                return
             if database and await search.message(
                 bot, TaskSession(database, vault, bot.id, owner_id), message
             ):
@@ -785,7 +797,7 @@ def create_dispatcher(
         ):
             return
         data = query.data
-        if re.fullmatch("knowledge(?::[0-9a-f]{32})?", data):
+        if data == "/review" or re.fullmatch("knowledge(?::[0-9a-f]{32})?", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             with suppress(TelegramAPIError, OSError):

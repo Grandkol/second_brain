@@ -51,6 +51,7 @@ def initialize(db: Connection) -> None:
             status text NOT NULL DEFAULT 'pending', manual boolean NOT NULL,
             created timestamptz NOT NULL DEFAULT now()
         );
+        ALTER TABLE knowledge_operations ADD COLUMN IF NOT EXISTS batch uuid;
         CREATE INDEX IF NOT EXISTS knowledge_operations_by_note ON knowledge_operations
             (bot_id,owner_id,note_id,status);
         CREATE TABLE IF NOT EXISTS knowledge_suggestions (
@@ -303,6 +304,7 @@ def apply(
     reason: str,
     *,
     manual: bool = False,
+    batch: UUID | None = None,
 ) -> UUID | None:
     """Commit intent before publication. Caller holds the session lock until commit."""
     changes = {k: v for k, v in target.items() if v != state.observed.get(k, [])}
@@ -330,8 +332,8 @@ def apply(
     mode = privacy_mode(db, *session[2:])[0]
     db.execute(
         """INSERT INTO knowledge_operations
-        (bot_id,owner_id,note_id,operation,path,before_hash,after_hash,added,removed,reason,manual)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (bot_id,owner_id,note_id,operation,path,before_hash,after_hash,added,removed,reason,manual,batch)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (
             *session[2:],
             doc.id,
@@ -343,6 +345,7 @@ def apply(
             Jsonb(difference(state.observed, target)),
             reason,
             manual,
+            batch,
         ),
     )
     db.commit()

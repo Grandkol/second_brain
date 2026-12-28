@@ -23,6 +23,7 @@ async def register_commands(bot: Bot, owner_id: int) -> None:
     commands = {
         "/ai": "Управление AI",
         "/budget": "Расходы AI",
+        "/review": "Предложения",
         "/search": "Поиск",
         "/private": "Поиск по приватным записям",
         "/menu": "Открыть меню",
@@ -72,6 +73,7 @@ async def menu(bot: Bot, owner_id: int, capture: Receipt) -> None:
     rows.append(
         [
             InlineKeyboardButton(text="Поиск", callback_data="search"),
+            InlineKeyboardButton(text="Предложения", callback_data="/review"),
             InlineKeyboardButton(text="AI", callback_data="ai:home"),
         ]
     )

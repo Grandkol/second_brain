@@ -15,6 +15,7 @@ from second_brain.task_lists import (
     active_tasks,
     views,
 )
+from second_brain.task_versions import TaskSession
 from second_brain.task_views import list_page
 
 
@@ -106,7 +107,17 @@ async def send_digest(
     tasks = await asyncio.to_thread(active_tasks, vault, database, bot.id, owner_id)
     lists = views([task for task in tasks if task.id in allowed], local)
     page = list_page(lists, local, "morning", 0, warning)
-    state, retry_at = await notify(bot, owner_id, now, page.text, page.markup)
+    from second_brain.review import count
+
+    text = page.text
+    try:
+        if pending := await asyncio.to_thread(
+            count, TaskSession(database, vault, bot.id, owner_id)
+        ):
+            text += f"\n\nПредложения · {pending} — /review"
+    except (OSError, psycopg.Error):
+        pass
+    state, retry_at = await notify(bot, owner_id, now, text, page.markup)
     if state != "unknown":
         await asyncio.to_thread(
             finish_digest, database, bot.id, owner_id, local, state, retry_at
