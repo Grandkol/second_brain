@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -25,8 +26,9 @@ from second_brain.privacy import privacy_mode
 from second_brain.search_documents import Document, scan
 from second_brain.search_index import refresh_words
 from second_brain.task_versions import Connection, TaskSession
+from second_brain.tasks import Task
 
-STALE = "Действие устарело. Откройте /settings или найдите запись через /search."
+STALE = "Действие устарело. Откройте /settings, найдите запись через /search или задачу через /tasks."
 RULE_PROMPT = "Ответьте в формате «условие → категория» или «условие → #тег»."
 REVIEW_PROMPT = "Ответьте одним значением для выбранных записей."
 PROMPT = "Ответьте полным списком через запятую. Укажите до трёх уровней категорий через / и поставьте # перед тегами."
@@ -356,6 +358,34 @@ async def run(bot: Bot, session: TaskSession, ai: AI | None = None) -> None:
             continue
 
 
+def note_payload(
+    db: Connection, session: TaskSession, config: Settings, doc: Document
+) -> dict[str, object]:
+    return {
+        "rev": str(config.revision),
+        "id": str(doc.id),
+        "version": doc.version,
+        "private": doc.private,
+        "mode": privacy_mode(db, *session[2:])[0],
+    }
+
+
+def task_button(session: TaskSession, task: Task) -> View | None:
+    with psycopg.connect(session.database) as db:
+        config = knowledge.settings(db, session)
+        if not config.enabled:
+            return None
+        doc = scan(db, session).documents.get(task.id)
+        version = sha256(bytes(task.path) + b"\0" + task.raw).hexdigest()
+        if not doc or doc.version != version or not knowledge.eligible(doc):
+            return None
+        view = View("")
+        view.button(
+            db, session, "Разметка", "card", **note_payload(db, session, config, doc)
+        )
+        return view
+
+
 def controls(
     db: Connection,
     session: TaskSession,
@@ -371,13 +401,7 @@ def controls(
         for prop, label in mentions.KINDS.items():
             if names := labels[prop]:
                 view.text += f"\n{label} · " + ", ".join(names)
-    payload = {
-        "rev": str(config.revision),
-        "id": str(doc.id),
-        "version": doc.version,
-        "private": doc.private,
-        "mode": privacy_mode(db, *session[2:])[0],
-    }
+    payload = note_payload(db, session, config, doc)
     uncertain = knowledge.uncertain(db, session, doc.id)
     if uncertain:
         view.text += "\nПосле сбоя файл изменился. Для возобновления разметки проверьте список через «Изменить» и сохраните его."
@@ -418,6 +442,10 @@ def note_action(
         return View(STALE)
     state = knowledge.observe(db, session, doc)
     prefix = "🔒 " if doc.private else ""
+    if command == "card":
+        view = View(prefix + "Разметка · " + doc.title[:120])
+        controls(db, session, config, doc, view)
+        return view
     if command == "change":
         view = View(
             prefix

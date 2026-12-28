@@ -505,3 +505,26 @@ def test_manual_restoration_cancels_inherited_removal(tmp_path: Path) -> None:
     choose(app, "Принять", previous)
     assert "Предложений пока нет" in current.text
     assert task.read_bytes() == original
+
+
+def test_current_study_task_card_recovers_label_controls(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    enable(app)
+    app.message("/task Изучить FastAPI")
+    app.restart()
+    original = app.messages[-1]
+    card = app.open_task(app.message("/tasks", 3))
+    app.reschedule(card, "На завтра")
+    app.restart()
+    assert "/tasks" in choose(app, "Отменить разметку", original).text
+    assert "устарело" in choose(app, "Разметка", card).text
+    fresh = app.open_task(app.message("/tasks", 4))
+    labels = choose(app, "Разметка", fresh)
+    assert "FastAPI" in labels.text
+    (task,) = (tmp_path / "Inbox").glob("*.md")
+    due = read(task)["due"]
+    choose(app, "Отменить разметку", labels)
+    assert not read(task)["tags"] and read(task)["due"] == due
+    app.message("/task Купить молоко", 5)
+    other = app.open_task(app.message("/tasks", 6), 2)
+    assert "Купить молоко" in other.text and "Разметка" not in visible(other)

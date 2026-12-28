@@ -612,6 +612,20 @@ def create_dispatcher(
         session = TaskSession(database, vault, bot.id, owner_id)
         return await asyncio.to_thread(task_source_url, session, task)
 
+    async def show_task(
+        bot: Bot, task: Task, page: Entry, message: Message | None, back: str
+    ) -> None:
+        assert database is not None
+        session = TaskSession(database, vault, bot.id, owner_id)
+        extra = None
+        if page.markup and knowledge.study_task(task.properties, task.text):
+            extra = await asyncio.to_thread(knowledge_chat.task_button, session, task)
+            if extra:
+                page.markup.inline_keyboard.extend(extra.rows)
+        sent = await display(bot, owner_id, page, message, back)
+        if extra:
+            await asyncio.to_thread(extra.bind, session, sent.message_id)
+
     async def show_view(
         bot: Bot,
         text: str,
@@ -656,8 +670,9 @@ def create_dispatcher(
                     ),
                     markup,
                 )
-            else:
-                page = Entry("Активная задача не найдена.")
+                await show_task(bot, task, page, message, back)
+                return
+            page = Entry("Активная задача не найдена.")
         await display(bot, owner_id, page, message, back)
 
     async def listen(bot: Bot, request: int | UUID) -> None:
@@ -1246,7 +1261,9 @@ def create_dispatcher(
                             feedback=opened.feedback if opened else "",
                             source_url=await source_url(bot, task_card),
                         )
-                        await display(bot, owner_id, Entry(card, markup), target, back)
+                        await show_task(
+                            bot, task_card, Entry(card, markup), target, back
+                        )
                         target = None
                 if isinstance(result, MovedEvent):
                     await warn_overlaps(bot, result.task.id)
