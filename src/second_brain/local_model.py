@@ -14,6 +14,7 @@ class Profile(NamedTuple):
     weights: str
     tokenizer: str
     threshold: float
+    heading_threshold: float
 
 
 PROFILES = {
@@ -22,12 +23,14 @@ PROFILES = {
         "4d24e2bc01a447951524466ef533e52944bf48509e6552810bcee1a2711cb02c",
         "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
         0.80,
+        0.80,
     ),
     "minilm": Profile(
         "Xenova/paraphrase-multilingual-MiniLM-L12-v2@2c4055b12046f11709e9df2c122e59ffbdc2f900",
         "d6ea442ff6a891daefed7c83b2f596fc5dc66bf697e4d006236f64f34bbcf4c8",
         "b60b6b43406a48bf3638526314f3d232d97058bc93472ff2de930d43686fa441",
-        0.42,
+        0.48,
+        0.70,
     ),
 }
 
@@ -39,6 +42,7 @@ class LocalModel:
         profile = PROFILES.get(name)
         self.key = f"{profile.revision}:int8:mean-v1:240" if profile else "invalid"
         self.threshold = profile.threshold if profile else 1.0
+        self.heading_threshold = profile.heading_threshold if profile else 1.0
         self.process: subprocess.Popen[bytes] | None = None
         self.condition = Condition()
         self.waiting = 0
