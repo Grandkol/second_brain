@@ -147,6 +147,26 @@ def open_sources(
     return True
 
 
+def capture_ids(
+    note_id: UUID,
+    source_id: UUID | None,
+    plan: dict[str, object] | None,
+    article: dict[str, object] | None,
+) -> set[UUID]:
+    """All publication targets, including unfinished multi-file captures."""
+    ids = {note_id}
+    if source_id:
+        ids.add(source_id)
+    if plan and isinstance(batch := plan.get("ids"), list):
+        ids.update(UUID(str(value)) for value in batch)
+    if article:
+        if article.get("separate"):
+            ids.add(UUID(str(article["separate"])))
+        if article.get("task"):
+            ids.add(UUID(str(article["task_id"])))
+    return ids
+
+
 def reply_sources(
     db: psycopg.Connection[tuple[object, ...]],
     bot_id: int,

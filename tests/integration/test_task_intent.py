@@ -146,11 +146,18 @@ def test_pair_survives_rename_and_task_closure(tmp_path: Path, button: str) -> N
     assert not app.tick("2026-10-06T12:00Z")
 
 
-@pytest.mark.parametrize("stage", ["between", "after"], ids=["between", "after"])
+@pytest.mark.parametrize("stage", ["between", "after", "classification"])
 def test_restart_completes_only_missing_publications(
     tmp_path: Path, stage: str
 ) -> None:
+    from second_brain.knowledge import process
+    from second_brain.task_versions import TaskSession
+    from tests.integration.scenario import DB
+    from tests.integration.test_task_knowledge_search import approve
+
     app = Scenario(tmp_path)
+    if stage == "classification":
+        approve(app, "#Текст")
     question = app.message(MATERIAL)
     link = os.link
 
@@ -167,11 +174,16 @@ def test_restart_completes_only_missing_publications(
     assert "Заметка сохранена" in warning and "не подтвержден" in warning
     assert "Задача сохранена" not in warning
     before = {p: p.stat().st_ino for p in tmp_path.rglob("*.md")}
-    assert len(before) == (1 if stage == "between" else 2)
+    assert len(before) == (2 if stage == "after" else 1)
+    process(TaskSession(DB, tmp_path, app.bot.id, OWNER))
+    assert all(p.stat().st_ino == inode for p, inode in before.items())
     app.restart()
     app.restart()
     source, task = pair(tmp_path)
-    assert all(p.stat().st_ino == inode for p, inode in before.items())
+    if stage == "classification":
+        assert properties(source)["tags"] == ["Текст"]
+    else:
+        assert all(p.stat().st_ino == inode for p, inode in before.items())
     assert properties(task)["source_id"] == properties(source)["id"]
     assert (
         source.name not in app.messages[-1].text

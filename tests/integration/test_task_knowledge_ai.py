@@ -628,3 +628,44 @@ def test_stale_and_forged_review_buttons_cannot_apply_withdrawn_ai_labels(
     assert "Предложений пока нет" in app.message("/review", 5).text
     app.restart()
     assert len(wire.requests) == 1 and item.read_bytes() == original
+
+
+def test_closing_parent_protects_both_outputs_of_a_reply(tmp_path: Path) -> None:
+    from tests.integration.test_task_privacy import reply
+
+    wire = Classifier()
+    app = Scenario(tmp_path, provider=wire.provider())
+    enable(app)
+    app.message("/ai разметка вкл", 2)
+    app.message("/note Источник", 3)
+    (parent,) = tmp_path.rglob("*.md")
+    reply(app, "Может, завтра в 15:00 проверить сервер?\nОтвет. " + SAMPLE, 4, 3)
+    choose(app, "Создать оба")
+    assert len(list(tmp_path.rglob("*.md"))) == 3
+    parent.write_text(parent.read_text().replace("---\n", "---\nprivate: true\n", 1))
+    app.restart()
+    assert not wire.requests
+
+
+def test_unverified_grandparent_task_blocks_external_reply(tmp_path: Path) -> None:
+    from second_brain import knowledge, knowledge_ai
+    from second_brain.ai import AI
+    from second_brain.task_versions import TaskSession
+    from tests.integration.scenario import DB
+    from tests.integration.test_task_privacy import reply
+    from tests.test_capture import OWNER
+
+    wire = Classifier()
+    app = Scenario(tmp_path, provider=wire.provider())
+    enable(app)
+    app.message("/ai разметка вкл", 2)
+    app.message("/task Позвонить", 3)
+    (task,) = tmp_path.rglob("*.md")
+    reply(app, "/note Ответ", 4, 3)
+    reply(app, "/note " + SAMPLE, 5, 4)
+    task.write_text(task.read_text() + " офлайн")
+    session = TaskSession(DB, tmp_path, app.bot.id, OWNER)
+    ai = AI(session, app.provider, lambda: app.now)
+    knowledge.process(session, ai)
+    knowledge_ai.process(ai)
+    assert not wire.requests

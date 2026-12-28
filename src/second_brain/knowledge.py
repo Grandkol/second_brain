@@ -11,7 +11,7 @@ from ruamel.yaml.error import YAMLError
 
 from second_brain import mentions, personal_rules, vocabulary
 from second_brain.ai import AI
-from second_brain.privacy import open_folder, privacy_mode
+from second_brain.privacy import capture_ids, open_folder, privacy_mode
 from second_brain.search_documents import Document, scan
 from second_brain.task_versions import Connection, TaskSession, head, remember
 from second_brain.task_write import patch_header, replace_document
@@ -812,14 +812,15 @@ def classify(
 
 def waiting_sources(db: Connection, session: TaskSession) -> set[UUID]:
     return {
-        row[0]
+        identifier
         for row in db.execute(
-            """SELECT note_id FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
+            """SELECT note_id,source_id,plan,article_plan FROM telegram_captures LEFT JOIN article_jobs USING(note_id)
             WHERE bot_id=%s AND chat_id=%s AND (NOT answered OR NOT notified OR partial
             OR EXISTS (SELECT FROM source_revisions r WHERE r.note_id=telegram_captures.note_id
             AND r.state IN ('publishing','resume')))""",
             session[2:],
         )
+        for identifier in capture_ids(*row)
     }
 
 

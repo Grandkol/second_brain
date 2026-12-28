@@ -168,7 +168,13 @@ def available(
     snapshot = scan(db, session)
     if snapshot.documents.get(doc.id) != doc:
         return False
-    sources = {doc.id, *doc.sources}
+    sources = {doc.id}
+    parents = list(doc.sources)
+    while parents:
+        parent = parents.pop()
+        if parent not in sources:
+            sources.add(parent)
+            parents.extend(snapshot.documents[parent].sources)
     if knowledge.waiting_sources(db, session).intersection(sources) or not open_sources(
         session.vault, sources, db, session[2:]
     ):
