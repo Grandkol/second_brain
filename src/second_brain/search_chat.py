@@ -154,7 +154,13 @@ class SearchChat:
     async def filters(self, bot: Bot, session: TaskSession, action: Action) -> None:
         state = action.state
         filters = state.filters
-        reset = State(state.private, state.query)
+        reset = state._replace(page=0, filters=Filters())
+        tags = await asyncio.to_thread(
+            available_tags, session, state.private, state.previous
+        )
+        if tags is None:
+            await self.stale(bot, session, state)
+            return
         back = ("К результатам", Action("page", state))
         rows: list[list[tuple[str, Action]]] = []
         if action.command == "period":
@@ -180,7 +186,6 @@ class SearchChat:
                     ]
                 )
         elif action.command == "tags":
-            tags = await asyncio.to_thread(available_tags, session, state.private)
             title = "Выберите тег" if tags else "Тегов пока нет."
             start = action.offset
             for tag in tags[start : start + 10]:
@@ -367,6 +372,7 @@ class SearchChat:
 
     async def message(self, bot: Bot, session: TaskSession, message: Message) -> bool:
         query = (message.text or "").strip()
+        previous: tuple[Location, ...] = ()
         filters = Filters()
         reply = message.reply_to_message
         if (
@@ -410,6 +416,7 @@ class SearchChat:
                     await self.filters(bot, session, Action("period", state))
                     return True
                 filters = state.filters._replace(period=(start, end))
+                previous = state.previous
                 query = state.query
         elif message.forward_origin or message.forward_date:
             return False
@@ -422,7 +429,9 @@ class SearchChat:
             await self.prompt(bot, session, private)
             return True
         try:
-            await self.page(bot, session, State(private, query, filters=filters))
+            await self.page(
+                bot, session, State(private, query, filters=filters, previous=previous)
+            )
         except psycopg.Error:
             await bot.send_message(session.owner_id, UNAVAILABLE)
         except OSError:

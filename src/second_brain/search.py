@@ -57,20 +57,31 @@ def tags(doc: Document) -> list[str]:
     return [tag.strip() for tag in values if isinstance(tag, str) and tag.strip()]
 
 
-def available_tags(session: TaskSession, private: bool) -> list[str]:
-    with psycopg.connect(session.database) as db:
-        documents = scan(db, session).documents.values()
-    return sorted(
-        {tag for d in documents if not private or d.private for tag in tags(d)}
-    )
-
-
 class Location(NamedTuple):
     id: UUID
     version: str
     path: Path
     offset: int
     private: bool
+
+
+def current(documents: dict[UUID, Document], previous: tuple[Location, ...]) -> bool:
+    return all(
+        (doc := documents.get(loc.id)) is not None and locate(doc, loc.offset) == loc
+        for loc in previous
+    )
+
+
+def available_tags(
+    session: TaskSession, private: bool, previous: tuple[Location, ...]
+) -> list[str] | None:
+    with psycopg.connect(session.database) as db:
+        documents = scan(db, session).documents
+    if not current(documents, previous):
+        return None
+    return sorted(
+        {tag for d in documents.values() if not private or d.private for tag in tags(d)}
+    )
 
 
 class Card(NamedTuple):
@@ -143,11 +154,7 @@ def results(
     with psycopg.connect(session.database) as db:
         zone = read_preferences(db, session.bot_id, session.owner_id, zone).zone
         snapshot = scan(db, session)
-        if any(
-            (doc := snapshot.documents.get(loc.id)) is None
-            or locate(doc, loc.offset) != loc
-            for loc in previous
-        ):
+        if not current(snapshot.documents, previous):
             return None
         indexed: dict[UUID, str] = dict(
             db.execute(

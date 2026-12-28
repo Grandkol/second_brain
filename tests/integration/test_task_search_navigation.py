@@ -255,3 +255,15 @@ def test_changed_private_page_offers_refresh_without_old_links(tmp_path: Path) -
         "🔒" in m.text and "открытый" not in m.text for m in refreshed
     )
     assert "Далее" not in visible(refreshed[-1])
+
+
+def test_stale_filter_never_repeats_a_newly_public_tag(tmp_path: Path) -> None:
+    note = record(tmp_path / "Petals.md", "Ромашка", "private: true\ntags: [полевые]\n")
+    app = Scenario(tmp_path)
+    (hit,) = search(app, "/private ромашка")
+    (menu,) = click(app, hit, "Фильтры")
+    (tags,) = click(app, menu, "Тег")
+    (filtered,) = click(app, tags, "полевые")
+    note.write_text(note.read_text().replace("private: true", "private: false"))
+    (closed,) = click(app, filtered, "Фильтры")
+    assert "полевые" not in visible(closed) and "Обновить" in visible(closed)
