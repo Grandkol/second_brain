@@ -23,33 +23,122 @@ def initialize_search(db: Connection) -> None:
     db.execute(
         "CREATE INDEX IF NOT EXISTS search_words ON search_passages USING gin(words)"
     )
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS search_pending (
+            bot_id bigint, owner_id bigint, document_id uuid, version text NOT NULL,
+            queued_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY(bot_id,owner_id,document_id)
+        )
+    """)
 
 
-def refresh(session: TaskSession) -> None:
+def reconcile(
+    db: Connection, session: TaskSession, documents: dict[UUID, Document]
+) -> None:
     owner = session.bot_id, session.owner_id
-    with psycopg.connect(session.database) as db:
+    indexed: dict[UUID, str] = dict(
+        db.execute(
+            """SELECT document_id,version FROM search_passages
+               WHERE bot_id=%s AND owner_id=%s AND field='title'""",
+            owner,
+        ).fetchall()
+    )
+    missing = list(indexed.keys() - documents.keys())
+    if missing:
+        db.execute(
+            """DELETE FROM search_passages WHERE bot_id=%s AND owner_id=%s
+               AND document_id=ANY(%s)""",
+            (*owner, missing),
+        )
+    changes = {
+        key: doc.version
+        for key, doc in documents.items()
+        if indexed.get(key) != doc.version
+    }
+    # A pending edit may have been deleted, superseded or reverted during downtime.
+    db.execute(
+        """DELETE FROM search_pending WHERE bot_id=%s AND owner_id=%s
+           AND NOT document_id=ANY(%s::uuid[])""",
+        (*owner, list(changes)),
+    )
+    if changes:
+        db.execute(
+            """INSERT INTO search_pending(bot_id,owner_id,document_id,version)
+               SELECT %s,%s,* FROM unnest(%s::uuid[], %s::text[])
+               ON CONFLICT(bot_id,owner_id,document_id) DO UPDATE
+               SET version=excluded.version,queued_at=now()
+               WHERE search_pending.version<>excluded.version""",
+            (*owner, list(changes), list(changes.values())),
+        )
+
+
+def publish(
+    db: Connection,
+    session: TaskSession,
+    ready: dict[UUID, list[Passage]],
+    documents: dict[UUID, Document],
+) -> None:
+    owner = session.bot_id, session.owner_id
+    rows = [
+        (key, documents[key].version, p.field, p.section, p.start, p.end, p.text)
+        for key, parts in ready.items()
+        for p in parts
+    ]
+    db.execute(
+        """MERGE INTO search_passages p
+           USING unnest(%s::uuid[],%s::text[],%s::text[],%s::text[],%s::int[],%s::int[],%s::text[])
+               AS n(document_id,version,field,section,first_char,last_char,content)
+           ON p.bot_id=%s AND p.owner_id=%s AND p.document_id=n.document_id
+               AND p.field=n.field AND p.first_char=n.first_char
+           WHEN MATCHED AND p.content=n.content THEN UPDATE SET
+               version=n.version, section=n.section, last_char=n.last_char
+           WHEN MATCHED THEN UPDATE SET
+               version=n.version, section=n.section, last_char=n.last_char,content=n.content
+           WHEN NOT MATCHED THEN INSERT
+               (bot_id,owner_id,document_id,version,field,section,first_char,last_char,content)
+               VALUES (%s,%s,n.document_id,n.version,n.field,n.section,n.first_char,n.last_char,n.content)
+           WHEN NOT MATCHED BY SOURCE AND p.bot_id=%s AND p.owner_id=%s
+               AND p.document_id=ANY(%s) THEN DELETE""",
+        (*map(list, zip(*rows, strict=True)), *owner, *owner, *owner, list(ready)),
+    )
+    db.execute(
+        """DELETE FROM search_pending WHERE bot_id=%s AND owner_id=%s
+           AND document_id=ANY(%s)""",
+        (*owner, list(ready)),
+    )
+
+
+def refresh(session: TaskSession, *, batch_size: int | None = None) -> None:
+    owner = session.bot_id, session.owner_id
+    with psycopg.connect(session.database, autocommit=True) as db:
+        # A dropped session releases the lock, leaving unfinished work on disk.
+        if db.execute(
+            "SELECT pg_try_advisory_lock(hashtextextended(%s,0))",
+            (f"search:{session.bot_id}:{session.owner_id}",),
+        ).fetchone() != (True,):
+            return
         documents = scan(db, session).documents
-        db.execute("DELETE FROM search_passages WHERE bot_id=%s AND owner_id=%s", owner)
-        with db.cursor() as cursor:
-            cursor.executemany(
-                """INSERT INTO search_passages
-                   (bot_id,owner_id,document_id,version,field,section,first_char,last_char,content)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                [
-                    (
-                        *owner,
-                        doc.id,
-                        doc.version,
-                        p.field,
-                        p.section,
-                        p.start,
-                        p.end,
-                        p.text,
-                    )
-                    for doc in documents.values()
-                    for p in passages(doc)
-                ],
-            )
+        with db.transaction():
+            reconcile(db, session, documents)
+        pending = db.execute(
+            """SELECT document_id FROM search_pending WHERE bot_id=%s AND owner_id=%s
+               ORDER BY queued_at,document_id LIMIT %s""",
+            (*owner, batch_size),
+        ).fetchall()
+        if pending:
+            prepared = {key: list(passages(documents[key])) for (key,) in pending}
+            current = scan(db, session).documents
+            ready = {
+                k: parts
+                for k, parts in prepared.items()
+                if k in current
+                and current[k].version == documents[k].version
+                and current[k].private == documents[k].private
+            }
+            if ready:
+                with db.transaction():
+                    publish(db, session, ready, current)
+            documents = current
 
     search_vectors.embed(session, documents)
 

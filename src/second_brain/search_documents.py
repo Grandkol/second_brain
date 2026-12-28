@@ -27,6 +27,7 @@ class Document:
     fields: dict[str, object]
     body: str
     private: bool = False
+    sources: tuple[UUID, ...] = ()
 
     @property
     def kind(self) -> str:
@@ -182,6 +183,11 @@ def scan(db: Connection, session: TaskSession) -> Snapshot:
     incomplete = False
     for root, dirs, names in walk_active(vault):
         dirs[:] = [d for d in dirs if d.casefold() not in EXCLUDED]
+        conflicts = {
+            name.casefold().split(".sync-conflict-", 1)[0] + ".md"
+            for name in names
+            if ".sync-conflict-" in name.casefold() and name.lower().endswith(".md")
+        }
         for name in names:
             path = (root / name).relative_to(vault)
             if (
@@ -207,7 +213,11 @@ def scan(db: Connection, session: TaskSession) -> Snapshot:
                 identifier = UUID(str(fields["id"]))
                 duplicate = identifier in seen
                 seen.add(identifier)
-                if duplicate or ".sync-conflict-" in name.casefold():
+                if (
+                    duplicate
+                    or ".sync-conflict-" in name.casefold()
+                    or name.casefold() in conflicts
+                ):
                     documents.pop(identifier, None)
                     incomplete = True
                     continue
@@ -217,9 +227,15 @@ def scan(db: Connection, session: TaskSession) -> Snapshot:
                 if not isinstance(fields.get("private", False), bool):
                     incomplete = True
                     continue
+                # YAML escapes can still produce values PostgreSQL cannot store.
+                str(path).encode()
+                for value in fields.values():
+                    for scalar in value if isinstance(value, list) else [value]:
+                        if isinstance(scalar, str) and b"\0" in scalar.encode():
+                            raise ValueError("Invalid metadata")
                 documents[identifier] = Document(
                     identifier,
-                    sha256(raw).hexdigest(),
+                    sha256(bytes(path) + b"\0" + raw).hexdigest(),
                     path,
                     fields,
                     body,
@@ -236,6 +252,13 @@ def scan(db: Connection, session: TaskSession) -> Snapshot:
             ):
                 incomplete = True
     owner = session.bot_id, session.owner_id
+    for (key,) in db.execute(
+        """SELECT task_id FROM task_heads
+           WHERE bot_id=%s AND owner_id=%s AND conflict IS NOT NULL""",
+        owner,
+    ):
+        if documents.pop(key, None):
+            incomplete = True
     captures = {
         key: (private, parents)
         for key, private, parents in db.execute(
@@ -249,30 +272,37 @@ def scan(db: Connection, session: TaskSession) -> Snapshot:
     }
     visible: dict[UUID, Document] = {}
 
-    def resolve(key: UUID, ancestors: set[UUID]) -> Document:
+    unresolved: set[UUID] = set()
+
+    def resolve(key: UUID) -> Document:
         if key in visible:
             return visible[key]
-        if key in ancestors:
-            raise ValueError("Source cycle")
+        if key in unresolved:
+            raise ValueError("Cyclic or unavailable source")
+        unresolved.add(key)
         doc = documents[key]
         private, parents = captures.get(key, (False, []))
         sources = set()
         for parent in set(parents):
-            ids = reply_sources(db, *owner, parent, include_private=True)
+            ids = reply_sources(
+                db, *owner, parent, include_private=True, direct_only=True
+            )
             if ids is None:
                 raise ValueError("Unknown reply")
             sources.update(ids)
         if "source_id" in doc.fields or "source_link" in doc.fields:
             sources.add(UUID(str(doc.fields["source_id"])))
         for source in sources:
-            ancestor = resolve(source, ancestors | {key})
+            ancestor = resolve(source)
             private = private or ancestor.private
-        visible[key] = replace(doc, private=doc.private or private)
+        visible[key] = replace(
+            doc, private=doc.private or private, sources=tuple(sorted(sources))
+        )
         return visible[key]
 
     for key in documents:
         try:
-            resolve(key, set())
+            resolve(key)
         except (ValueError, TypeError, KeyError, RecursionError):
             continue
     return Snapshot(visible, incomplete or len(documents) != len(visible))
