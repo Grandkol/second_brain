@@ -453,3 +453,55 @@ def test_private_reminder_on_a_note_inherits_inside_the_closed_area(
     assert read(task) == {**original, "categories": ["Разработка/Backend"]}
     opened = choose(app, "Открыть задачу")
     assert "🔒" in opened.text and "Разработка → Backend" in opened.text
+
+
+def test_replacement_categories_follow_the_current_article(tmp_path: Path) -> None:
+    from tests.integration.test_task_article_plans import linked_plan
+
+    app = Scenario(tmp_path)
+    enable(app)
+    choose(app, "Сохранить статью и задачу", linked_plan(app))
+    download(app, lambda _: response("<article>FastAPI</article>"))
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    (source,) = (tmp_path / "02 Материалы").rglob("*.md")
+    app.restart()
+    original = task.read_bytes()
+    source.write_text(
+        source.read_text().replace('["Разработка/Backend"]', '["Обучение"]')
+    )
+    app.restart()
+    previous = app.message("/review", 9)
+    assert "добавить категорию «Обучение»" in previous.text
+    source.write_text(source.read_text().replace('["Обучение"]', '["Финансы"]'))
+    app.restart()
+    current = app.message("/review", 10)
+    choose(app, "Принять", previous)
+    assert task.read_bytes() == original
+    assert "добавить категорию «Финансы»" in current.text
+    choose(app, "Принять", current)
+    assert read(task)["categories"] == ["Разработка/Backend", "Финансы"]
+
+
+def test_manual_restoration_cancels_inherited_removal(tmp_path: Path) -> None:
+    from tests.integration.test_task_article_plans import linked_plan
+
+    app = Scenario(tmp_path)
+    enable(app)
+    choose(app, "Сохранить статью и задачу", linked_plan(app))
+    download(app, lambda _: response("<article>FastAPI</article>"))
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    (source,) = (tmp_path / "02 Материалы").rglob("*.md")
+    app.restart()
+    original = task.read_bytes()
+    source.write_text(source.read_text().replace('["Разработка/Backend"]', "[]"))
+    app.restart()
+    previous = app.message("/review", 9)
+    assert "убрать категорию" in previous.text
+    task.write_text(task.read_text().replace('["Разработка/Backend"]', "[]"))
+    app.restart()
+    task.write_bytes(original)
+    app.restart()
+    current = app.message("/review", 10)
+    choose(app, "Принять", previous)
+    assert "Предложений пока нет" in current.text
+    assert task.read_bytes() == original

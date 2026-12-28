@@ -30,6 +30,11 @@ class Candidate(NamedTuple):
     reason: str
     spellings: list[str]
     examples: list[UUID]
+    source: Document | None
+
+    @property
+    def version(self) -> str:
+        return self.doc.version + (self.source.version if self.source else "")
 
 
 type Groups = dict[Key, dict[str, Candidate]]
@@ -96,9 +101,28 @@ def groups(db: Connection, session: TaskSession) -> Groups:
                 continue
             try:
                 source = knowledge.reading_source(doc, docs)
-                if source and knowledge.source_stamp(session, doc, source) != stamp:
-                    continue
+                if source:
+                    if knowledge.source_stamp(session, doc, source) != stamp:
+                        continue
+                    if prop == "categories" and (
+                        value not in knowledge.labels(source)["categories"]
+                        or value not in config.vocabulary["categories"]
+                        or knowledge.normalized(value) in blocked.get("categories", [])
+                        or source.private
+                        and not knowledge.protected(session, doc)
+                    ):
+                        continue
                 if stamp and not source:
+                    continue
+                if prop == "remove:categories" and (
+                    not source
+                    or value not in knowledge.inherited_categories(db, session, doc.id)
+                    or value not in knowledge.labels(doc)["categories"]
+                    or (
+                        value in knowledge.labels(source)["categories"]
+                        and (not source.private or knowledge.protected(session, doc))
+                    )
+                ):
                     continue
             except knowledge.INVALID:
                 continue
@@ -114,7 +138,7 @@ def groups(db: Connection, session: TaskSession) -> Groups:
                     continue
             members = result.setdefault(Key(private, prop, name), {})
             members.setdefault(
-                str(doc.id), Candidate(doc, reason, [], examples)
+                str(doc.id), Candidate(doc, reason, [], examples, source)
             ).spellings.append(value)
     return result
 
@@ -162,7 +186,7 @@ class Review:
             return ""
         for identifier, version in self.versions.items():
             item = candidates.get(identifier)
-            if item and item.doc.version == version and identifier not in self.excluded:
+            if item and item.version == version and identifier not in self.excluded:
                 return item.spellings[0]
         return ""
 
@@ -206,7 +230,7 @@ class Review:
             list(self.versions.items())[self.start : end], self.start + 1
         ):
             item = candidates.get(identifier)
-            if not item or item.doc.version != version:
+            if not item or item.version != version:
                 view.text += f"\n{i}. Версия недоступна"
                 continue
             excluded = identifier in self.excluded
@@ -284,7 +308,7 @@ def open_queue(db: Connection, session: TaskSession, after: Key | None = None) -
     items = sorted(queue[key].items(), key=lambda pair: str(pair[1].doc.path))
     review = Review(
         key,
-        {i: item.doc.version for i, item in items},
+        {i: item.version for i, item in items},
         privacy_mode(db, *session[2:])[0],
         items[0][1].spellings[0],
     )
@@ -356,7 +380,7 @@ def action(
     if not candidates:
         return View(STALE)
     if not any(
-        i in candidates and candidates[i].doc.version == version
+        i in candidates and candidates[i].version == version
         for i, version in review.versions.items()
     ):
         return View(STALE)
@@ -415,11 +439,7 @@ def action(
         rejected = 0
         for identifier, version in review.versions.items():
             item = candidates.get(identifier)
-            if (
-                identifier not in review.excluded
-                and item
-                and item.doc.version == version
-            ):
+            if identifier not in review.excluded and item and item.version == version:
                 resolve(db, session, review.key, item, "rejected")
                 rejected += 1
         return View(
@@ -469,14 +489,17 @@ def assign(
     db: Connection,
     session: TaskSession,
     review: Review,
-    doc: Document,
-    review_sources: list[UUID],
+    item: Candidate,
 ) -> bool:
+    doc = item.doc
     prop, value = review.key.field.removeprefix("remove:"), review.value
     state = knowledge.observe(db, session, doc)
     current = state.observed[prop]
     if review.key.field == "remove:categories":
-        updated = [v for v in current if knowledge.normalized(v) != review.key.value]
+        inherited = knowledge.inherited_categories(db, session, doc.id)
+        updated = [v for v in current if v not in item.spellings or v not in inherited]
+        if updated == current:
+            return False
     elif knowledge.normalized(value) in map(knowledge.normalized, current):
         return False
     else:
@@ -491,7 +514,8 @@ def assign(
         "Принято предложение",
         manual=True,
         batch=UUID(review.batch),
-        examples=set(review_sources),
+        examples=set(item.examples),
+        source=item.source,
     )
     return True
 
@@ -532,13 +556,13 @@ def apply(
         item = candidates.get(identifier)
         if (
             not item
-            or item.doc.version != version
+            or item.version != version
             or privacy_mode(db, *session[2:])[0] != review.mode
         ):
             disputed += 1
             continue
         try:
-            if not assign(db, session, review, item.doc, item.examples):
+            if not assign(db, session, review, item):
                 skipped += 1
         except knowledge.INVALID:
             if not published(db, session, review, item.doc.id):

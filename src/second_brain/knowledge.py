@@ -553,7 +553,7 @@ def apply(
             Jsonb(difference(state.observed, target)),
             reason,
             manual,
-            source.id if source else None,
+            source.id if source and not manual else None,
             batch,
             doc.private if manual and not withdrawal else None,
         ),
@@ -640,6 +640,22 @@ def suggest(
     )
 
 
+def inherited_categories(
+    db: Connection, session: TaskSession, identifier: UUID
+) -> set[str]:
+    return {
+        value
+        for (value,) in db.execute(
+            """SELECT c.key FROM knowledge_notes n
+            CROSS JOIN LATERAL jsonb_each_text(n.origins->'categories') c
+            JOIN knowledge_operations o ON o.operation=c.value::uuid
+            WHERE n.bot_id=%s AND n.owner_id=%s AND n.note_id=%s
+            AND o.status='applied' AND o.inherited_from IS NOT NULL""",
+            (*session[2:], identifier),
+        )
+    }
+
+
 def inherit(
     db: Connection,
     session: TaskSession,
@@ -652,25 +668,16 @@ def inherit(
     categories = state.observed["categories"].copy()
     restricted = source.private and not protected(session, doc)
     source_categories = [] if restricted else labels(source)["categories"]
-    inherited = {
-        str(op)
-        for (op,) in db.execute(
-            """SELECT operation FROM knowledge_operations WHERE bot_id=%s AND owner_id=%s
-               AND note_id=%s AND status='applied' AND inherited_from IS NOT NULL""",
-            (*session[2:], doc.id),
-        )
-    }
+    inherited = inherited_categories(db, session, doc.id)
     disputed = [
         value
         for value in categories
-        if state.origins.get("categories", {}).get(value) in inherited
-        and value not in source_categories
+        if value in inherited and value not in source_categories
     ]
     db.execute(
         """DELETE FROM knowledge_suggestions WHERE bot_id=%s AND owner_id=%s AND note_id=%s
-           AND field='remove:categories' AND status='pending' AND
-           (private<>%s OR NOT (value=ANY(%s)))""",
-        (*session[2:], doc.id, doc.private, disputed),
+           AND field IN ('categories','remove:categories') AND status='pending'""",
+        (*session[2:], doc.id),
     )
     for value in disputed:
         suggest(
