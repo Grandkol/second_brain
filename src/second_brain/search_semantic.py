@@ -5,7 +5,7 @@ from uuid import UUID
 
 from second_brain import embeddings
 from second_brain.search_documents import Document, Passage
-from second_brain.search_index import lexical
+from second_brain.search_index import lexical, literal_terms
 from second_brain.search_vectors import indexed
 from second_brain.task_versions import Connection, TaskSession
 
@@ -91,8 +91,9 @@ def matches(
     query: str,
     documents: dict[UUID, Document],
     vector: Query | None | embeddings.Unavailable,
+    terms: list[str] | None = None,
 ) -> tuple[list[tuple[Document, Passage]], str | None]:
-    words = {doc.id: p for doc, p in lexical(db, session, query, documents)}
+    words = {doc.id: p for doc, p in lexical(db, session, query, documents, terms)}
     warning = None
     if isinstance(vector, embeddings.Unavailable):
         warning = (
@@ -100,6 +101,8 @@ def matches(
         )
         vector = None
     semantic = nearest(db, session, documents, vector) if vector else {}
+    if literal_terms(query):
+        semantic = {key: words[key] for key in semantic if key in words}
     if vector:
         ready = indexed(db, session, vector.model)
         if any(ready.get(d.id) != d.version for d in documents.values()):
@@ -123,7 +126,7 @@ def matches(
         if meaning and (
             not word
             or (
-                (word.field == "title" or word.field.startswith("meta."))
+                word.field == "title"
                 and meaning.field in ("body", "author", "comment", "summary")
             )
         ):

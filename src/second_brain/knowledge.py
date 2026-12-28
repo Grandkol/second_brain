@@ -9,16 +9,20 @@ import psycopg
 from psycopg.types.json import Jsonb
 from ruamel.yaml.error import YAMLError
 
-from second_brain import personal_rules
+from second_brain import mentions, personal_rules, vocabulary
 from second_brain.privacy import open_folder, privacy_mode
 from second_brain.search_documents import Document, scan
 from second_brain.task_versions import Connection, TaskSession, head, remember
 from second_brain.task_write import patch_header, replace_document
 from second_brain.tasks import frontmatter, parse_task
 from second_brain.vault import read_document
+from second_brain.vocabulary import Tags
+
+matches = vocabulary.matches
+normalized = vocabulary.normalized
 
 type Labels = dict[str, list[str]]
-FIELDS = ("categories", "tags")
+FIELDS = ("categories", "tags", *mentions.KINDS)
 
 STARTER = {
     "categories": [
@@ -78,6 +82,7 @@ def initialize(db: Connection) -> None:
             vocabulary jsonb NOT NULL, enabled boolean NOT NULL,
             PRIMARY KEY(bot_id,owner_id)
         );
+        ALTER TABLE knowledge_settings ADD COLUMN IF NOT EXISTS synonyms jsonb NOT NULL DEFAULT '{}';
         CREATE TABLE IF NOT EXISTS knowledge_actions (
             bot_id bigint, owner_id bigint, token uuid PRIMARY KEY,
             message_id bigint, command text NOT NULL, payload jsonb NOT NULL
@@ -92,11 +97,16 @@ class Settings:
     vocabulary: Labels
     revision: UUID | None = None
     enabled: bool = False
+    synonyms: Labels = field(default_factory=dict)
+
+    @property
+    def tags(self) -> Tags:
+        return Tags(self.vocabulary["tags"], self.synonyms)
 
 
 def settings(db: Connection, session: TaskSession) -> Settings:
     row = db.execute(
-        """SELECT vocabulary,revision,enabled FROM knowledge_settings
+        """SELECT vocabulary,revision,enabled,synonyms FROM knowledge_settings
            WHERE bot_id=%s AND owner_id=%s""",
         session[2:],
     ).fetchone()
@@ -111,9 +121,16 @@ def lock(db: Connection, session: TaskSession) -> None:
 
 
 def configure(
-    db: Connection, session: TaskSession, vocabulary: Labels, enabled: bool
+    db: Connection,
+    session: TaskSession,
+    vocabulary: Labels,
+    enabled: bool,
+    synonyms: Labels | None = None,
 ) -> None:
-    if enabled and not settings(db, session).enabled:
+    config = settings(db, session)
+    if synonyms is None:
+        synonyms = config.synonyms
+    if enabled and not config.enabled:
         documents = scan(db, session).documents
         for doc in documents.values():
             if eligible(doc):
@@ -125,10 +142,10 @@ def configure(
                 except INVALID:
                     continue
     db.execute(
-        """INSERT INTO knowledge_settings VALUES(%s,%s,%s,%s,%s)
+        """INSERT INTO knowledge_settings (bot_id,owner_id,revision,vocabulary,enabled,synonyms) VALUES(%s,%s,%s,%s,%s,%s)
                   ON CONFLICT(bot_id,owner_id) DO UPDATE SET revision=excluded.revision,
-                  vocabulary=excluded.vocabulary,enabled=excluded.enabled""",
-        (*session[2:], uuid4(), Jsonb(vocabulary), enabled),
+                  vocabulary=excluded.vocabulary,enabled=excluded.enabled,synonyms=excluded.synonyms""",
+        (*session[2:], uuid4(), Jsonb(vocabulary), enabled, Jsonb(synonyms)),
     )
 
 
@@ -154,6 +171,32 @@ def parse(text: str) -> Labels:
     if not any(labels.values()) or len(text) > 1500:
         raise ValueError("Invalid list")
     return labels
+
+
+def dictionary(text: str) -> tuple[Labels, Labels]:
+    if len(text) > 1500:
+        raise ValueError("Invalid list")
+    names = []
+    synonyms: Labels = {}
+    seen = set()
+    for item in re.split(r"[,\n]", text):
+        item = item.strip()
+        if not item.startswith("#"):
+            names.append(item)
+            continue
+        name, *aliases = [" ".join(part.split()) for part in item[1:].split("=")]
+        if " " in name:
+            aliases.insert(0, name)
+            name = name.replace(" ", "-")
+        if normalized(name) in seen or any(not v or len(v) > 80 for v in aliases):
+            raise ValueError("Invalid tag")
+        seen.add(normalized(name))
+        names.append("#" + name)
+        if aliases:
+            synonyms[name] = list(dict.fromkeys(aliases))
+    if any(normalized(alias) in seen for group in synonyms.values() for alias in group):
+        raise ValueError("A primary tag cannot be an alias")
+    return parse(",".join(names)), synonyms
 
 
 INVALID = (
@@ -248,7 +291,7 @@ def labels(doc: Document) -> Labels:
     result = {}
     for key in FIELDS:
         value = doc.fields.get(key, [])
-        if isinstance(value, str):
+        if key not in mentions.KINDS and isinstance(value, str):
             value = [value]
         if not isinstance(value, list) or any(
             not isinstance(item, str) for item in value
@@ -267,10 +310,6 @@ def caption(values: Labels) -> str:
     if values["tags"]:
         lines.append("🏷 " + " · ".join(values["tags"][:5]))
     return "\n".join(lines)
-
-
-def normalized(value: str) -> str:
-    return " ".join(value.casefold().split())
 
 
 def difference(left: Labels, right: Labels) -> Labels:
@@ -444,16 +483,21 @@ def apply(
     withdrawal: bool = False,
 ) -> UUID | None:
     """Commit intent before publication. Caller holds the session lock until commit."""
+    target = state.observed | target
     changes = {k: v for k, v in target.items() if v != state.observed.get(k, [])}
     if not changes:
         return None
     if any(key not in FIELDS for key in changes):
         raise ValueError("Invalid classification field")
     if not manual:
-        approved = settings(db, session).vocabulary
+        config = settings(db, session)
+        approved = config.vocabulary
+        blocked = state.blocked | {
+            "tags": list(config.tags.excluded(state.blocked.get("tags", [])))
+        }
         if any(difference(state.observed, target).values()) or any(
             value not in approved.get(key, [])
-            or normalized(value) in state.blocked.get(key, [])
+            or normalized(value) in blocked.get(key, [])
             for key, added in difference(target, state.observed).items()
             for value in added
         ):
@@ -536,12 +580,6 @@ def apply(
     return operation
 
 
-def matches(body: str, value: str) -> bool:
-    return bool(
-        re.search(r"(?<![\w.+])" + re.escape(normalized(value)) + r"(?![\w+#])", body)
-    )
-
-
 def suggest(
     db: Connection,
     session: TaskSession,
@@ -552,6 +590,8 @@ def suggest(
     examples: list[UUID] | None = None,
     decisions: list[UUID] | None = None,
 ) -> None:
+    if field in mentions.KINDS and not mentions.grounded(text(doc), value):
+        return
     db.execute(
         """INSERT INTO knowledge_suggestions
               (bot_id,owner_id,note_id,content,private,field,value,reason,examples,decisions)
@@ -661,12 +701,23 @@ def classify(
             body,
         )
     )
-    tags = [t for t in vocabulary["tags"] if matches(body, t)]
+    dictionary_tags = settings(db, session).tags
+    tags = []
+    contested: set[str] = set()
+    for term, options in dictionary_tags.by_term.items():
+        if matches(body, term):
+            if len(options) > 1:
+                contested.update(options)
+            for name in options:
+                if name not in tags:
+                    tags.append(name)
     categories = []
     for category in vocabulary["categories"]:
         leaf = category.split("/")[-1]
         if matches(body, leaf) or (
-            category == "Разработка/Backend" and "FastAPI" in tags
+            category == "Разработка/Backend"
+            and "FastAPI" in tags
+            and "FastAPI" not in contested
         ):
             categories.append(category)
     rules = personal_rules.matching(db, session, doc, body, vocabulary)
@@ -676,6 +727,8 @@ def classify(
     for key, values in (("categories", categories), ("tags", tags)):
         current = state.observed[key]
         excluded = set(map(normalized, current)) | set(state.blocked.get(key, []))
+        if key == "tags":
+            excluded = dictionary_tags.excluded(list(excluded))
         target[key] = current.copy()
         for saved in rules:
             rule = saved.rule
@@ -712,6 +765,7 @@ def classify(
                 continue
             leaf = normalized(value.split("/")[-1])
             ambiguous = sum(normalized(v.split("/")[-1]) == leaf for v in values) > 1
+            ambiguous = ambiguous or (key == "tags" and value in contested)
             if ambiguous or uncertain:
                 suggest(
                     db,
@@ -724,12 +778,19 @@ def classify(
             else:
                 target[key].append(value)
                 excluded.add(normalized(value))
-    known = set(map(normalized, vocabulary["tags"] + state.observed["tags"])) | set(
-        state.blocked.get("tags", [])
+    known = (
+        set(dictionary_tags.by_term)
+        | set(map(normalized, state.observed["tags"]))
+        | set(state.blocked.get("tags", []))
     )
-    for value in set(re.findall(r"(?<![\w#])#([\w-]{1,80})(?![\w-])", material)):
-        if normalized(value) not in known:
+    for value in set(
+        re.findall(r"(?<![\w#])#(\.?[\w-]{1,80}(?:\+\+|#)?)(?![\w+#-])", material)
+    ):
+        if len(value) <= 80 and normalized(value) not in known:
             suggest(db, session, doc, "tags", value, "Новый тег в тексте")
+    for key, value, mention_reason in mentions.proposals(material):
+        if normalized(value) not in map(normalized, state.observed[key]):
+            suggest(db, session, doc, key, value, mention_reason)
     operation = apply(db, session, doc, state, target, reason, examples=examples)
     state.pending = False
     state.save(db, session, doc.id)
