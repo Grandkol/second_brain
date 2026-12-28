@@ -246,11 +246,18 @@ async def handle(
 
 
 def receipts(session: TaskSession) -> list[tuple[int, View]]:
+    from second_brain.capture_reports import report_updates
+
     results = []
     with psycopg.connect(session.database) as db:
         config = knowledge.settings(db, session)
         if not config.enabled:
             return []
+        for message, report in report_updates(db, session):
+            if report.markup:
+                results.append(
+                    (message, View(report.text, report.markup.inline_keyboard))
+                )
         rows = db.execute(
             """SELECT r.note_id,r.message_id,r.answer,r.markup
               FROM knowledge_receipts r JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
@@ -258,9 +265,12 @@ def receipts(session: TaskSession) -> list[tuple[int, View]]:
             session[2:],
         ).fetchall()
         if not rows:
-            return []
+            return results
         snapshot = scan(db, session)
+        waiting = knowledge.waiting_sources(db, session)
         for identifier, message, answer, markup in rows:
+            if identifier in waiting:
+                continue
             doc = snapshot.documents.get(identifier)
             if not doc:
                 continue
@@ -274,12 +284,8 @@ def receipts(session: TaskSession) -> list[tuple[int, View]]:
                 continue
             if doc.private and "🔒" not in answer:
                 answer = "🔒 " + answer
-            if values["categories"]:
-                answer += "\n\n📂 " + " · ".join(
-                    v.replace("/", " → ") for v in values["categories"][:2]
-                )
-            if values["tags"]:
-                answer += "\n🏷 " + " · ".join(values["tags"][:5])
+            if caption := knowledge.caption(values):
+                answer += "\n\n" + caption
             if db.execute(
                 """SELECT 1 FROM knowledge_suggestions WHERE bot_id=%s AND owner_id=%s
                AND note_id=%s AND content=%s AND private=%s AND status='pending' LIMIT 1""",
@@ -290,7 +296,11 @@ def receipts(session: TaskSession) -> list[tuple[int, View]]:
             for row in rows_old:
                 for button in row:
                     if button.text == "Изменить":
-                        button.text = "Исправить текст"
+                        button.text = (
+                            "Открыть задачу"
+                            if doc.kind == "task"
+                            else "Исправить текст"
+                        )
             view = View(answer[:2000], rows_old)
             controls(db, session, config, doc, view, receipt=True)
             results.append((message, view))
@@ -369,6 +379,7 @@ def note_action(
         not config.enabled
         or not doc
         or not knowledge.eligible(doc)
+        or knowledge.waiting_sources(db, session).intersection((doc.id, *doc.sources))
         or doc.version != payload["version"]
         or doc.private != payload["private"]
         or privacy_mode(db, *session[2:])[0] != payload["mode"]
