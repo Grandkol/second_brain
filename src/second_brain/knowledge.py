@@ -165,12 +165,15 @@ def study_task(fields: dict[str, object], body: str) -> bool:
         fields.get("status") == "active"
         and "repeat" not in fields
         and "series_id" not in fields
-        and bool(
-            re.match(
-                r"(?:(?:сегодня|завтра|послезавтра|утром|вечером|в \d{1,2}(?::\d\d)?)\s+)*"
-                r"(?:изучить|изучать|исследовать|разобрать|разобраться|прочитать|почитать|study|research|read|learn)\b",
-                body.strip(),
-                re.IGNORECASE,
+        and (
+            ("source_id" in fields and body.startswith("Вернуться к заметке"))
+            or bool(
+                re.match(
+                    r"(?:(?:сегодня|завтра|послезавтра|утром|вечером|в \d{1,2}(?::\d\d)?)\s+)*"
+                    r"(?:изучить|изучать|исследовать|разобрать|разобраться|прочитать|почитать|study|research|read|learn)\b",
+                    body.strip(),
+                    re.IGNORECASE,
+                )
             )
         )
     )
@@ -489,12 +492,18 @@ def apply(
         if waiting_sources(db, session).intersection((doc.id, *doc.sources)):
             return False
         live = scan(db, session).documents
-        if source and (
-            live.get(source.id) != source
-            or source.private
-            and not protected(session, doc)
-        ):
-            return False
+        linked = reading_source(doc, live)
+        if linked:
+            if source and linked != source:
+                return False
+            if state.source_stamp != source_stamp(session, doc, linked):
+                return False
+            if (
+                linked.private
+                and not protected(session, doc)
+                and any(difference(target, state.observed).values())
+            ):
+                return False
         return (
             settings(db, session).enabled
             and privacy_mode(db, *session[2:])[0] == mode

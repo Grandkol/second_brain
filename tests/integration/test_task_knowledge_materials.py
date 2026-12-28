@@ -49,6 +49,8 @@ def test_bookmark_comment_survives_retry_and_new_article_versions(
     assert len(download(app, lambda _: response(status=503))) == 1
     app.restart()
     (source,) = (tmp_path / "02 Материалы").rglob("*.md")
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    task_before = read(task)
     assert read(source)["tags"] == ["Python"]
     choose(app, "Попробовать снова")
     assert len(download(app, lambda _: response("<article>FastAPI</article>"))) == 1
@@ -75,6 +77,10 @@ def test_bookmark_comment_survives_retry_and_new_article_versions(
     current = read(source)
     assert "tags" not in current and current["custom"] == 33
     assert current["version"] == 3 and current["url"] == URL
+    assert read(task) == {**task_before, "categories": ["Разработка/Backend"]}
+    due = str(task_before["due"]) + "+03:00"
+    (alarm,) = app.tick(due)
+    assert URL in choose(app, "Открыть задачу", alarm).text and not app.tick(due)
     assert "FastAPI" in str(current["body"]) and "Моя мысль — Python" in str(
         current["body"]
     )
@@ -224,11 +230,9 @@ def test_two_forwards_and_album_edit_one_report(tmp_path: Path) -> None:
         assert fetch.await_count == 2
     files = [read(p) for p in tmp_path.rglob("*.md")]
     assert len(files) == 3
-    assert sorted(str(item.get("tags", [])) for item in files) == [
-        "['FastAPI']",
-        "['Python']",
-        "[]",
-    ]
+    for tag in ("FastAPI", "Python"):
+        (matching,) = [item for item in files if tag in str(item["body"])]
+        assert matching["tags"] == [tag]
     (album,) = [item for item in files if "Фотография" in str(item["body"])]
     assert album["categories"] == ["Идеи"]
     assert len(app.messages) == count + 1 and app.edits == [app.ids[id(report)]]
@@ -293,3 +297,159 @@ def test_partial_article_waits_until_all_linked_results_are_durable(
     assert asyncio.run(process(app))
     app.restart()
     assert all(read(f)["categories"] == ["Разработка/Backend"] for f in files)
+
+
+def test_recheck_reading_source_when_accepting_a_category_removal(
+    tmp_path: Path,
+) -> None:
+    from tests.integration.test_task_article_plans import URL
+    from tests.integration.test_task_materials import READ
+
+    app = Scenario(tmp_path)
+    enable(app)
+    app.sent = app.now = app.sent.replace(hour=18)
+    app.message(f"{URL}\n{READ}")
+    download(app, lambda _: response("<article>FastAPI на Python</article>"))
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    (source,) = (tmp_path / "02 Материалы").rglob("*.md")
+    app.restart()
+    original = task.read_bytes()
+    before = source.read_text()
+    source.write_text(before.replace('["Разработка/Backend"]', "[]"))
+    app.restart()
+    review = app.message("/review", 9)
+    assert "убрать категорию" in review.text.lower()
+    source.write_text(before)
+    choose(app, "Принять", review)
+    assert task.read_bytes() == original
+
+
+def test_uneditable_bulk_report_and_one_invalid_file_keep_other_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from aiogram import Bot
+    from aiogram.methods import EditMessageText
+
+    from tests.integration.article_site import process
+    from tests.integration.test_task_bulk import menu
+    from tests.integration.test_task_forwards import HIDDEN
+    from tests.test_capture import incoming
+
+    app = Scenario(tmp_path)
+    enable(app)
+    active = choose(app, "Начать сбор", menu(app))
+    for n, name in enumerate(("Python", "FastAPI"), 3):
+        app.feed(incoming(text=name, forward_origin=HIDDEN, message_id=n))
+        assert asyncio.run(process(app))
+    report = choose(app, "Завершить сбор", active)
+    (invalid,) = [p for p in tmp_path.rglob("*.md") if "Python" in str(read(p)["body"])]
+    invalid.write_text(invalid.read_text().replace("---\n", "---\ntags: 1\n", 1))
+    original = invalid.read_bytes()
+    exchange = app.exchange
+    attempted = []
+
+    async def unavailable(bot: Bot, method: object, **kwargs: object) -> object:
+        if isinstance(method, EditMessageText):
+            assert method.message_id == app.ids[id(report)]
+            attempted.append(method.text)
+            raise OSError
+        return await exchange(bot, method, **kwargs)
+
+    monkeypatch.setattr(app, "exchange", unavailable)
+    app.restart()
+    app.restart()
+    assert len(attempted) == 1 and "Размечено — 1" in str(attempted[0])
+    assert invalid.read_bytes() == original and app.messages[-1] == report
+    details = choose(app, "Показать сохранённые", report)
+    assert "Разработка → Backend" in details.text
+
+
+def test_task_exclusion_survives_offline_sync_and_cancellation(tmp_path: Path) -> None:
+    from datetime import timedelta
+    from shutil import copyfile
+
+    from tests.integration.test_task_article_plans import URL
+    from tests.integration.test_task_materials import READ
+    from tests.integration.test_task_obsidian import proof
+
+    vault = tmp_path / "server"
+    vault.mkdir()
+    app = Scenario(vault)
+    enable(app)
+    app.sent = app.now = app.sent.replace(hour=18)
+    app.message(f"{URL}\n{READ}")
+    download(app, lambda _: response("<article>FastAPI на Python</article>"))
+    (task,) = (vault / "04 Задачи").glob("*.md")
+    (source,) = (vault / "02 Материалы").rglob("*.md")
+    app.restart()
+    original = read(task)
+    peer = copyfile(task, tmp_path / "peer.md")
+    assert "Общая версия подтверждена" in app.message(proof(peer), 3).text
+    peer.write_text(
+        peer.read_text().replace(
+            '["Разработка/Backend"]', '["Моя категория"] # оставить'
+        )
+    )
+    copyfile(peer, task)
+    app.restart()
+    app.now += timedelta(seconds=3)
+    app.restart()
+    source.write_text(source.read_text() + "\n\nОбучение")
+    app.restart()
+    assert read(task) == {**original, "categories": ["Моя категория", "Обучение"]}
+    assert "# оставить" in task.read_text()
+    card = app.open_task(app.message("/tasks", 4))
+    assert URL in card.text and "Моя категория" in card.text
+    choose(app, "Отменить задачу", card)
+    choose(app, "Подтвердить отмену")
+    app.restart()
+    assert read(task)["status"] == "cancelled" and URL in source.read_text()
+    assert not app.tick("2026-10-06T11:00+03:00")
+
+
+def test_uncertain_study_task_and_service_records(tmp_path: Path) -> None:
+    from uuid import uuid4
+
+    app = Scenario(tmp_path)
+    enable(app)
+    app.message("/task Изучить FastAPI или Python")
+    (study,) = tmp_path.rglob("*.md")
+    for folder, kind in [
+        ("09 Архив", "note"),
+        ("Материалы", "summary"),
+        ("Сводки", "digest"),
+        ("Корзина", "note"),
+    ]:
+        directory = tmp_path / folder
+        directory.mkdir()
+        (directory / "legacy.md").write_text(
+            f"---\nid: {uuid4()}\ntype: {kind}\n---\nFastAPI"
+        )
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.md")}
+    app.restart()
+    assert all(p.read_bytes() == value for p, value in before.items())
+    view = app.message("/review", 9)
+    assert "Выбрано 1 из 1" in view.text
+    choose(app, "Принять")
+    assert read(study).get("tags") or read(study).get("categories")
+
+
+def test_private_reminder_on_a_note_inherits_inside_the_closed_area(
+    tmp_path: Path,
+) -> None:
+    app = Scenario(tmp_path)
+    enable(app)
+    app.message("/save_private", 2)
+    app.message("/note FastAPI на Python", 3)
+    app.restart()
+    choose(app, "🔔 Напомнить")
+    choose(app, "Завтра в 10:00")
+    (task,) = (tmp_path / "04 Задачи").glob("*.md")
+    original = read(task)
+    assert original["private"] is True
+    app.restart()
+    assert read(task) == {**original, "categories": ["Разработка/Backend"]}
+    opened = choose(app, "Открыть задачу")
+    assert "🔒" in opened.text and "Разработка → Backend" in opened.text

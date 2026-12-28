@@ -35,7 +35,8 @@ type Groups = dict[Key, dict[str, Candidate]]
 
 def groups(db: Connection, session: TaskSession) -> Groups:
     rows = db.execute(
-        """SELECT note_id,content,private,field,value,reason FROM knowledge_suggestions
+        """SELECT note_id,s.content,private,field,value,reason,n.source_stamp FROM knowledge_suggestions s
+           LEFT JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
            WHERE bot_id=%s AND owner_id=%s AND status='pending' ORDER BY value""",
         session[2:],
     ).fetchall()
@@ -43,7 +44,7 @@ def groups(db: Connection, session: TaskSession) -> Groups:
         return {}
     docs = scan(db, session).documents
     result: Groups = {}
-    for identifier, digest, private, prop, value, reason in rows:
+    for identifier, digest, private, prop, value, reason, stamp in rows:
         doc = docs.get(identifier)
         if (
             doc
@@ -51,6 +52,14 @@ def groups(db: Connection, session: TaskSession) -> Groups:
             and knowledge.eligible(doc)
             and knowledge.content(doc) == digest
         ):
+            try:
+                source = knowledge.reading_source(doc, docs)
+                if source and knowledge.source_stamp(session, doc, source) != stamp:
+                    continue
+                if stamp and not source:
+                    continue
+            except knowledge.INVALID:
+                continue
             name = knowledge.normalized(value)
             if prop in knowledge.FIELDS or prop == "remove:categories":
                 try:
