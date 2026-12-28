@@ -168,7 +168,7 @@ def setup(
     return view
 
 
-def action(session: TaskSession, message: int, data: str | Message) -> View:
+def action(session: TaskSession, message: int, data: str | Message) -> View | None:
     from second_brain import review
 
     with psycopg.connect(session.database) as db:
@@ -177,19 +177,25 @@ def action(session: TaskSession, message: int, data: str | Message) -> View:
             return review.open_queue(db, session)
         if isinstance(data, Message):
             row = db.execute(
-                """SELECT payload FROM knowledge_actions WHERE bot_id=%s AND owner_id=%s
-                             AND message_id=%s AND command='reply'""",
+                """SELECT token,command,payload FROM knowledge_actions WHERE bot_id=%s AND owner_id=%s
+                    AND message_id=%s AND command IN ('reply','answered') FOR UPDATE""",
                 (*session[2:], message),
             ).fetchone()
-            if not row or not valid_reply(data, session):
+            if not row:
+                return None
+            token, command, payload = row
+            if command == "answered":
                 return View(STALE)
-            command, payload = "reply", row[0]
+            db.execute(
+                "UPDATE knowledge_actions SET command='answered' WHERE token=%s",
+                (token,),
+            )
         elif data == "knowledge":
             return setup(db, session, knowledge.settings(db, session))
         else:
             row = db.execute(
                 """SELECT command,payload FROM knowledge_actions WHERE bot_id=%s AND owner_id=%s
-                AND message_id=%s AND token=%s AND command<>'reply'""",
+                AND message_id=%s AND token=%s AND command NOT IN ('reply','answered')""",
                 (*session[2:], message, UUID(data.split(":")[1])),
             ).fetchone()
             if not row:
@@ -245,11 +251,7 @@ async def handle(
     bot: Bot, session: TaskSession, message: int, data: str | Message
 ) -> bool:
     if isinstance(data, Message) and (
-        not data.reply_to_message
-        or not any(
-            p in (data.reply_to_message.text or "")
-            for p in (PROMPT, REVIEW_PROMPT, RULE_PROMPT)
-        )
+        not valid_reply(data, session) or (data.text or "").lstrip().startswith("/")
     ):
         return False
     try:
@@ -260,6 +262,8 @@ async def handle(
         view = View(STALE)
     except knowledge.INVALID:
         view = View(STALE)
+    if view is None:
+        return False
     await view.send(bot, session)
     if view.text == STALE or isinstance(data, str) and data.startswith("knowledge:"):
         with suppress(psycopg.Error, OSError):

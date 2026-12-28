@@ -327,3 +327,44 @@ def test_markdown_without_database_history_remains_searchable_and_read_only(
     (new,) = (tmp_path / "Inbox").rglob("*.md")
     assert "tags:" not in new.read_text()
     assert "Принять" in visible(settings(app))
+
+
+def test_save_private_answer_stays_closed_on_redelivery(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    question = choose(app, "Изменить", settings(app))
+    prompt = incoming(
+        message_id=app.ids[id(question)],
+        text=question.text,
+        **{"from": {"id": app.bot.id, "is_bot": True, "first_name": "Demo"}},
+    ).message
+    app.message("/save_private", 10)
+    event = incoming(text="#ЛичныйМаркер", message_id=11, reply_to_message=prompt)
+    app.feed(event)
+    assert "🔒" in app.messages[-1].text
+    app.restart()
+    app.feed(event)
+    assert "ЛичныйМаркер" not in visible(app.messages[-1])
+    assert not list(tmp_path.rglob("*.md"))
+    assert "🔒" not in app.message("/note Открытая", 12).text
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["/private_on", "/note Текст", "Идея записать"],
+    ids=["privacy", "note", "quote"],
+)
+def test_prompt_only_claims_bound_answers(tmp_path: Path, command: str) -> None:
+    app = Scenario(tmp_path)
+    question = choose(app, "Изменить", settings(app))
+    if command.startswith("/"):
+        response = answer(app, command)
+    else:
+        quote = incoming(message_id=55, text=question.text).message
+        app.feed(incoming(text=command, message_id=56, reply_to_message=quote))
+        response = app.messages[-1]
+    if command == "/private_on":
+        assert "Приватный режим включён" in response.text
+        assert "🔒" in app.message("/note Пример", 101).text
+    else:
+        assert "Заметка сохранена" in response.text
+        assert app.read()["body"] == command.removeprefix("/note ")
