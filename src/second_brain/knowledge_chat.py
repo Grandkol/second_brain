@@ -378,12 +378,15 @@ def controls(
         "private": doc.private,
         "mode": privacy_mode(db, *session[2:])[0],
     }
+    uncertain = knowledge.uncertain(db, session, doc.id)
+    if uncertain:
+        view.text += "\nПосле сбоя файл изменился. Для возобновления разметки проверьте список через «Изменить» и сохраните его."
     view.button(db, session, "Изменить", "change", **payload)
-    if not receipt:
+    if not receipt and not uncertain:
         view.button(db, session, "Классифицировать", "classify", **payload)
     row = db.execute(
         """SELECT o.operation FROM knowledge_operations o JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
-      WHERE o.bot_id=%s AND o.owner_id=%s AND o.note_id=%s AND o.status='applied' AND (NOT o.manual OR o.batch IS NOT NULL)
+      WHERE o.bot_id=%s AND o.owner_id=%s AND o.note_id=%s AND o.status IN ('applied','uncertain') AND (NOT o.manual OR o.batch IS NOT NULL)
         AND EXISTS(SELECT FROM jsonb_each(n.origins) f,jsonb_each_text(f.value) v WHERE v.value=o.operation::text)
       ORDER BY o.created DESC LIMIT 1""",
         (*session[2:], doc.id),
@@ -444,7 +447,24 @@ def note_action(
         )
         view.button(db, session, "Сохранить разметку", "save", labels=target, **payload)
         return view
-    if command == "undo":
+    uncertain = knowledge.uncertain(db, session, doc.id)
+    if command == "undo" and uncertain:
+        removed = {
+            k: [
+                v
+                for v in values
+                if state.origins.get(k, {}).get(v) == payload["operation"]
+            ]
+            for k, values in state.observed.items()
+        }
+        view = View(
+            prefix
+            + "После сбоя файл изменился. Снять эти значения?\n"
+            + "\n".join(v for values in removed.values() for v in values)
+        )
+        view.button(db, session, "Подтвердить отмену", "confirm_undo", **payload)
+        return view
+    if command in ("undo", "confirm_undo"):
         knowledge.undo(db, session, doc, state, UUID(payload["operation"]))
         title = "Разметка отменена."
     elif command == "save":
@@ -452,11 +472,17 @@ def note_action(
             db, session, doc, state, payload["labels"], "Правка владельца", manual=True
         )
         title = "Разметка сохранена."
-    elif command == "classify":
+    elif command == "classify" and not uncertain:
         knowledge.classify(db, session, doc, state, config.vocabulary)
         title = "Классификация завершена."
     else:
         return View(STALE)
+    if uncertain:
+        db.execute(
+            """UPDATE knowledge_operations SET status='reconciled'
+            WHERE bot_id=%s AND owner_id=%s AND note_id=%s AND status='uncertain'""",
+            (*session[2:], doc.id),
+        )
     current = scan(db, session).documents.get(doc.id)
     if not current or current.private != doc.private:
         return View(STALE)

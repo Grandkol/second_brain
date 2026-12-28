@@ -368,3 +368,28 @@ def test_prompt_only_claims_bound_answers(tmp_path: Path, command: str) -> None:
     else:
         assert "Заметка сохранена" in response.text
         assert app.read()["body"] == command.removeprefix("/note ")
+
+
+def test_interrupted_publication_preserves_later_owner_changes(tmp_path: Path) -> None:
+    from tests.disk import fail_directory_sync
+
+    app = Scenario(tmp_path)
+    enable(app)
+    app.message("/note FastAPI на Python")
+    (note,) = tmp_path.rglob("*.md")
+    with fail_directory_sync(note.parent, OSError()):
+        app.restart()
+    assert app.read()["tags"] == ["Python", "FastAPI"]
+    note.write_text(note.read_text().replace('"Python", ', '"Вручную", '))
+    edited = note.read_bytes()
+    app.restart()
+    app.restart()
+    assert note.read_bytes() == edited
+    card = choose(app, "Разметка", app.message("/search FastAPI", 8))
+    preview = choose(app, "Отменить разметку", card)
+    assert "FastAPI" in preview.text and note.read_bytes() == edited
+    choose(app, "Подтвердить отмену", preview)
+    assert app.read()["tags"] == ["Вручную"]
+    note.write_text(note.read_text() + " Python")
+    app.restart()
+    assert app.read()["tags"] == ["Вручную"]

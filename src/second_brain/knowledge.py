@@ -421,17 +421,20 @@ def observe(
     digest = content(doc)
     state = State(*row) if row else State(digest, current, not baseline)
     interrupted = db.execute(
-        """SELECT operation,after_hash,batch,choice_scope FROM knowledge_operations
+        """SELECT operation,before_hash,after_hash,batch,choice_scope,added,removed FROM knowledge_operations
         WHERE bot_id=%s AND owner_id=%s AND note_id=%s AND status='pending'""",
         key,
     ).fetchone()
     if interrupted:
-        operation, after, batch, choice_scope = interrupted
+        operation, before, after, batch, choice_scope, added, removed = interrupted
         db.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (str(doc.id),)
         )
         published = read_document(session.vault, doc.path)
-        if sha256(published).hexdigest() == after:
+        if sha256(bytes(doc.path) + b"\0" + published).hexdigest() != doc.version:
+            raise ValueError("Stale recovery snapshot")
+        version = sha256(published).hexdigest()
+        if version == after:
             if choice_scope == doc.private:
                 personal_rules.remember(
                     db, session, doc, state.observed, current, batch
@@ -439,9 +442,21 @@ def observe(
             state.update(current, operation)
             complete(db, session, operation, doc, published)
             state.pending = False
-        else:
+        elif version == before:
             db.execute(
                 "UPDATE knowledge_operations SET status='skipped' WHERE operation=%s",
+                (operation,),
+            )
+        else:
+            # Replay the intended delta in memory, then treat any divergence
+            # as an owner edit. Surviving additions need confirmation to undo.
+            expected = difference(state.observed, removed)
+            for key, values in added.items():
+                expected.setdefault(key, []).extend(values)
+            state.update(expected, operation)
+            state.pending = False
+            db.execute(
+                "UPDATE knowledge_operations SET status='uncertain' WHERE operation=%s",
                 (operation,),
             )
     if state.observed != current:
@@ -451,7 +466,7 @@ def observe(
     if state.content != digest:
         state.content = digest
         state.pending = True
-    if baseline:
+    if baseline or uncertain(db, session, doc.id):
         state.pending = False
     if (
         not row
@@ -468,6 +483,16 @@ def observe(
     ):
         state.save(db, session, doc.id)
     return state
+
+
+def uncertain(db: Connection, session: TaskSession, identifier: UUID) -> bool:
+    return bool(
+        db.execute(
+            """SELECT 1 FROM knowledge_operations WHERE bot_id=%s AND owner_id=%s
+           AND note_id=%s AND status='uncertain'""",
+            (*session[2:], identifier),
+        ).fetchone()
+    )
 
 
 def apply(
@@ -866,7 +891,11 @@ def process(session: TaskSession, ai: AI | None = None) -> None:
                 if verified.get(doc.id) == (content(doc), labels(doc), stamp):
                     continue
                 state = observe(db, session, doc)
-                if source and (state.pending or state.source_stamp != stamp):
+                if (
+                    source
+                    and (state.pending or state.source_stamp != stamp)
+                    and not uncertain(db, session, doc.id)
+                ):
                     inherit(db, session, doc, state, config.vocabulary, source)
                 elif state.pending:
                     classify(db, session, doc, state, config.vocabulary)

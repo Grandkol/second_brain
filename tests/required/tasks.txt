@@ -1477,3 +1477,4 @@ tests/integration/test_task_knowledge.py::test_save_private_answer_stays_closed_
 tests/integration/test_task_knowledge.py::test_prompt_only_claims_bound_answers[privacy]
 tests/integration/test_task_knowledge.py::test_prompt_only_claims_bound_answers[note]
 tests/integration/test_task_knowledge.py::test_prompt_only_claims_bound_answers[quote]
+tests/integration/test_task_knowledge.py::test_interrupted_publication_preserves_later_owner_changes
