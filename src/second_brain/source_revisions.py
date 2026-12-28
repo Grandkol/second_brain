@@ -15,7 +15,7 @@ from second_brain import material_policy
 from second_brain.article_access import grant
 from second_brain.article_documents import Receipt, check_name
 from second_brain.article_paths import IMAGES
-from second_brain.notes import Note, read_note
+from second_brain.notes import Note, read_note, source_address
 from second_brain.privacy import privacy_mode, shareable
 from second_brain.source_matches import CLOSED, INVALID, finish_match, match_receipt
 from second_brain.source_versions import (
@@ -542,6 +542,15 @@ def browse(
             (token, identifier, permission, f"restore{version}", note.raw.decode()),
         )
         return review(db, session, token, note, candidate, None)
+    if note.article and not material_policy.SOURCE_SUMMARIES:
+        options = {"history": "История версий"}
+        if version < active:
+            options[f"restore{version}"] = "Восстановить"
+        url = source_address(fields.get("url"))
+        return Receipt(
+            f"{note.lock}Версия {version}\n\n" + (url or "Ссылка недоступна"),
+            buttons(identifier, **options),
+        )
     passages = blocks(original_body(fields, body))
     if match[1] == "cite":
         text = passages.get(match[3])

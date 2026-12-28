@@ -19,7 +19,7 @@ from second_brain.article_documents import (
 from second_brain.material_actions import thought_options
 from second_brain.note_chat import page
 from second_brain.note_reminders import reminder
-from second_brain.notes import Note, read_note
+from second_brain.notes import Note, material_label, read_note
 from second_brain.privacy import privacy_mode
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.task_write import replace_document
@@ -275,7 +275,7 @@ def match_receipt(
         )
     fields, _ = frontmatter(note.raw)
     actions = {
-        "open": "Открыть материал",
+        "open": material_label(note.forwarded),
         "thought": "Добавить мысль",
         "task": "Создать задачу",
         "copy": "Сохранить отдельную копию",

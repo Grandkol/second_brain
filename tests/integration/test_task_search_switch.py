@@ -93,7 +93,7 @@ def test_edits_and_deletion_during_rebuild_survive_rollback(
         def encode(self, texts: list[str], *, query: bool) -> list[list[float]]:
             vectors = super().encode(texts, query=query)
             if not query and any("Вчерашний" in t for t in texts):
-                assert len(search(app, "/search blizzard")) == 2
+                assert "2 результата" in search(app, "/search blizzard")[0].text
                 assert "Совпадений нет" in search(app, "/search snowfall")[0].text
                 removed.unlink()
                 (vault / removed.name).unlink()
@@ -112,7 +112,7 @@ def test_edits_and_deletion_during_rebuild_survive_rollback(
         (hit,) = search(app, "/search snowfall")
         assert "Свежий снег" in hit.text
         assert "Совпадений нет" in search(app, "/search вчерашний")[0].text
-        app.click(hit, "Открыть")
+        app.click(hit, "Читать")
         assert "Свежий снег" in app.messages[-1].text
         folder = desk / "Дом"
         folder.mkdir()
@@ -122,11 +122,11 @@ def test_edits_and_deletion_during_rebuild_survive_rollback(
         (vault / note.name).unlink()
         copytree(desk, vault, dirs_exist_ok=True)
         switch(session, "rollback")
-        app.click(hit, "Открыть")
+        app.click(hit, "Читать")
         assert "Свежий" not in app.messages[-1].text
         (private,) = search(app, "/private blizzard")
         assert "Белый снег" in private.text and "🔒" in private.text
-        app.click(private, "Открыть")
+        app.click(private, "Читать")
         assert "Дом/Январь.md" in app.messages[-1].text
         assert "Белый снег" in app.messages[-1].text
         assert "Совпадений нет" in search(app, "/search вчерашний")[0].text
@@ -140,7 +140,11 @@ def test_edits_and_deletion_during_rebuild_survive_rollback(
         refresh(session)
         refresh(session)
         hits = search(app, "/search blizzard")
-        assert len(hits) == 2 and sum("Вчерашний" in c.text for c in hits) == 1
+        assert (
+            len(hits) == 1
+            and hits[0].text.count("Вчерашний") == 1
+            and "Белый снег" in hits[0].text
+        )
         (word,) = search(app, "/search вчерашний")
         assert "Вчерашний снег" in word.text
     for path in desk.rglob("*"):
@@ -332,7 +336,7 @@ def test_incremental_sections_keep_unmodified_hits_and_drop_removed_ones(
         assert "Совпадений нет" in app.message("/search blizzard").text
         (hit,) = search(app, "/search trumpet")
         assert "Медные трубы" in hit.text
-        app.click(hit, "Открыть")
+        app.click(hit, "Читать")
         assert "Дом" in app.messages[-1].text
         note.write_text(
             note.read_text().partition("## Дом")[0] + "## Парк\n\nВыпал снег"

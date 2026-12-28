@@ -3,7 +3,7 @@ from shutil import copytree
 
 import pytest
 
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_article_plans import read
 from tests.test_capture import OWNER
 
@@ -196,9 +196,10 @@ def test_review_article_separately_and_read_from_alarm(tmp_path: Path) -> None:
     app.restart()
     (alarm,) = app.tick("2026-10-06T12:30Z")
     app.click(alarm, "Открыть задачу")
-    app.click(app.messages[-1], "Читать статью")
-    assert URL in app.messages[-1].text and "Завтра позвонить" in app.messages[-1].text
-    app.click(app.messages[-1], "К задаче")
+    assert (
+        URL in app.messages[-1].text and "Завтра позвонить" not in app.messages[-1].text
+    )
+    assert "Читать статью" not in visible(app.messages[-1])
     app.click(app.messages[-1], "Выполнено")
     assert read(vault / task.relative_to(desktop))["status"] == "completed"
     assert (vault / article.relative_to(desktop)).read_bytes() == article.read_bytes()

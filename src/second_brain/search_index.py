@@ -1,5 +1,6 @@
 """PostgreSQL index derived from Markdown."""
 
+import re
 from uuid import UUID, uuid4
 
 import psycopg
@@ -210,5 +211,13 @@ def lexical(
     for identifier, version, *data in rows:
         doc = documents.get(identifier)
         if doc and doc.version == version:
-            results.setdefault(identifier, (doc, Passage(*data)))
+            passage = Passage(*data)
+            # A short word such as "ai" must match a whole address component.
+            if (
+                passage.field in ("url", "repository")
+                and len(query) < 4
+                and query.isalnum()
+            ) and query.casefold() not in re.split(r"[\W_]+", passage.text.casefold()):
+                continue
+            results.setdefault(identifier, (doc, passage))
     return list(results.values())

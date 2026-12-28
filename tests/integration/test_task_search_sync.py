@@ -72,7 +72,7 @@ def test_running_bot_finds_new_note_and_offline_edit(tmp_path: Path) -> None:
         )
     assert phase == 2
     (hit,) = search(app, "/search полоса")
-    app.click(hit, "Открыть")
+    app.click(hit, "Читать")
     assert "Серебряная полоса" in app.messages[-1].text
     assert "Архив/Полевые образцы.md" in app.messages[-1].text
     assert "Янтарная" not in app.message("/search янтарная", 300).text
@@ -90,13 +90,13 @@ def test_moved_file_hides_old_title_before_refresh(tmp_path: Path) -> None:
     assert "Синий" not in app.message("/search синий", 10).text
     output = "\n".join(h.text for h in search(app, "/search лунник"))
     assert "Лунник" not in output and "неполн" in output
-    app.click(old, "Открыть")
+    app.click(old, "Читать")
     assert "Синий" not in app.messages[-1].text
     app.restart()
     (new,) = search(app, "/search очиток")
     assert "Очиток" in new.text
     (moved.parent / ".private").touch()
-    app.click(new, "Открыть")
+    app.click(new, "Читать")
     assert "Синий" not in app.messages[-1].text
     assert "Синий" in app.message("/private синий", 11).text
 
@@ -133,7 +133,7 @@ def test_interrupted_scan_matches_fresh_rebuild(
     app.restart()
     assert "Совпадений нет" in app.message("/search эксперимент").text
     page = [h.text for h in search(app, "/search гербарий")]
-    assert len(page) == 5 and all("Новая глава" in text for text in page)
+    assert len(page) == 1 and page[0].count("Новая глава") == 5
     assert {p.name: p.read_bytes() for p in vault.iterdir()} == before
     database.execute("DROP DATABASE recovery")
     database.execute("CREATE DATABASE recovery")
@@ -148,7 +148,7 @@ def test_interrupted_scan_matches_fresh_rebuild(
     (hit,) = search(app, "/search эксперимент")
     assert "Эксперимент 0" in hit.text
     restored.unlink()
-    app.click(hit, "Открыть")
+    app.click(hit, "Читать")
     assert "Эксперимент" not in app.messages[-1].text
     refresh(session)
     assert "Совпадений нет" in app.message("/search эксперимент", 302).text
@@ -186,7 +186,7 @@ def test_conflicts_and_corruption_recover_without_restarting(
     (nested / note.name).unlink()
     refresh(session)
     hits = search(app, "/search семена")
-    assert len(hits) == 3 and all("Семена" in h.text for h in hits)
+    assert len(hits) == 1 and hits[0].text.count("Семена") == 3
     assert note.read_bytes() == (tmp_path / "desktop" / note.name).read_bytes()
     assert "DAMAGEDMARKER" not in caplog.text and "купены" not in caplog.text
 

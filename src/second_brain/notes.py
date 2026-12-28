@@ -204,6 +204,16 @@ def read_subject(db: Connection, session: TaskSession, identifier: UUID) -> Note
     return read_note(db, session, identifier, article=article)
 
 
+def source_address(value: object) -> str:
+    if isinstance(value, str) and not re.search(r"[\s\x00-\x1f]", value):
+        try:
+            check_url(value)
+            return value
+        except (ValueError, Unavailable):
+            pass
+    return ""
+
+
 def task_source_url(session: TaskSession, task: Task) -> str:
     """Resolve the live source with the same checks as opening it from the task."""
     try:
@@ -231,10 +241,7 @@ def task_source_url(session: TaskSession, task: Task) -> str:
                 url = urls.pop()
                 if escape(url) not in note.body and f"]({link(url)})" not in note.body:
                     return ""
-            if not isinstance(url, str) or re.search(r"[\s\x00-\x1f]", url):
-                return ""
-            check_url(url)
-            return url
+            return source_address(url)
     except (
         Unavailable,
         ValueError,
@@ -246,6 +253,10 @@ def task_source_url(session: TaskSession, task: Task) -> str:
         RecursionError,
     ):
         return ""
+
+
+def material_label(forwarded: bool) -> str:
+    return "Открыть материал" if forwarded else "Ссылка и версии"
 
 
 def button(label: str, action: str, identifier: UUID) -> InlineKeyboardButton:

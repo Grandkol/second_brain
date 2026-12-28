@@ -501,7 +501,7 @@ def test_report_recounts_updated_bookmark_and_opens_history_without_another_tota
         and "Закладка ·" not in details.text
         and "Неполная запись" not in details.text
     )
-    app.click(details, "2. Открыть материал")
+    app.click(details, "2. Ссылка и версии")
     assert "История версий" in visible(app.messages[-1]) and CHECK in visible(
         app.messages[-1]
     )

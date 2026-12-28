@@ -34,13 +34,14 @@ from second_brain.notes import (
     private_reply,
     read_note,
     read_subject,
+    source_address,
     valid_reply,
 )
 from second_brain.privacy import privacy_mode
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.task_views import with_return
 from second_brain.task_write import replace_document
-from second_brain.tasks import read_task
+from second_brain.tasks import frontmatter, read_task
 
 PROMPT = "Ответьте на это сообщение новым текстом заметки. Перед сохранением вы сможете сравнить оба варианта."
 OBSIDIAN = (
@@ -136,6 +137,15 @@ def page(
     article: bool = False,
 ) -> View:
     identifier = note.identifier
+    if article:
+        from second_brain.source_revisions import controls
+
+        fields, _ = frontmatter(note.raw)
+        url = source_address(fields.get("url"))
+        markup = controls(identifier)
+        if task_token:
+            markup.inline_keyboard.append([back_to_task(task_token)])
+        return View(note.lock + "🔗 " + (url or "Ссылка недоступна"), markup)
     action = "read" if task_token else "open"
     # Even a page consisting only of astral symbols fits in 4096 UTF-16 units.
     chunks = [note.body[i : i + 2000] for i in range(0, len(note.body), 2000)] or [""]
@@ -155,33 +165,24 @@ def page(
                 button("Далее", f"{action}{index + 1}", task_token or identifier)
             )
         rows.append(pages)
-    if article or note.forwarded:
-        from second_brain.source_revisions import buttons, controls, summary_button
-
-        versions = (
-            controls(identifier)
-            if article
-            else buttons(identifier, history="История версий")
-        )
-        rows.extend(versions.inline_keyboard)
-        if note.forwarded and material_policy.SOURCE_SUMMARIES:
-            rows.append([summary_button(identifier)])
     if note.forwarded:
+        from second_brain.source_revisions import buttons, summary_button
+
+        rows.extend(buttons(identifier, history="История версий").inline_keyboard)
+        if material_policy.SOURCE_SUMMARIES:
+            rows.append([summary_button(identifier)])
         rows.extend(forward_actions(db, identifier))
-    if not article:
-        rows.append([button("🔔 Напомнить", "remind", identifier)])
+    rows.append([button("🔔 Напомнить", "remind", identifier)])
     if task_token:
         rows.append([back_to_task(task_token)])
     else:
-        if not note.forwarded and not article:
+        if not note.forwarded:
             rows.append([button("Исправить текст", "edit", identifier)])
             if actions := note_analysis.controls(db, note):
                 rows.append(actions)
         rows.append([button("Сведения о файле", f"info{index}", identifier)])
         rows.append([button("Назад", "back", identifier)])
-    title = (
-        "📄 Пересылка" if note.forwarded else "📄 Статья" if article else "📝 Заметка"
-    )
+    title = "📄 Пересылка" if note.forwarded else "📝 Заметка"
     return View(
         f"{note.lock}{title}{position}\n\n{chunks[index]}",
         InlineKeyboardMarkup(inline_keyboard=rows),

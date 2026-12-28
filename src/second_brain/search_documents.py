@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from ruamel.yaml.error import YAMLError
 
-from second_brain.article_http import Unavailable, check_url
+from second_brain.notes import source_address
 from second_brain.privacy import open_folder, reply_sources
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter, parse_task
@@ -45,14 +45,7 @@ class Document:
 
     @property
     def url(self) -> str:
-        value = self.fields.get("url")
-        if isinstance(value, str) and not re.search(r"[\s\x00-\x1f]", value):
-            try:
-                check_url(value)
-                return value
-            except (ValueError, Unavailable):
-                pass
-        return ""
+        return source_address(self.fields.get("url"))
 
     @property
     def title(self) -> str:

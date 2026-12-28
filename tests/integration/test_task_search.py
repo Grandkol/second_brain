@@ -14,7 +14,7 @@ from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions, Update, User
 
 from second_brain.ai import Model, Provider
 from tests.integration.article_site import process
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_ai import Wire
 from tests.integration.test_task_albums import part, photo
 from tests.integration.test_task_forwards import HIDDEN
@@ -43,7 +43,7 @@ def test_menu_and_command_find_the_same_note(tmp_path: Path) -> None:
     app = Scenario(tmp_path)
     found = app.message("/search клевер")
     assert "Поле" in found.text and "Золотистый клевер." in found.text
-    assert "Опыт" in found.text and "Заметка" in found.text
+    assert "Опыт" in found.text and "Найдена заметка" in found.text
     me = User(id=app.bot.id, is_bot=True, first_name="Demo")
     with patch.object(app.bot, "me", AsyncMock(return_value=me)):
         menu = app.message("/menu", 3)
@@ -112,15 +112,12 @@ def test_exact_address_repository_and_bookmark_comment(tmp_path: Path) -> None:
     before = {p: p.read_bytes() for p in tmp_path.glob("*.md")}
     app = Scenario(tmp_path)
     exact = search(app, "/search " + url)[0].text
-    assert "точный адрес" in exact and "Закладка" in exact and url in exact
+    assert exact.split("\n\n")[1].endswith(url) and "Book" in exact.split("\n\n")[1]
     assert repo in search(app, "/search optical-scans")[0].text
     assert url in search(app, "/search research?a=x")[0].text
     (bookmark,) = search(app, "/search сравнить линзы")
     assert url in bookmark.text and "04.10.2026" in bookmark.text
-    assert (
-        "в комментарии" in bookmark.text
-        and "Текст страницы не сохранён" in bookmark.text
-    )
+    assert "💬 Сравнить линзы" in bookmark.text and "Недоступно" not in bookmark.text
     assert (
         isinstance(bookmark.link_preview_options, LinkPreviewOptions)
         and bookmark.link_preview_options.is_disabled
@@ -135,7 +132,7 @@ def test_open_matching_section_with_duplicate_headings_and_code(tmp_path: Path) 
         "# Опыты\n\n## Данные\n\nНеверная секция\n\n"
         + "Пример. " * 1000
         + "\n\n## Данные\n\n|Тип|Размер|\n|---|---|\n|Лист|капилляр|\n\n```python\n# example\nif root < 5 and root > 1:\n    print('ботаника & рост')\n```\n\n## Итог\n\nСледующая секция",
-        f"type: article\nurl: {url}\n",
+        f"type: note\nurl: {url}\n",
     )
     record(
         tmp_path / "Old.md",
@@ -145,9 +142,9 @@ def test_open_matching_section_with_duplicate_headings_and_code(tmp_path: Path) 
     app = Scenario(tmp_path)
     for query in ("капилляр", "ботаника"):
         (hit,) = search(app, "/search " + query)
-        assert "Опыты › Данные" in hit.text
-        assert query in hit.text and "автора" in hit.text
-        app.click(hit, "Открыть")
+        assert "Данные" in hit.text
+        assert query in hit.text
+        app.click(hit, "Читать")
         opened = app.messages[-1]
         assert "|Тип|Размер|" in opened.text and "|Лист|капилляр|" in opened.text
         assert (
@@ -164,7 +161,7 @@ def test_open_matching_section_with_duplicate_headings_and_code(tmp_path: Path) 
             and opened.link_preview_options.is_disabled
         )
     (summary,) = search(app, "/search старый вывод")
-    assert "Конспект" in summary.text and "автора" not in summary.text
+    assert "Совпадений нет" in summary.text and "Старый вывод" not in summary.text
 
 
 def test_current_access_before_limit_and_before_opening(tmp_path: Path) -> None:
@@ -178,17 +175,21 @@ def test_current_access_before_limit_and_before_opening(tmp_path: Path) -> None:
     marker = source.parent / ".private"
     marker.touch()
     app = Scenario(vault)
-    assert len(search(app, "/search радуга")) == 5
+    assert "5 результатов" in search(app, "/search радуга")[0].text
     assert "🔒" in app.message("/search дочерняя").text
     hits = search(app, "/private радуга")
-    assert len(hits) == 2 and all("🔒" in h.text for h in hits)
-    hit = next(h for h in hits if "дочерняя" in h.text)
+    (hit,) = hits
+    assert hit.text.count("🔒") == 2
+    index = next(
+        i for i, block in enumerate(hit.text.split("\n\n")) if "дочерняя" in block
+    )
+    label = f"{index}. Читать"
     count = len(app.messages)
-    app.click(hit, "Открыть", sender=OWNER + 1)
-    app.click(hit, "Открыть", group=True)
+    app.click(hit, label, sender=OWNER + 1)
+    app.click(hit, label, group=True)
     assert len(app.messages) == count
     assert isinstance(hit.reply_markup, InlineKeyboardMarkup)
-    button = hit.reply_markup.inline_keyboard[0][0]
+    button = hit.reply_markup.inline_keyboard[index - 1][0]
     assert (
         button.callback_data
         and identifier not in button.callback_data
@@ -197,23 +198,25 @@ def test_current_access_before_limit_and_before_opening(tmp_path: Path) -> None:
     forged = hit.model_copy(deep=True)
     app.ids[id(forged)] = app.ids[id(hit)]
     assert isinstance(forged.reply_markup, InlineKeyboardMarkup)
-    forged.reply_markup.inline_keyboard[0][0].callback_data = "search:" + uuid4().hex
-    app.click(forged, "Открыть")
+    forged.reply_markup.inline_keyboard[index - 1][0].callback_data = (
+        "search:" + uuid4().hex
+    )
+    app.click(forged, label)
     assert "дочерняя" not in app.messages[-1].text
-    app.click(hit, "Открыть")
+    app.click(hit, label)
     assert "дочерняя" in app.messages[-1].text and "🔒" in app.messages[-1].text
     marker.unlink()
-    app.click(hit, "Открыть")
+    app.click(hit, label)
     assert "дочерняя" not in app.messages[-1].text
     assert "дочерняя" not in app.message("/private дочерняя").text
     public = app.message("/search дочерняя")
     source.write_text(source.read_text().replace("type: article", "private: true"))
-    app.click(public, "Открыть")
+    app.click(public, "Читать")
     assert "дочерняя" not in app.messages[-1].text
     child.write_text(
         child.read_text().replace("source_id:", "private: unclear\nsource_id:")
     )
-    app.click(hit, "Открыть")
+    app.click(hit, label)
     assert "дочерняя" not in app.messages[-1].text
     assert "дочерняя" not in app.message("/search дочерняя").text
 
@@ -301,7 +304,11 @@ def test_budget_and_unavailable_database(
     before = app.message("/budget", 4).text
     query = "/search Sapphiremarker"
     result = app.message(query, 5)
-    assert "Cobaltmarker" in result.text
+    assert (
+        "page-marker" in result.text
+        and "Cobaltmarker" not in result.text
+        and "Читать" not in visible(result)
+    )
     assert before == app.message("/budget", 6).text
     app.message("/budget 0", 7)
     zero = app.message("/budget", 8).text
@@ -314,7 +321,7 @@ def test_budget_and_unavailable_database(
     database.execute("ALTER DATABASE recovery ALLOW_CONNECTIONS false")
     try:
         assert "недоступен" in app.message(query, 11).text
-        app.click(result, "Открыть")
+        app.click(result, "Фильтры")
         assert "недоступен" in app.messages[-1].text
         app.feed(answer(app, period, "01.13.2026", 12))
         assert "недоступен" in app.messages[-1].text
@@ -324,3 +331,47 @@ def test_budget_and_unavailable_database(
     assert not any(
         key in caplog.text for key in ("Sapphiremarker", "Cobaltmarker", "page-marker")
     )
+
+
+def test_short_query_ignores_incidental_url_substrings_and_standalone_tasks(
+    tmp_path: Path,
+) -> None:
+    record(
+        tmp_path / "Mail.md",
+        "Почта",
+        "type: article\nurl: https://mail.example.invalid/inbox\n",
+    )
+    record(
+        tmp_path / "AI.md",
+        "Модель",
+        "type: article\nurl: https://example.invalid/ai/demo\n",
+    )
+    record(tmp_path / "Work.md", "AI task-marker", "type: task\nstatus: active\n")
+    app = Scenario(tmp_path)
+    (hit,) = search(app, "/search ai")
+    assert "/ai/demo" in hit.text
+    assert "mail.example" not in hit.text and "task-marker" not in hit.text
+    assert "mail.example" in app.message("/search mail.example", 202).text
+
+
+def test_five_long_notes_use_one_message_and_keep_link_destinations(
+    tmp_path: Path,
+) -> None:
+    urls = []
+    for i in range(5):
+        url = f"https://example.invalid/{i}?q=" + "a" * 300 + "&last=1"
+        urls.append(url)
+        record(
+            tmp_path / f"Long{i}.md",
+            "## " + "🌙" * 120 + "\n\nЛуна " + "🚀" * 480,
+            f"title: '{i} <b> & " + "💡" * 200 + f"'\nurl: {url}\n",
+        )
+    app = Scenario(tmp_path)
+    (hit,) = search(app, "/search луна")
+    assert hit.parse_mode is None and hit.text.count("<b> &") == 5
+    assert len(hit.text.encode("utf-16-le")) <= 8192 and hit.entities
+    assert {e.url for e in hit.entities if e.type == "text_link"} == set(urls)
+    for entity in hit.entities:
+        text = entity.extract_from(hit.text)
+        if entity.url:
+            assert text.endswith("…") and entity.url.startswith(text[:-1])

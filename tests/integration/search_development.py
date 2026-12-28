@@ -79,8 +79,8 @@ def test_compare_minilm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                 hit = cards[0].text.startswith("Совпадений нет")
             else:
                 hit = any(
-                    all(item[key] in c.text for key in ("title", "heading", "abstract"))
-                    for c in cards[:5]
+                    all(item[key] in block for key in ("title", "heading", "abstract"))
+                    for block in cards[0].text.split("\n\n")[1:6]
                 )
             results[item["group"]] += int(hit)
         print(f"{body:.2f}", f"{heading:.2f}", *results.values(), flush=True)

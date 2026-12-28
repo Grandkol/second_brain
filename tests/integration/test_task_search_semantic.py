@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from second_brain.ai import Model, Provider
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_ai import Wire
 from tests.integration.test_task_search import record, search
 
@@ -22,7 +22,7 @@ class Topics:
         for text in texts:
             topic = (
                 [1.0, 0.0, 0.0]
-                if "браузере" in text or "recorded clicks" in text
+                if (query and "браузере" in text) or "recorded clicks" in text
                 else [0.7, 0.0, 0.7]
                 if "browsing" in text
                 else [0.0, 1.0, 0.0]
@@ -50,17 +50,12 @@ def test_bilingual_search_opens_original_section(tmp_path: Path) -> None:
             app,
             "/search Помнишь, я присылал репозиторий, который повторяет мои действия в браузере?",
         )
-        hit = next(c for c in cards[:5] if url in c.text)
-        assert (
-            replay in hit.text
-            and "README › Replay" in hit.text
-            and "по смыслу" in hit.text
-        )
-        app.click(hit, "Открыть")
-        assert replay in app.messages[-1].text and "Setup" not in app.messages[-1].text
+        (hit,) = cards
+        assert url in hit.text.split("\n\n")[1] and replay not in hit.text
+        assert "Setup" not in hit.text and "1. Читать" not in visible(hit)
         reverse = search(app, "/search blizzard")[0]
         assert "Буран" in reverse.text and "снега" in reverse.text
-        app.click(reverse, "Открыть")
+        app.click(reverse, "Читать")
         assert "От сильного снега дороги замело." in app.messages[-1].text
 
 
@@ -91,9 +86,11 @@ def test_local_failure_keeps_address_and_budget(
                 app.message("/budget 0", i)
             before = app.message("/budget", i + 1).text
             output = "\n".join(c.text for c in search(app, "/search " + url))
-            assert "точный адрес" in output and url in output and "по словам" in output
+            assert (
+                "Найдена ссылка" in output and url in output and "по словам" in output
+            )
             assert "недоступ" in output
-            assert "snowflake-marker" in search(app, "/search прогноз")[0].text
+            assert url in search(app, "/search прогноз")[0].text
             assert "по словам" in search(app, "/private blizzard-marker")[0].text
             assert app.message("/budget", i + 2).text == before
     assert not wire.bodies
@@ -132,8 +129,8 @@ def test_semantic_passage_beats_generic_title_and_rejects_unrelated(
     with patch("second_brain.embeddings.configured", return_value=Topics()):
         app = Scenario(tmp_path)
         hit = search(app, "/search blizzard")[0]
-        assert "Январь" in hit.text and "по смыслу" in hit.text
-        app.click(hit, "Открыть")
+        assert "Январь" in hit.text.split("\n\n")[1]
+        app.click(hit, "1. Читать")
         assert "засыпал дорогу" in app.messages[-1].text
         miss = search(app, "/search magenta")[0]
         assert "Совпадений нет" in miss.text and "запрос" in miss.text
@@ -173,8 +170,11 @@ def test_semantic_scope_after_delayed_response_and_access_change(
         )
         before = app.message("/budget", 4).text
         results = search(app, "/search blizzard-query")
-        assert any("public-marker" in c.text and "🔒" not in c.text for c in results)
-        assert any("protected-marker" in c.text and "🔒" in c.text for c in results)
+        (page,) = results
+        parts = page.text.split("\n\n")[1:]
+        assert any("public-marker" in c and "🔒" not in c for c in parts)
+        assert any("snow-address" in c and "🔒" in c for c in parts)
+        assert "protected-marker" not in page.text
         assert app.message("/budget", 5).text == before
         app.message("/budget 0", 6)
         zero = app.message("/budget", 7).text
@@ -183,7 +183,7 @@ def test_semantic_scope_after_delayed_response_and_access_change(
         ]
         private = search(app, "/private blizzard-query")
         assert not any("public-marker" in c.text for c in private)
-        secret = next(c for c in private if "protected-marker" in c.text)
+        secret = next(c for c in private if "snow-address" in c.text)
         assert app.message("/budget", 8).text == zero
         assert (desk / "Public.md").read_bytes() == (vault / "Public.md").read_bytes()
         assert (desk / "Home" / "Private.md").read_bytes() == (
@@ -196,7 +196,8 @@ def test_semantic_scope_after_delayed_response_and_access_change(
         assert not any(
             "public-marker" in c.text for c in search(app, "/search blizzard")
         )
-        app.click(secret, "Открыть")
+        app.click(secret, "Фильтры")
+        assert "Обновить" in visible(app.messages[-1])
         assert "protected-marker" not in app.messages[-1].text
     assert not wire.bodies
     assert not any(
@@ -249,5 +250,49 @@ def test_minilm_requires_stronger_similarity_for_standalone_headings(
         app = Scenario(tmp_path)
         (hit,) = search(app, "/search balloon flights")
         assert "воздушном шаре" in hit.text
-        assert len(search(app, "/search travel")) == 3
-        assert len(search(app, "/search путешествия")) == 3
+        assert "3 результата" in search(app, "/search travel")[0].text
+        assert "3 результата" in search(app, "/search путешествия")[0].text
+
+
+def test_one_ranked_message_hides_article_and_summary(tmp_path: Path) -> None:
+
+    url = "https://example.invalid/snow?ice=1&lang=en"
+    record(tmp_path / "Field.md", "Сильный снег в лесу.")
+    record(
+        tmp_path / "Roads.md",
+        "Вчера снег article-marker",
+        f"type: article\nurl: {url}\n",
+    )
+    record(tmp_path / "Old.md", "Вчера снег summary-marker", "type: summary\n")
+    record(tmp_path / "Other.md", "Море и солнце")
+    with patch("second_brain.embeddings.configured", return_value=Topics()):
+        app = Scenario(tmp_path)
+        (hit,) = search(app, "/search blizzard")
+        assert "2 результата" in hit.text
+        assert url in hit.text and "Сильный снег в лесу." in hit.text
+        assert hit.entities and any(e.type == "bold" for e in hit.entities)
+        assert not any(
+            w in visible(hit)
+            for w in ("article-marker", "summary-marker", "Море", "Открыть")
+        )
+        (link,) = search(app, "/search " + url)
+        assert "Найдена ссылка" in link.text and url in link.text
+        assert (
+            "Открыть" not in visible(link)
+            and "Читать" not in visible(link)
+            and "article-marker" not in link.text
+        )
+
+
+def test_clear_semantic_leader_drops_distant_hits_but_keeps_exact_words(
+    tmp_path: Path,
+) -> None:
+    record(tmp_path / "Replay.md", "The recorded clicks are replayed.")
+    record(tmp_path / "Weak.md", "A browsing guide.")
+    record(tmp_path / "Literal.md", "Полезно в браузере. A browsing guide.")
+    with patch("second_brain.embeddings.configured", return_value=Topics()):
+        app = Scenario(tmp_path)
+        (hit,) = search(app, "/search в браузере")
+        assert "Replay" in hit.text and "Literal" in hit.text
+        assert "Weak" not in hit.text and "2 результата" in hit.text
+        assert "Weak" in app.message("/search browsing", 400).text
