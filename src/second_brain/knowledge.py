@@ -9,6 +9,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 from ruamel.yaml.error import YAMLError
 
+from second_brain import personal_rules
 from second_brain.privacy import privacy_mode
 from second_brain.search_documents import Document, scan
 from second_brain.task_versions import Connection, TaskSession
@@ -37,6 +38,7 @@ STARTER = {
 
 
 def initialize(db: Connection) -> None:
+    personal_rules.initialize(db)
     db.execute("""
         CREATE TABLE IF NOT EXISTS knowledge_notes (
             bot_id bigint, owner_id bigint, note_id uuid, content text NOT NULL,
@@ -52,6 +54,7 @@ def initialize(db: Connection) -> None:
             created timestamptz NOT NULL DEFAULT now()
         );
         ALTER TABLE knowledge_operations ADD COLUMN IF NOT EXISTS batch uuid;
+        ALTER TABLE knowledge_operations ADD COLUMN IF NOT EXISTS choice_scope boolean;
         CREATE INDEX IF NOT EXISTS knowledge_operations_by_note ON knowledge_operations
             (bot_id,owner_id,note_id,status);
         CREATE TABLE IF NOT EXISTS knowledge_suggestions (
@@ -59,6 +62,7 @@ def initialize(db: Connection) -> None:
             field text, value text, reason text NOT NULL, status text NOT NULL DEFAULT 'pending',
             PRIMARY KEY(bot_id,owner_id,note_id,content,private,field,value)
         );
+        ALTER TABLE knowledge_suggestions ADD COLUMN IF NOT EXISTS examples uuid[] NOT NULL DEFAULT '{}';
         CREATE TABLE IF NOT EXISTS knowledge_receipts (
             bot_id bigint, owner_id bigint, note_id uuid,
             message_id bigint NOT NULL, answer text NOT NULL, markup jsonb NOT NULL,
@@ -263,13 +267,17 @@ def observe(
     digest = content(doc)
     state = State(*row) if row else State(digest, current, not baseline)
     interrupted = db.execute(
-        """SELECT operation,after_hash FROM knowledge_operations
+        """SELECT operation,after_hash,batch,choice_scope FROM knowledge_operations
         WHERE bot_id=%s AND owner_id=%s AND note_id=%s AND status='pending'""",
         key,
     ).fetchone()
     if interrupted:
-        operation, after = interrupted
+        operation, after, batch, choice_scope = interrupted
         if sha256(read_document(session.vault, doc.path)).hexdigest() == after:
+            if choice_scope == doc.private:
+                personal_rules.remember(
+                    db, session, doc, state.observed, current, batch
+                )
             state.update(current, operation)
             complete(db, operation)
             state.pending = False
@@ -279,6 +287,8 @@ def observe(
                 (operation,),
             )
     if state.observed != current:
+        if not interrupted:
+            personal_rules.remember(db, session, doc, state.observed, current)
         state.update(current)
     if state.content != digest:
         state.content = digest
@@ -305,6 +315,8 @@ def apply(
     *,
     manual: bool = False,
     batch: UUID | None = None,
+    examples: set[UUID] | None = None,
+    withdrawal: bool = False,
 ) -> UUID | None:
     """Commit intent before publication. Caller holds the session lock until commit."""
     changes = {k: v for k, v in target.items() if v != state.observed.get(k, [])}
@@ -332,8 +344,8 @@ def apply(
     mode = privacy_mode(db, *session[2:])[0]
     db.execute(
         """INSERT INTO knowledge_operations
-        (bot_id,owner_id,note_id,operation,path,before_hash,after_hash,added,removed,reason,manual,batch)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (bot_id,owner_id,note_id,operation,path,before_hash,after_hash,added,removed,reason,manual,batch,choice_scope)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (
             *session[2:],
             doc.id,
@@ -346,19 +358,24 @@ def apply(
             reason,
             manual,
             batch,
+            doc.private if manual and not withdrawal else None,
         ),
     )
     db.commit()
     db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (str(doc.id),))
 
     def authorized() -> bool:
+        docs = scan(db, session).documents
         return (
             settings(db, session).enabled
             and privacy_mode(db, *session[2:])[0] == mode
-            and scan(db, session).documents.get(doc.id) == doc
+            and docs.get(doc.id) == doc
+            and personal_rules.accessible(docs, doc.private, examples or set())
         )
 
     replace_document(session.vault, doc.path, raw, updated, authorize=authorized)
+    if manual and not withdrawal:
+        personal_rules.remember(db, session, doc, state.observed, target, batch)
     state.update(target, operation)
     state.save(db, session, doc.id)
     complete(db, operation)
@@ -378,12 +395,22 @@ def suggest(
     field: str,
     value: str,
     reason: str,
+    examples: list[UUID] | None = None,
 ) -> None:
     db.execute(
         """INSERT INTO knowledge_suggestions
-              (bot_id,owner_id,note_id,content,private,field,value,reason)
-              VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-        (*session[2:], doc.id, content(doc), doc.private, field, value, reason),
+              (bot_id,owner_id,note_id,content,private,field,value,reason,examples)
+              VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (
+            *session[2:],
+            doc.id,
+            content(doc),
+            doc.private,
+            field,
+            value,
+            reason,
+            examples or [],
+        ),
     )
 
 
@@ -412,11 +439,44 @@ def classify(
             category == "Разработка/Backend" and "FastAPI" in tags
         ):
             categories.append(category)
-    target: Labels = {}
+    rules = personal_rules.matching(db, session, doc, body, vocabulary)
+    examples: set[UUID] = set()
+    reason = "Совпало со словарём"
+    target = state.observed.copy()
     for key, values in (("categories", categories), ("tags", tags)):
         current = state.observed[key]
         excluded = set(map(normalized, current)) | set(state.blocked.get(key, []))
         target[key] = current.copy()
+        for saved in rules:
+            rule = saved.rule
+            if rule.field == key and normalized(rule.value) not in excluded:
+                conflicts = [
+                    s
+                    for s in rules
+                    if s.rule.field == key
+                    and s.rule.value != rule.value
+                    and (
+                        normalized(s.rule.term) == normalized(rule.term)
+                        or normalized(s.rule.value.split("/")[-1])
+                        == normalized(rule.value.split("/")[-1])
+                    )
+                ]
+                if conflicts:
+                    suggest(
+                        db,
+                        session,
+                        doc,
+                        key,
+                        rule.value,
+                        "Конфликт правил",
+                        [i for s in [saved, *conflicts] for i in s.examples],
+                    )
+                    excluded.add(normalized(rule.value))
+                    continue
+                target[key].append(rule.value)
+                excluded.add(normalized(rule.value))
+                reason = "Совпало с правилом " + rule.term
+                examples.update(saved.examples)
         for value in values:
             if normalized(value) in excluded:
                 continue
@@ -440,7 +500,7 @@ def classify(
     for value in set(re.findall(r"(?<![\w#])#([\w-]{1,80})(?![\w-])", material)):
         if normalized(value) not in known:
             suggest(db, session, doc, "tags", value, "Новый тег в тексте")
-    operation = apply(db, session, doc, state, target, "Совпало со словарём")
+    operation = apply(db, session, doc, state, target, reason, examples=examples)
     state.pending = False
     state.save(db, session, doc.id)
     return operation
@@ -494,4 +554,6 @@ def undo(
         key: [v for v in values if state.origins.get(key, {}).get(v) != str(operation)]
         for key, values in state.observed.items()
     }
-    return apply(db, session, doc, state, target, "Отмена разметки", manual=True)
+    return apply(
+        db, session, doc, state, target, "Отмена разметки", manual=True, withdrawal=True
+    )

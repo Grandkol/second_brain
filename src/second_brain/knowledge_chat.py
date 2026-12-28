@@ -26,6 +26,7 @@ from second_brain.search_index import refresh_words
 from second_brain.task_versions import Connection, TaskSession
 
 STALE = "Действие устарело. Откройте /settings или найдите запись через /search."
+RULE_PROMPT = "Ответьте в формате «условие → категория» или «условие → #тег»."
 REVIEW_PROMPT = "Ответьте одним значением для выбранных записей."
 PROMPT = "Ответьте полным списком через запятую. Укажите до трёх уровней категорий через / и поставьте # перед тегами."
 SETTINGS = InlineKeyboardMarkup(
@@ -138,6 +139,15 @@ def setup(
             "toggle",
             rev=rev,
         )
+        view.button(
+            db,
+            session,
+            "Правила",
+            "list",
+            manage="",
+            mode=privacy_mode(db, *session[2:])[0],
+            rev=rev,
+        )
     view.button(db, session, "Изменить", "edit", rev=rev, labels=vocab)
     if draft or not config.revision:
         view.button(db, session, "Отложить", "later", rev=rev)
@@ -174,6 +184,12 @@ def action(session: TaskSession, message: int, data: str | Message) -> View:
         config = knowledge.settings(db, session)
         if str(config.revision) != payload["rev"]:
             return View(STALE)
+        if "manage" in payload:
+            from second_brain import personal_rule_chat
+
+            return personal_rule_chat.action(db, session, command, payload, data)
+        if "rule" in payload:
+            return review.rule_action(db, session, command, payload)
         if "review" in payload:
             return review.action(db, session, command, payload, data)
         if "id" in payload:
@@ -209,7 +225,8 @@ async def handle(
     if isinstance(data, Message) and (
         not data.reply_to_message
         or not any(
-            p in (data.reply_to_message.text or "") for p in (PROMPT, REVIEW_PROMPT)
+            p in (data.reply_to_message.text or "")
+            for p in (PROMPT, REVIEW_PROMPT, RULE_PROMPT)
         )
     ):
         return False

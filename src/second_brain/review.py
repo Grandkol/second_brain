@@ -8,7 +8,7 @@ import psycopg
 from aiogram.types import Message
 from psycopg.types.json import Jsonb
 
-from second_brain import knowledge
+from second_brain import knowledge, personal_rules
 from second_brain.knowledge_chat import REVIEW_PROMPT, STALE, View
 from second_brain.notes import private_reply
 from second_brain.privacy import privacy_mode
@@ -28,6 +28,7 @@ class Candidate(NamedTuple):
     doc: Document
     reason: str
     spellings: list[str]
+    examples: list[UUID]
 
 
 type Groups = dict[Key, dict[str, Candidate]]
@@ -35,7 +36,7 @@ type Groups = dict[Key, dict[str, Candidate]]
 
 def groups(db: Connection, session: TaskSession) -> Groups:
     rows = db.execute(
-        """SELECT note_id,content,private,field,value,reason FROM knowledge_suggestions
+        """SELECT note_id,content,private,field,value,reason,examples FROM knowledge_suggestions
            WHERE bot_id=%s AND owner_id=%s AND status='pending' ORDER BY value""",
         session[2:],
     ).fetchall()
@@ -43,13 +44,14 @@ def groups(db: Connection, session: TaskSession) -> Groups:
         return {}
     docs = scan(db, session).documents
     result: Groups = {}
-    for identifier, digest, private, prop, value, reason in rows:
+    for identifier, digest, private, prop, value, reason, examples in rows:
         doc = docs.get(identifier)
         if (
             doc
             and doc.private == private
             and knowledge.eligible(doc)
             and knowledge.content(doc) == digest
+            and personal_rules.accessible(docs, private, examples)
         ):
             name = knowledge.normalized(value)
             if prop in knowledge.FIELDS or prop == "remove:categories":
@@ -63,7 +65,7 @@ def groups(db: Connection, session: TaskSession) -> Groups:
                     continue
             members = result.setdefault(Key(private, prop, name), {})
             members.setdefault(
-                str(doc.id), Candidate(doc, reason, [])
+                str(doc.id), Candidate(doc, reason, [], examples)
             ).spellings.append(value)
     return result
 
@@ -72,7 +74,9 @@ def count(session: TaskSession) -> int:
     # A busy classifier must not delay the morning digest or task reminders.
     with psycopg.connect(session.database) as db:
         return (
-            len(groups(db, session)) if knowledge.settings(db, session).enabled else 0
+            len(groups(db, session)) + len(personal_rules.proposals(db, session))
+            if knowledge.settings(db, session).enabled
+            else 0
         )
 
 
@@ -174,11 +178,34 @@ def open_queue(db: Connection, session: TaskSession, after: Key | None = None) -
     if not knowledge.settings(db, session).enabled:
         return View("Предложения недоступны. Проверьте /settings.")
     queue = groups(db, session)
-    if not queue:
+    rules = {
+        Key(r.private, "rule", str(r)): (r, docs)
+        for r, docs in personal_rules.proposals(db, session).items()
+    }
+    keys = [*queue, *rules]
+    if not keys:
         return View("Предложений пока нет.")
-    if after and list(queue) == [after]:
+    if after and keys == [after]:
         return View("Предложение отложено. Вернуться можно через /review.")
-    key = min((k for k in queue if after is None or k > after), default=min(queue))
+    key = min((k for k in keys if after is None or k > after), default=min(keys))
+    if key in rules:
+        rule, examples = rules[key]
+        view = View(
+            rule.describe()
+            + "\nПримеры\n"
+            + "\n".join(d.title[:80] for d in examples[:3])
+        )
+        view.text += "\nТолько для будущих решений."
+        payload = {
+            "rev": str(knowledge.settings(db, session).revision),
+            "rule": list(rule),
+            "mode": privacy_mode(db, *session[2:])[0],
+            "examples": {str(doc.id): doc.version for doc in examples},
+        }
+        view.button(db, session, "Принять", "approve", **payload)
+        view.button(db, session, "Отклонить", "reject", **payload)
+        view.button(db, session, "Далее", "next", **payload)
+        return view
     items = sorted(queue[key].items(), key=lambda pair: str(pair[1].doc.path))
     review = Review(
         key,
@@ -187,6 +214,40 @@ def open_queue(db: Connection, session: TaskSession, after: Key | None = None) -
         items[0][1].spellings[0],
     )
     return review.show(db, session, queue[key])
+
+
+def rule_action(
+    db: Connection, session: TaskSession, command: str, payload: dict[str, Any]
+) -> View:
+    rule = personal_rules.Rule(*payload["rule"])
+    if (
+        payload["mode"] != privacy_mode(db, *session[2:])[0]
+        or not knowledge.settings(db, session).enabled
+    ):
+        return View(STALE)
+    if command == "next":
+        return open_queue(db, session, Key(rule.private, "rule", str(rule)))
+    examples = personal_rules.proposals(db, session).get(rule)
+    if not examples or payload["examples"] != {
+        str(doc.id): doc.version for doc in examples
+    }:
+        return View(STALE)
+    status = "active" if command == "approve" else "rejected"
+    db.execute(
+        """INSERT INTO knowledge_rules VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (
+            *session[2:],
+            uuid4(),
+            uuid4(),
+            Jsonb(rule),
+            Jsonb(rule),
+            [doc.id for doc in examples],
+            status,
+        ),
+    )
+    if status == "rejected":
+        return View("Предложение правила отклонено.")
+    return View("Принято. Правило действует только на будущие решения.")
 
 
 def action(
@@ -298,7 +359,13 @@ def resolve(
     )
 
 
-def assign(db: Connection, session: TaskSession, review: Review, doc: Document) -> bool:
+def assign(
+    db: Connection,
+    session: TaskSession,
+    review: Review,
+    doc: Document,
+    review_sources: list[UUID],
+) -> bool:
     prop, value = review.key.field.removeprefix("remove:"), review.value
     state = knowledge.observe(db, session, doc)
     current = state.observed[prop]
@@ -318,6 +385,7 @@ def assign(db: Connection, session: TaskSession, review: Review, doc: Document) 
         "Принято предложение",
         manual=True,
         batch=UUID(review.batch),
+        examples=set(review_sources),
     )
     return True
 
@@ -364,7 +432,7 @@ def apply(
             disputed += 1
             continue
         try:
-            if not assign(db, session, review, item.doc):
+            if not assign(db, session, review, item.doc, item.examples):
                 skipped += 1
         except knowledge.INVALID:
             if not published(db, session, review, item.doc.id):
