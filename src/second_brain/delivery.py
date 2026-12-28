@@ -40,6 +40,7 @@ from second_brain.reminder_rules import (
     split_reminders,
 )
 from second_brain.reminders import initialize_queue, reconcile
+from second_brain.search_index import initialize_search
 from second_brain.task_actions import initialize_actions
 from second_brain.task_batches import (
     BatchReceipt,
@@ -91,6 +92,7 @@ def initialize(database: str) -> None:
         initialize_context(db)
         initialize_preferences(db)
         initialize_privacy(db)
+        initialize_search(db)
         initialize_ai(db)
         from second_brain.summaries import initialize_summaries
 
