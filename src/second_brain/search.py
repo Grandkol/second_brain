@@ -129,6 +129,6 @@ def opened(session: TaskSession, location: Location) -> str | None:
         if first <= location.offset < last:
             context = excerpt(doc.body[first:last], location.offset - first, 1600)
             return lock + "\n".join(
-                filter(None, [doc.title[:120], section[:240], context])
+                filter(None, [doc.title[:120], str(doc.path), section[:240], context])
             )
-    return lock + doc.title[:120]
+    return lock + doc.title[:120] + "\n" + str(doc.path)
