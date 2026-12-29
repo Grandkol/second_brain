@@ -20,13 +20,16 @@ CUES = {
     "sb_technologies": "технология|язык|фреймворк|протокол|technology|language|framework",
     "sb_products": "продукт|приложение|инструмент|product|tool|app",
     "sb_projects": "проект|репозиторий|project|repository",
-    "sb_works": "книга|фильм|роман|произведение|картин[аы]|book|film|novel|movie|work",
+    "sb_works": "книг[ау]|курс|course|фильм|роман|произведение|картин[аы]|book|film|novel|movie|work",
     "sb_places": "город|страна|место|регион|city|country|place|region",
 }
 WORD = r"[A-ZА-ЯЁ.][\w+#-]*(?:\.[\w+#-]+)*"
-NAME = rf'(?:[«“"]([^»”"]{{1,80}})[»”"]|({WORD}(?: {WORD}){{0,3}}))'
+NAME = rf"{WORD}(?: {WORD}){{0,3}}"
+TECH_NAME = rf"[a-z][\w+#-]*(?:\.[\w+#-]+)*|{NAME}"
 PATTERNS = {
-    key: re.compile(rf"\b(?i:{cue})\b(?: *[:—-] *| +){NAME}")
+    key: re.compile(
+        rf'\b(?i:{cue})\b(?: *[:—-] *| +)(?:[«“"]([^»”"]{{1,80}})[»”"]|({TECH_NAME if key == "sb_technologies" else NAME}))'
+    )
     for key, cue in CUES.items()
 }
 

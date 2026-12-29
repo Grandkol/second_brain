@@ -13,7 +13,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from psycopg.types.json import Jsonb
 
-from second_brain import graph, notes
+from second_brain import graph, graph_entities, notes
 from second_brain.preferences import read_preferences
 from second_brain.privacy import privacy_mode
 from second_brain.search import LINKS, PAGE_SIZE, display_title
@@ -96,7 +96,7 @@ def bind(session: TaskSession, item: InlineKeyboardButton, message: int) -> None
 
 
 GROUPS = {
-    "project": "Проекты",
+    **graph_entities.GROUPS,
     "note": "Заметки",
     "article": "Статьи",
     "bookmark": "Закладки",
@@ -254,8 +254,8 @@ def view(
                     edge.kind == "project" and edge.target == key
                     for edge in neighbors[key]
                 ):
-                    return "project"
-                return docs[key].kind
+                    return "sb_projects"
+                return graph_entities.kind(docs[key]) or docs[key].kind
 
             def rank(key: UUID) -> tuple[int, bool, int, UUID]:
                 doc = docs[key]

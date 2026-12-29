@@ -135,7 +135,7 @@ def configure(
     if enabled and not config.enabled:
         documents = scan(db, session).documents
         for doc in documents.values():
-            if eligible(doc):
+            if eligible(doc, projects=True):
                 try:
                     state = observe(db, session, doc, baseline=True)
                     if source := reading_source(doc, documents):
@@ -222,7 +222,7 @@ def study_task(fields: dict[str, object], body: str) -> bool:
             or bool(
                 re.match(
                     r"(?:(?:сегодня|завтра|послезавтра|утром|вечером|в \d{1,2}(?::\d\d)?)\s+)*"
-                    r"(?:изучить|изучать|исследовать|разобрать|разобраться|прочитать|почитать|study|research|read|learn)\b",
+                    r"(?:пройти курс|изучить|изучать|исследовать|разобрать|разобраться|прочитать|почитать|study|research|read|learn)\b",
                     body.strip(),
                     re.IGNORECASE,
                 )
@@ -231,11 +231,15 @@ def study_task(fields: dict[str, object], body: str) -> bool:
     )
 
 
-def eligible(doc: Document) -> bool:
+def eligible(doc: Document, *, projects: bool = False) -> bool:
+    if doc.kind == "note" and "sb_entity" in doc.fields:
+        return False
     if doc.kind == "task":
         if not study_task(doc.fields, doc.body):
             return False
-    elif doc.kind not in {"note", "article", "bookmark", "forward"}:
+    elif doc.kind not in {"note", "article", "bookmark", "forward"} and not (
+        projects and doc.kind == "project"
+    ):
         return False
     return not any(
         p.casefold() in {"09 архив", "архив", "archive", "trash", "корзина"}
@@ -741,6 +745,13 @@ def classify(
         assert source is not None
         return inherit(db, session, doc, state, vocabulary, source)
     material = text(doc)
+    for key, value, mention_reason in mentions.proposals(material):
+        if normalized(value) not in map(normalized, state.observed[key]):
+            suggest(db, session, doc, key, value, mention_reason)
+    if doc.kind == "project":
+        state.pending = False
+        state.save(db, session, doc.id)
+        return None
     body = normalized(matching_text(material))
     uncertain = bool(
         re.search(
@@ -835,9 +846,6 @@ def classify(
     ):
         if len(value) <= 80 and normalized(value) not in known:
             suggest(db, session, doc, "tags", value, "Новый тег в тексте")
-    for key, value, mention_reason in mentions.proposals(material):
-        if normalized(value) not in map(normalized, state.observed[key]):
-            suggest(db, session, doc, key, value, mention_reason)
     operation = apply(db, session, doc, state, target, reason, examples=examples)
     state.pending = False
     state.save(db, session, doc.id)
@@ -894,7 +902,7 @@ def process(session: TaskSession, ai: AI | None = None) -> None:
         refreshed = False
         for doc in sorted(snapshot.documents.values(), key=lambda d: d.kind == "task"):
             if (
-                not eligible(doc)
+                not eligible(doc, projects=True)
                 or doc.id in waiting
                 or waiting.intersection(doc.sources)
             ):
@@ -918,7 +926,7 @@ def process(session: TaskSession, ai: AI | None = None) -> None:
                     classify(db, session, doc, state, config.vocabulary)
                     if ai and not (
                         doc.private
-                        or doc.kind == "task"
+                        or doc.kind in {"task", "project"}
                         or any(state.blocked.values())
                         or any(state.observed.values())
                     ):

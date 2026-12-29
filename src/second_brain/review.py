@@ -91,7 +91,7 @@ def groups(db: Connection, session: TaskSession) -> Groups:
         if (
             doc
             and doc.private == private
-            and knowledge.eligible(doc)
+            and knowledge.eligible(doc, projects=prop in mentions.KINDS)
             and knowledge.content(doc) == digest
             and personal_rules.accessible(docs, private, examples)
         ):
@@ -526,7 +526,11 @@ def published(
     """A failed directory sync can still leave the intended bytes in the Vault."""
     db.rollback()
     doc = scan(db, session).documents.get(identifier)
-    if not doc or doc.private != review.key.private or not knowledge.eligible(doc):
+    if (
+        not doc
+        or doc.private != review.key.private
+        or not knowledge.eligible(doc, projects=review.key.field in mentions.KINDS)
+    ):
         return False
     try:
         knowledge.observe(db, session, doc)
@@ -605,7 +609,7 @@ def undo(db: Connection, session: TaskSession, review: Review) -> View:
         if (
             doc
             and doc.private == review.key.private
-            and knowledge.eligible(doc)
+            and knowledge.eligible(doc, projects=review.key.field in mentions.KINDS)
             and privacy_mode(db, *session[2:])[0] == review.mode
         ):
             try:

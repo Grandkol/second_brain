@@ -32,7 +32,7 @@ def controls(db: Connection, session: TaskSession) -> View:
         f"Граф знаний · {status}\n\nАвтоматическая запись добавляет однозначные связи и карточки только для новых и содержательно изменённых материалов. Старый архив остаётся без изменений. Например, подтверждённое упоминание технологии можно связать с её карточкой.\n\nЯвный выбор доступен в обоих режимах. Для отмены откройте /review → Связи → История."
     )
     if not mode.revision and graph_write.restored(db, session, scan(db, session)):
-        view.text += "\n\nНайдены связи без истории. До сверки запретов и отмен с резервной копией PostgreSQL фоновая запись приостановлена."
+        view.text += "\n\nНайдены связи или карточки без истории. До сверки запретов и отмен с резервной копией PostgreSQL фоновая запись приостановлена."
         view.button(db, session, "История сверена", "verified", **context(db, session))
     else:
         view.button(
@@ -251,6 +251,10 @@ def action(
         if not current or current.version != version or current.private != private:
             return View(STALE)
         docs.append(current)
+    if command == "cards" or "card_action" in payload:
+        from second_brain import graph_card_review
+
+        return graph_card_review.action(db, session, snapshot, payload, data)
     if command in ("toggle", "verified"):
         if (
             command == "toggle"
