@@ -233,6 +233,9 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS prompt uuid,
             ADD COLUMN IF NOT EXISTS known_part text,
             ADD COLUMN IF NOT EXISTS analyzing boolean NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS chat_choice uuid,
+            ADD COLUMN IF NOT EXISTS chat_dialogue uuid,
+            ADD COLUMN IF NOT EXISTS chat_private boolean,
             ADD COLUMN IF NOT EXISTS progress_id bigint,
             ADD COLUMN IF NOT EXISTS registered_at timestamptz,
             ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}',
@@ -263,7 +266,7 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
             """
             SELECT message_id FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND NOT answered
-              AND article_plan IS NULL
+              AND article_plan IS NULL AND chat_choice IS NULL
               AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id)
               AND (voice_retry IS NULL OR (batch IS NOT NULL AND plan IS NOT NULL))
               AND (voice_file IS NULL OR pending_text IS DISTINCT FROM '')

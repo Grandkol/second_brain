@@ -33,6 +33,7 @@ from aiogram.types import (
 from second_brain import (
     chat,
     chat_history,
+    chat_input,
     knowledge,
     knowledge_ai,
     knowledge_chat,
@@ -94,6 +95,7 @@ from second_brain.privacy import privacy_command
 from second_brain.recognition import Fast
 from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
+from second_brain.search import State
 from second_brain.search_chat import SearchChat
 from second_brain.search_index import refresh as refresh_search
 from second_brain.series import series_hint
@@ -560,6 +562,32 @@ def create_dispatcher(
             and await handle_context(bot, message.message_id, message.date, text)
         ):
             return
+        if database and not command and not prompted:
+            try:
+                if await chat_input.route(
+                    bot,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                    search,
+                    message.message_id,
+                    text,
+                    message.date,
+                    after_registration,
+                    reply_to=message.reply_to_message.message_id
+                    if message.reply_to_message
+                    else -1
+                    if message.external_reply
+                    else None,
+                ):
+                    return
+            except TelegramAPIError:
+                return
+            except psycopg.Error:
+                await registration_failed(bot)
         await deliver(
             bot,
             message.message_id,
@@ -812,6 +840,25 @@ def create_dispatcher(
                 ):
                     await finish()
                     return
+                if job.classify and await chat_input.route(
+                    bot,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                    search,
+                    message_id,
+                    transcript,
+                    job.created,
+                    reply_to=job.reply_to,
+                    voice=True,
+                ):
+                    await asyncio.to_thread(
+                        speech.clean, database, bot.id, owner_id, clock()
+                    )
+                    return
             except (TelegramAPIError, OSError):
                 await warn(
                     bot, database, MessageKey(bot.id, owner_id, message_id), clock()
@@ -832,6 +879,40 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if data in ("/ask", "/chats") or re.fullmatch("dialogue:[0-9a-f]{32}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            with suppress(TelegramAPIError, OSError):
+                if data == "/ask":
+                    await chat.prompt(bot, ai.session, clock())
+                elif data == "/chats":
+                    await chat.show_dialogues(bot, ai)
+                else:
+                    await chat.show_dialogues(
+                        bot, ai, message.message_id, UUID(data[9:])
+                    )
+            return
+        if choice := re.fullmatch(r"intent:(ask|find|note|task):([0-9a-f]{32})", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            selected = await asyncio.to_thread(
+                chat_input.choose, ai, message.message_id, choice[1], UUID(choice[2])
+            )
+            if selected:
+                original, text = selected
+                if choice[1] == "ask":
+                    await chat.ask(bot, ai, original, text, captured=UUID(choice[2]))
+                elif choice[1] == "find":
+                    await search.page(bot, ai.session, State(False, text))
+                else:
+                    await deliver(bot, original, None)
+            return
         if data.startswith("chat:"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1937,6 +2018,7 @@ async def run_bot(
                                 "qc:accept:",
                                 "voice:",
                                 "chat:",
+                                "intent:",
                             )
                         )
                     ):

@@ -1,5 +1,6 @@
 """One durable question per Telegram delivery, separate from Vault captures."""
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
@@ -7,6 +8,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
+from second_brain import dialogues
 from second_brain.ai import AI
 from second_brain.ai_provider import Object
 from second_brain.privacy import privacy_mode
@@ -33,6 +35,7 @@ def initialize(db: Connection) -> None:
             message_id bigint NOT NULL, action text NOT NULL, expires timestamptz NOT NULL
         )
     """)
+    dialogues.initialize(db)
 
 
 @dataclass(frozen=True)
@@ -65,11 +68,33 @@ def register(
     private: bool,
     kind: str,
     prompt: int | None = None,
+    captured: bool | UUID = False,
+    reply_to: int | None = None,
 ) -> Turn | None:
     with psycopg.connect(ai.session.database) as db:
         state = ai.lock(db)
         owner = ai.owner[:2]
         mode, once = privacy_mode(db, *owner)
+        progress = None
+        original = None
+        if captured:
+            row = db.execute(
+                """UPDATE telegram_captures SET answered=true, pending_text=NULL,chat_choice=NULL
+                    WHERE bot_id=%s AND chat_id=%s AND message_id=%s AND voice_mode=%s
+                    AND (pending_text='' OR chat_choice=%s) AND NOT answered
+                    RETURNING coalesce(chat_private,private),progress_id,chat_dialogue""",
+                (
+                    *owner,
+                    message_id,
+                    mode,
+                    captured if isinstance(captured, UUID) else None,
+                ),
+            ).fetchone()
+            if not row:
+                return None
+            private = private or bool(row[0])
+            progress, original = row[1:]
+            once = False
         if prompt is not None:
             row = db.execute(
                 """DELETE FROM chat_prompts WHERE bot_id=%s AND owner_id=%s AND message_id=%s AND expires>%s RETURNING private""",
@@ -78,29 +103,95 @@ def register(
             if not row:
                 return None
             private = private or bool(row[0])
+        parent = None
+        if (
+            not mode
+            and not prompt
+            and reply_to is None
+            and re.match(
+                r"(?i)^(?:а |подробнее\b|почему[?!.]*$|объясни подробнее)", question
+            )
+        ):
+            previous = db.execute(
+                """SELECT t.message_id,t.private OR t.content->'refs' @> '[{"private":true}]'
+                FROM chat_turns t JOIN capture_privacy p USING(bot_id,owner_id)
+                WHERE t.bot_id=%s AND t.owner_id=%s AND NOT t.mode AND t.message_id<%s
+                AND t.message_id>p.last_command AND NOT EXISTS (
+                    SELECT FROM chat_receipts r WHERE r.bot_id=t.bot_id AND r.owner_id=t.owner_id
+                    AND r.turn_id IS NULL AND r.message_id BETWEEN t.message_id AND %s)
+                ORDER BY t.message_id DESC LIMIT 1""",
+                (*owner, message_id, message_id),
+            ).fetchone()
+            if previous and previous[1]:
+                reply_to = previous[0]
+        if reply_to is not None:
+            target = db.execute(
+                "SELECT turn_id FROM chat_receipts WHERE bot_id=%s AND owner_id=%s AND message_id=%s",
+                (*owner, reply_to),
+            ).fetchone()
+            if target:
+                if not target[0] or not (parent := load(db, ai, target[0])):
+                    return None
+                private = (
+                    private
+                    or parent.private
+                    or parent.status != "done"
+                    or any(ref["private"] for ref in parent.content.get("refs", []))
+                )
+            else:
+                private = True
         private = mode or once or private
-        previous = db.execute(
-            """SELECT conversation FROM chat_turns WHERE bot_id=%s AND owner_id=%s
-               AND private=%s ORDER BY message_id DESC LIMIT 1""",
-            (*owner, private),
-        ).fetchone()
+        if db.execute(
+            "SELECT 1 FROM chat_receipts WHERE bot_id=%s AND owner_id=%s AND message_id=%s",
+            (*owner, message_id),
+        ).fetchone():
+            return None
+        conversation = dialogues.current(db, ai, private)
+        content: Object = {
+            "revision": state.revision,
+            "test": ai.owner[2],
+            "kind": kind,
+        }
+        if parent and parent.private == private:
+            content["parent"] = str(parent.id)
+            if conversation != parent.conversation:
+                conversation = dialogues.activate(db, ai, private, parent.conversation)
+                content["switched"] = True
+        elif original and not reply_to and not prompt:
+            if not db.execute(
+                "SELECT id FROM chat_dialogues WHERE id=%s AND bot_id=%s AND owner_id=%s AND private=%s",
+                (original, *owner, private),
+            ).fetchone():
+                return None
+            conversation = original
+        if not conversation:
+            conversation = dialogues.activate(db, ai, private)
         identifier = uuid4()
         if not db.execute(
-            """INSERT INTO chat_turns(bot_id,owner_id,message_id,id,conversation,created,question,private,mode,content)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+            """INSERT INTO chat_turns(bot_id,owner_id,message_id,id,conversation,created,question,private,mode,progress,content)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
             (
                 *owner,
                 message_id,
                 identifier,
-                previous[0] if previous else uuid4(),
+                conversation,
                 ai.clock(),
                 question,
                 private,
                 mode,
-                Jsonb({"revision": state.revision, "test": ai.owner[2], "kind": kind}),
+                progress,
+                Jsonb(content),
             ),
         ).rowcount:
             return None
+        db.execute(
+            "INSERT INTO chat_receipts VALUES (%s,%s,%s,%s)",
+            (*owner, message_id, identifier),
+        )
+        db.execute(
+            "UPDATE chat_dialogues SET title=coalesce(title,%s),updated=%s,revision=revision+1 WHERE id=%s",
+            (" ".join(question.split())[:55], ai.clock(), conversation),
+        )
         if once:
             db.execute(
                 "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s",
@@ -120,6 +211,9 @@ def stage(ai: AI, turn: Turn, content: Object) -> Turn | None:
 
 
 def finish(ai: AI, turn: Turn, progress: int, content: Object) -> Turn | None:
+    for key in ("parent", "switched"):
+        if key in turn.content:
+            content[key] = turn.content[key]
     with psycopg.connect(ai.session.database) as db:
         if db.execute(
             """UPDATE chat_turns SET progress=%s, content=%s, status=%s
@@ -152,18 +246,7 @@ def recover(ai: AI) -> None:
         )
         db.execute("DELETE FROM chat_buttons WHERE expires<=%s", (ai.clock(),))
         db.execute("DELETE FROM chat_prompts WHERE expires<=%s", (ai.clock(),))
-
-
-def latest(ai: AI) -> Turn | None:
-    with psycopg.connect(ai.session.database) as db:
-        owner = ai.owner[:2]
-        mode, _ = privacy_mode(db, *owner)
-        row = db.execute(
-            """SELECT id FROM chat_turns WHERE bot_id=%s AND owner_id=%s AND private=%s
-                          ORDER BY message_id DESC LIMIT 1""",
-            (*owner, mode),
-        ).fetchone()
-        return load(db, ai, row[0]) if row else None
+        db.execute("DELETE FROM chat_controls WHERE expires<=%s", (ai.clock(),))
 
 
 def invalidate(db: Connection, identifier: UUID) -> None:
@@ -195,3 +278,36 @@ def invalidate_changed(
     ) DELETE FROM chat_buttons WHERE turn_id IN (SELECT id FROM invalid)""",
         (*owner, Jsonb(versions)),
     )
+
+
+def remember(db: Connection, ai: AI, turn: Turn, message_id: int) -> None:
+    db.execute(
+        """INSERT INTO chat_receipts SELECT bot_id,owner_id,%s,id FROM chat_turns
+        WHERE id=%s AND bot_id=%s AND owner_id=%s ON CONFLICT DO NOTHING""",
+        (message_id, turn.id, *ai.owner[:2]),
+    )
+
+
+def adjacent(db: Connection, turn: Turn) -> list[tuple[str, int]]:
+    row = db.execute(
+        """SELECT max(message_id) FILTER(WHERE message_id<%s),min(message_id) FILTER(WHERE message_id>%s)
+        FROM chat_turns WHERE conversation=%s""",
+        (turn.message_id, turn.message_id, turn.conversation),
+    ).fetchone()
+    assert row
+    return [
+        (label, number)
+        for label, number in zip(("Предыдущая реплика", "Следующая реплика"), row)
+        if number
+    ]
+
+
+def neighbor(ai: AI, turn: Turn, message_id: int) -> Turn | None:
+    with psycopg.connect(ai.session.database) as db:
+        if privacy_mode(db, *ai.owner[:2])[0] != turn.private:
+            return None
+        row = db.execute(
+            "SELECT id FROM chat_turns WHERE conversation=%s AND message_id=%s",
+            (turn.conversation, message_id),
+        ).fetchone()
+        return load(db, ai, row[0]) if row else None

@@ -19,7 +19,7 @@ from aiogram.types import (
 from aiogram.utils.formatting import Text, TextLink, as_list
 
 from second_brain import chat_history as history
-from second_brain import chat_model, chat_sources
+from second_brain import chat_model, chat_sources, dialogues
 from second_brain.ai import AI, dollars
 from second_brain.ai_provider import Object
 from second_brain.chat_history import Turn
@@ -53,7 +53,8 @@ def resolve(db: Connection, ai: AI, turn: Turn) -> dict[UUID, Document] | None:
         or not ai.current_locked(db, state, turn.id)
     ):
         return None
-    if privacy_mode(db, *ai.owner[:2])[0] != turn.mode:
+    mode = privacy_mode(db, *ai.owner[:2])[0]
+    if mode != turn.mode and not (mode and turn.private and turn.status == "done"):
         return None
     docs = chat_sources.current(db, ai, turn.content)
     if docs is None:
@@ -99,6 +100,19 @@ def render(
             )
         if reopen:
             lines.append(Text("Вопрос · ", fit(turn.question, 350)))
+            if neighbors := history.adjacent(db, turn):
+                rows.append(
+                    [
+                        button(db, ai, turn, turn.progress, label, f"turn:{number}")
+                        for label, number in neighbors
+                    ]
+                )
+        elif content.get("switched"):
+            dialogue = db.execute(
+                "SELECT title FROM chat_dialogues WHERE id=%s", (turn.conversation,)
+            ).fetchone()
+            if dialogue:
+                lines.append(Text("Продолжаем диалог · ", dialogue[0]))
         decision = bool(chat_sources.DECISION.search(turn.question))
         if not start and (answer := content.get("answer")):
             label = "Совет AI" if content["intent"] == "advice" else "Объяснение AI"
@@ -158,6 +172,7 @@ def bind(ai: AI, turn: Turn, message_id: int, token: UUID) -> Turn | None:
             "INSERT INTO chat_buttons VALUES (%s,%s,%s,'cancel',%s)",
             (token, turn.id, message_id, ai.clock() + timedelta(minutes=15)),
         )
+        history.remember(db, ai, turn, message_id)
         return history.load(db, ai, turn.id)
 
 
@@ -170,10 +185,20 @@ async def ask(
     *,
     private: bool = False,
     prompt_id: int | None = None,
+    captured: bool | UUID = False,
+    reply_to: int | None = None,
 ) -> None:
     kind, question = chat_model.model_kind(question)
     turn = await asyncio.to_thread(
-        history.register, ai, message_id, question, private, kind, prompt_id
+        history.register,
+        ai,
+        message_id,
+        question,
+        private,
+        kind,
+        prompt_id,
+        captured,
+        reply_to,
     )
     if not turn:
         return
@@ -182,18 +207,23 @@ async def ask(
     owner = ai.session.owner_id
     token = uuid4()
     cancel = InlineKeyboardButton(text="Отмена", callback_data=f"chat:{token.hex}")
-    sent = await bot.send_message(
-        owner,
-        "🔒 Думаю…" if turn.private else "Думаю…",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[cancel]]),
-    )
-    turn = await asyncio.to_thread(bind, ai, turn, sent.message_id, token)
+    status = "🔒 Думаю…" if turn.private else "Думаю…"
+    markup = InlineKeyboardMarkup(inline_keyboard=[[cancel]])
+    progress = turn.progress
+    if progress:
+        await bot.edit_message_text(
+            status, chat_id=owner, message_id=progress, reply_markup=markup
+        )
+    else:
+        sent = await bot.send_message(owner, status, reply_markup=markup)
+        progress = sent.message_id
+    turn = await asyncio.to_thread(bind, ai, turn, progress, token)
     if not turn:
         return
     content = await asyncio.to_thread(chat_sources.select, ai, turn)
     turn = await asyncio.to_thread(history.stage, ai, turn, content)
     if turn:
-        await complete(bot, ai, turn, sent.message_id, content)
+        await complete(bot, ai, turn, progress, content)
 
 
 async def complete(
@@ -230,14 +260,17 @@ async def edit(bot: Bot, ai: AI, turn: Turn, message_id: int, start: int = 0) ->
     )
 
 
-def rebind(ai: AI, markup: InlineKeyboardMarkup, message_id: int) -> None:
+def rebind(
+    ai: AI, turn: Turn, markup: InlineKeyboardMarkup | None, message_id: int
+) -> None:
     tokens = [
         UUID(b.callback_data[5:])
-        for row in markup.inline_keyboard
+        for row in (markup.inline_keyboard if markup else [])
         for b in row
         if b.callback_data and b.callback_data.startswith("chat:")
     ]
     with psycopg.connect(ai.session.database) as db:
+        history.remember(db, ai, turn, message_id)
         db.execute(
             "UPDATE chat_buttons SET message_id=%s WHERE token=ANY(%s::uuid[])",
             (message_id, tokens),
@@ -255,10 +288,10 @@ async def reopen(bot: Bot, ai: AI, turn: Turn) -> None:
         reply_markup=markup,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
-    if markup:
-        await asyncio.to_thread(rebind, ai, markup, sent.message_id)
+    await asyncio.to_thread(rebind, ai, turn, markup, sent.message_id)
 
 
+CORRECTION = "Проверьте расшифровку и ответьте полным текстом вопроса."
 PROMPT = "Пришлите вопрос в ответ на это сообщение. Обычный вопрос при включённом чате может быть передан в OpenAI."
 
 
@@ -285,6 +318,39 @@ async def prompt(
     await asyncio.to_thread(remember)
 
 
+async def show_dialogues(
+    bot: Bot,
+    ai: AI,
+    message_id: int | None = None,
+    token: UUID | None = None,
+    *,
+    title: str = "",
+) -> None:
+    selected = (
+        await asyncio.to_thread(dialogues.choose, ai, message_id, token, title)
+        if message_id
+        else 0
+    )
+    panel = (
+        await asyncio.to_thread(dialogues.listing, ai, selected)
+        if isinstance(selected, int)
+        else selected
+    )
+
+    def load() -> Turn | None:
+        assert panel.turn
+        with psycopg.connect(ai.session.database) as db:
+            return history.load(db, ai, panel.turn)
+
+    turn = await asyncio.to_thread(load) if panel.turn else None
+    if turn and isinstance(selected, int):
+        response, _ = await asyncio.to_thread(render, ai, turn, reopen=True)
+        panel.text += "\n\n" + fit(response.render()[0], 1000)
+    await panel.send(bot, ai)
+    if turn and not isinstance(selected, int):
+        await reopen(bot, ai, turn)
+
+
 async def message(
     bot: Bot, ai: AI, message: Message, after_registration: Callable[[], None] | None
 ) -> bool:
@@ -301,7 +367,7 @@ async def message(
         and reply
         and reply.from_user
         and reply.from_user.id == bot.id
-        and reply.text == PROMPT
+        and (reply.text == PROMPT or (reply.text or "").startswith(CORRECTION))
     ):
         await ask(
             bot,
@@ -312,15 +378,23 @@ async def message(
             prompt_id=reply.message_id,
         )
         return True
+    if text == "/new":
+        notice = await asyncio.to_thread(dialogues.start, ai, message.message_id)
+        if notice:
+            await bot.send_message(ai.session.owner_id, notice)
+        return True
     if text == "/chats":
-        turn = await asyncio.to_thread(history.latest, ai)
-        if turn:
-            await reopen(bot, ai, turn)
-        else:
-            await bot.send_message(
-                ai.session.owner_id,
-                "В этом режиме ещё нет диалога. Задайте вопрос через /ask.",
-            )
+        await show_dialogues(bot, ai)
+        return True
+    if (
+        reply
+        and reply.from_user
+        and reply.from_user.id == bot.id
+        and reply.text == dialogues.RENAME
+        and text
+        and not text.startswith("/")
+    ):
+        await show_dialogues(bot, ai, reply.message_id, title=text)
         return True
     if found := re.fullmatch(r"/ask\s+(.+)", (message.text or "").strip(), re.DOTALL):
         await ask(
@@ -329,7 +403,8 @@ async def message(
             message.message_id,
             found[1],
             after_registration,
-            private=bool(message.reply_to_message or message.external_reply),
+            private=bool(message.external_reply),
+            reply_to=reply.message_id if reply else None,
         )
         return True
     return False
@@ -412,6 +487,11 @@ async def choose(bot: Bot, ai: AI, message_id: int, data: str) -> None:
                 await edit(bot, ai, turn, message_id)
                 return
             kind, index = command.split(":")
+            if kind == "turn":
+                other = await asyncio.to_thread(history.neighbor, ai, turn, int(index))
+                if other:
+                    await reopen(bot, ai, other)
+                return
             if kind == "more":
                 await edit(bot, ai, turn, message_id, int(index))
                 return

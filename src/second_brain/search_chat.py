@@ -579,6 +579,13 @@ class SearchChat:
         reply = message.reply_to_message
         if (
             reply
+            and query.startswith("/")
+            and (active := self.actions.get(reply.message_id))
+            and active.expires > self.clock()
+        ):
+            reply = None
+        if (
+            reply
             and reply.from_user
             and reply.from_user.id == bot.id
             and reply.text == TIME
