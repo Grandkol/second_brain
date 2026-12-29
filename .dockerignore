@@ -44,6 +44,7 @@ src/second_brain/vault/*/**
 
 # Databases, dumps and backups
 **/.second-brain-chat
+**/.second-brain-merges
 **/pgdata
 **/dump
 **/dumps

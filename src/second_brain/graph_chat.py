@@ -166,7 +166,13 @@ def card(
             markup := card_buttons(session.database, *session[2:], task)
         ):
             rows.extend(markup.inline_keyboard)
-        return task.card(source_url=source.url if source else "")
+        return task.card(
+            source_url=notes.task_source_url(session, task)
+            if source and "sb_original_source" in task.properties
+            else source.url
+            if source
+            else ""
+        )
     if doc.fields.get("source") == "telegram":
         rows.append([notes.button("🔔 Напомнить", "remind", doc.id)])
         if doc.kind == "note":

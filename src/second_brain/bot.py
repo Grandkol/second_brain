@@ -1026,6 +1026,7 @@ def create_dispatcher(
                     TaskSession(database, vault, bot.id, owner_id),
                     message.message_id,
                     data,
+                    clock().astimezone(ZoneInfo(zone)),
                 )
             return
         if data == "search" or data.startswith("search:"):
