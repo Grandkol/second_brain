@@ -66,14 +66,16 @@ class Plan:
 
 # Merges must protect incoming embeds too, although embeds are not graph edges.
 REFERENCE = re.compile(
-    r"(?<![\\!])!?(?:\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]|\[[^\]\n]*\]\(<?([^#>\n)]+)(?:#[^>\n)]*)?>?\))"
+    r"(?<![\\!])!?(?:\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]"
+    r"|\[[^\]\n]*\]\([ \t]*<?((?:[^()#>\n]|\([^()\n]*\))+?)"
+    r"(?:#[^>\n)]*)?>?(?:[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\))"
 )
 
 
 def incoming_address(match: re.Match[str], path: Path) -> str:
     if match[1]:
         return graph.canonical(match[1]).removesuffix(".md")
-    raw = unquote(match[2])
+    raw = unquote(re.sub(r"\\([()])", r"\1", match[2]))
     if re.match(r"[a-zA-Z]+:|//", raw):
         return ""
     target = os.path.normpath(path.parent / raw) if not raw.startswith("/") else raw[1:]

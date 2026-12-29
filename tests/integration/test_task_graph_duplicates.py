@@ -571,7 +571,10 @@ def test_forgotten_origin_survives_nested_merges(tmp_path: Path) -> None:
     assert "PostgreSQL" not in str(wire.bodies)
 
 
-def test_merge_keeps_article_authorship(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "extra", ["", "\n\n```sql\nSELECT 1"], ids=["plain", "open_fence"]
+)
+def test_merge_keeps_article_authorship(tmp_path: Path, extra: str) -> None:
     from tests.integration.test_task_chat import ChatWire
 
     vault = tmp_path / "server"
@@ -583,7 +586,7 @@ def test_merge_keeps_article_authorship(tmp_path: Path) -> None:
             vault / f"{name}.md",
             body
             + "\n\n## Мой комментарий\n\n"
-            + ("Отзыв" if name == "А" else "Рекомендация"),
+            + ("Отзыв" + extra if name == "А" else "Рекомендация"),
             f"type: article\nurl: https://example.org/shared\nsource_length: {len(body)}\n",
         )
     wire = ChatWire()
@@ -625,7 +628,8 @@ def test_merge_redirects_embeds_and_markdown_paths(tmp_path: Path) -> None:
     vault = tmp_path / "server"
     _, _, c = notes(vault)
     incoming = record(
-        vault / "Папка/Обзор.md", "[пример](../Б.md#Детали) ![[Б#Схема]] `![[Б]]`"
+        vault / "Папка/Обзор.md",
+        '[пример](../Б.md#Детали "Название") ![[Б#Схема]] `![[Б]]`',
     )
     before = incoming.read_bytes()
     app = Scenario(vault)
@@ -634,7 +638,7 @@ def test_merge_redirects_embeds_and_markdown_paths(tmp_path: Path) -> None:
     result = press(app, plan, "Подтвердить объединение")
     assert "Объединено" in result.text
     assert incoming.read_text().endswith(
-        "[пример](../А.md#Детали) ![[А#Схема]] `![[Б]]`"
+        '[пример](../А.md#Детали "Название") ![[А#Схема]] `![[Б]]`'
     )
     assert "[[А|опыт]]" in c.read_text()
     extra = record(vault / "Ещё.md", "[другое](А.md)")
@@ -684,3 +688,18 @@ def test_identity_conflicts_have_separate_paths(tmp_path: Path) -> None:
     assert "Другой.md" in duplicates(app).text
     b.unlink()
     assert "Конфликт UUID" not in duplicates(app).text
+
+
+def test_merge_redirects_markdown_parentheses_and_title(tmp_path: Path) -> None:
+    vault = tmp_path / "server"
+    record(vault / "А.md", "Рецензия https://example.org/shared")
+    record(vault / "Б (2).md", "Вопрос https://example.org/shared")
+    raw = '[пример](Б%20(2).md) [ещё](Б%20(2).md "описание")'
+    incoming = record(vault / "Обзор.md", raw)
+    before = incoming.read_bytes()
+    app = Scenario(vault)
+    result = press(app, preview(app), "Подтвердить объединение")
+    assert "Объединено" in result.text
+    assert incoming.read_text().endswith('[пример](А.md) [ещё](А.md "описание")')
+    assert "восстановлены" in press(app, result, "Отменить").text
+    assert incoming.read_bytes() == before

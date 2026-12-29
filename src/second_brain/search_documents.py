@@ -156,7 +156,40 @@ def prose_lines(body: str) -> Iterator[tuple[int, str]]:
             yield line.start(), text
 
 
+MERGED_SOURCE = re.compile(
+    r"^## Объединение[ \t]*\n(?:\n[^\n]*\n\n[^\n]* · ([0-9a-f-]{36}) · [^\n]*\n\n)?",
+    re.MULTILINE,
+)
+
+
 def sections(doc: Document) -> Iterator[tuple[int, int, str, str]]:
+    originals = doc.fields.get("sb_merged")
+    if doc.kind not in {"article", "bookmark", "forward"} or not isinstance(
+        originals, list
+    ):
+        yield from source_sections(doc)
+        return
+    # A missing closing code fence in a comment must not hide a new source.
+    # Parse every source separately, using its own captured length or summary.
+    headers = {
+        str(item.get("id")): item for item in originals if isinstance(item, dict)
+    }
+    fields = doc.fields
+    start = 0
+    for marker in MERGED_SOURCE.finditer(doc.body):
+        piece = replace(doc, fields=fields, body=doc.body[start : marker.start()])
+        yield from source_sections(piece, start)
+        yield marker.start(), marker.end(), "Объединение", "provenance"
+        fields = headers.get(marker[1], {"type": "article"})
+        start = marker.end()
+    yield from source_sections(
+        replace(doc, fields=fields, body=doc.body[start:]), start
+    )
+
+
+def source_sections(
+    doc: Document, base: int = 0
+) -> Iterator[tuple[int, int, str, str]]:
     headings: dict[int, str] = {}
     start = 0
     field = {"article": "author", "forward": "author", "summary": "summary"}.get(
@@ -171,41 +204,17 @@ def sections(doc: Document) -> Iterator[tuple[int, int, str, str]]:
             boundary = doc.body.rindex(marker) + len(marker)
         elif isinstance(length := doc.fields.get("source_length"), int):
             boundary = length
-    originals = doc.fields.get("sb_merged")
     for offset, text in prose_lines(doc.body):
         if heading := re.match(r"^(#{1,6})[ \t]+(.+)", text):
             if offset > start:
-                yield start, offset, " › ".join(headings.values()), field
+                yield base + start, base + offset, " › ".join(headings.values()), field
             start = offset
             level = len(heading[1])
             headings = {n: s for n, s in headings.items() if n < level}
             headings[level] = heading[2].strip()
-            if (
-                headings[level] == "Объединение"
-                and isinstance(originals, list)
-                and doc.kind in {"article", "bookmark", "forward"}
-            ):
-                # A secondary article can itself contain a heading that looks
-                # like an owner comment. Trust only its own source boundary.
-                field = "author"
-                boundary = len(doc.body)
-                source = re.compile(
-                    r"## Объединение\n\n[^\n]*\n\n[^\n]* · ([0-9a-f-]{36}) · [^\n]*\n\n"
-                ).match(doc.body, start)
-                if source:
-                    for original in originals:
-                        if (
-                            isinstance(original, dict)
-                            and original.get("id") == source[1]
-                        ):
-                            if isinstance(size := original.get("source_length"), int):
-                                boundary = source.end() + size
-                            elif original.get("type") == "bookmark":
-                                boundary = source.end()
-                            break
             if headings[level] == "Мой комментарий" and start >= boundary:
                 field = "comment"
-    yield start, len(doc.body), " › ".join(headings.values()), field
+    yield base + start, base + len(doc.body), " › ".join(headings.values()), field
 
 
 EXCLUDED = {
