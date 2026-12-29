@@ -190,6 +190,21 @@ def select(
             origins=[str(parent.id)], history_private=turn.private, topic=topic(parent)
         )
         key = parent.content.get("subject", key)
+        if (
+            parent.content.get("intent") in ("explanation", "advice")
+            and not parent.content.get("pages")
+            and not any(r["private"] for r in parent.content["refs"])
+            and (FOLLOW.match(turn.question) or turn.content.get("parent"))
+            and not confirm
+        ):
+            anchor = prior.get(parent.content.get("context", ""), parent)
+            content["context"] = str(anchor.id)
+            if anchor.id != parent.id:
+                content["origins"].append(str(anchor.id))
+            if re.fullmatch(r"(?i)(?:а )?(?:почему|подробнее)[!?.]*", turn.question):
+                content["intent"] = "explanation"
+            if content["intent"] == "explanation":
+                content["refs"] = parent.content["refs"][:5]
         if content["intent"] == "facts":
             content["refs"] = parent.content["refs"][:5]
             content["intent"] = "continuation"

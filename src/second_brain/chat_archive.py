@@ -15,7 +15,7 @@ from second_brain import (
     knowledge,
 )
 from second_brain.ai import AI
-from second_brain.chat_history import Turn
+from second_brain.chat_history import Turn, accessible
 from second_brain.privacy import privacy_mode
 from second_brain.search_documents import Document, scan
 from second_brain.task_versions import Connection
@@ -39,16 +39,12 @@ def visible(
         turn = Turn(*row)
         content = turn.content
         if (
-            not chat_memory.valid(db, ai, content)
+            not chat_memory.valid(db, ai, content, allowed)
             or chat_sources.SECRET.search(text(turn))
             or not chat_sources.valid(docs, waiting, content)
         ):
             continue
-        if content.get("epoch") and (
-            content["epoch"] != [state.access_epoch, state.chat_epoch]
-            or not state.chat
-            or not ai.current_locked(db, state, turn.id)
-        ):
+        if not accessible(db, ai, state, turn):
             continue
         if all(key in allowed for key in content.get("origins", [])):
             allowed[str(turn.id)] = turn
@@ -109,13 +105,15 @@ def search(ai: AI, query: str) -> tuple[list[Turn], bool, bool]:
     with psycopg.connect(ai.session.database) as db:
         ai.lock(db)
         private = privacy_mode(db, *ai.owner[:2])[0]
-        turns = list(visible(db, ai, private, scan(db, ai.session).documents).values())
+        turns = list(
+            visible(db, ai, private, scan(db, ai.session, chat=True).documents).values()
+        )
     ranked, partial = scores(ai, turns, query)
     with psycopg.connect(ai.session.database) as db:
         ai.lock(db)
         if privacy_mode(db, *ai.owner[:2])[0] != private:
             return [], private, True
-        fresh = visible(db, ai, private, scan(db, ai.session).documents)
+        fresh = visible(db, ai, private, scan(db, ai.session, chat=True).documents)
         groups: dict[UUID, list[Turn]] = {}
         for turn in sorted(
             turns, key=lambda t: (ranked.get(t.id, 0), t.message_id), reverse=True
@@ -129,7 +127,7 @@ def open_turn(ai: AI, key: str) -> Turn | None:
     with psycopg.connect(ai.session.database) as db:
         ai.lock(db)
         mode = privacy_mode(db, *ai.owner[:2])[0]
-        return visible(db, ai, mode, scan(db, ai.session).documents).get(key)
+        return visible(db, ai, mode, scan(db, ai.session, chat=True).documents).get(key)
 
 
 def resume(db: Connection, ai: AI, turn: Turn) -> None:

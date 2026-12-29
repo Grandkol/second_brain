@@ -431,3 +431,27 @@ def test_synchronized_revocation_survives_reopen_without_history_read(
     app.restart()
     app.click(original, "Опыт")
     assert quote not in app.messages[-1].text
+
+
+def test_unsynchronized_task_and_descendants_stay_local(tmp_path: Path) -> None:
+    wire = ChatWire()
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    app.message("/task Проверить аквариум", 2)
+    identifier = app.read()["id"]
+    task = next(tmp_path.rglob("*.md"))
+    task.write_text(task.read_text() + " НЕСВЕРЕННАЯВЕРСИЯ.")
+    record(
+        tmp_path / "Источник.md", "Аквариум ЗАВИСИМОСТЬ.", f"source_id: {identifier}\n"
+    )
+    record(tmp_path / "Открыто.md", "Аквариум ОБЩЕЕ.")
+    from second_brain.search_index import refresh
+    from second_brain.task_versions import TaskSession
+    from tests.integration.scenario import DB
+
+    refresh(TaskSession(DB, tmp_path, app.bot.id, OWNER))
+    result = app.message("Посоветуй аквариум", 4)
+    assert "ОБЩЕЕ" in str(wire.payload())
+    assert "НЕСВЕРЕННАЯВЕРСИЯ" not in str(wire.payload())
+    assert "ЗАВИСИМОСТЬ" not in str(wire.payload())
+    assert "🔒" in result.text

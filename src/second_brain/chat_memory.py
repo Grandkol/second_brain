@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Mapping
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -74,7 +75,7 @@ def record(
     if not fact.get("observed"):
         replace(db, ai, private, fact["slot"])
     db.execute(
-        """UPDATE chat_turns SET status='done', content=%s WHERE id=%s""",
+        """UPDATE chat_turns SET status='done', content=content||%s WHERE id=%s""",
         (
             Jsonb({"intent": "memory", "trait": fact, "refs": [], "partial": False}),
             identifier,
@@ -95,15 +96,28 @@ def replace(db: Connection, ai: AI, private: bool, slot: str) -> None:
     )
 
 
-def entries(db: Connection, ai: AI, mode: bool) -> dict[UUID, Object]:
+def entries(
+    db: Connection, ai: AI, mode: bool, history: Mapping[str, object] | None = None
+) -> dict[UUID, Object]:
     found: dict[UUID, Object] = {}
     observations: dict[str, list[str]] = {}
-    for identifier, created, trait in db.execute(
-        """SELECT id,created,content->'trait' FROM chat_turns
+    for identifier, created, trait, parent in db.execute(
+        """SELECT id,created,content->'trait',content->>'parent' FROM chat_turns
             WHERE bot_id=%s AND owner_id=%s AND private=%s AND status='done' AND NOT excluded AND content?'trait'
             ORDER BY message_id""",
         (*ai.owner[:2], mode),
     ):
+        if parent:
+            if history is None:
+                from second_brain import chat_archive
+                from second_brain.search_documents import scan
+
+                docs = chat_policy.documents(
+                    db, ai, scan(db, ai.session, chat=True).documents
+                )
+                history = chat_archive.visible(db, ai, mode, docs)
+            if parent not in history:
+                continue
         trait["date"] = created.astimezone(ZoneInfo(ai.zone)).strftime("%d.%m.%Y")
         if trait.get("observed"):
             prior = observations.setdefault(trait["slot"], [])
@@ -322,7 +336,9 @@ def outbound(db: Connection, ai: AI, content: Object) -> list[str]:
     ]
 
 
-def valid(db: Connection, ai: AI, content: Object) -> bool:
+def valid(
+    db: Connection, ai: AI, content: Object, history: Mapping[str, object] | None = None
+) -> bool:
     if not content.get("preferences"):
         return True
     if not db.execute(
@@ -330,10 +346,11 @@ def valid(db: Connection, ai: AI, content: Object) -> bool:
         (UUID(content["memory_dialog"]), content["memory_revision"]),
     ).fetchone():
         return False
-    facts = entries(db, ai, content["memory_mode"])
-    return all(UUID(key) in facts for key in content["preferences"]) and len(
-        outbound(db, ai, content)
-    ) == len(content["shared"])
+    facts = entries(db, ai, content["memory_mode"], history)
+    opened = grants(db, ai)
+    return all(UUID(key) in facts for key in content["preferences"]) and all(
+        facts[UUID(key)]["category"] in opened for key in content["shared"]
+    )
 
 
 def revoke(db: Connection, ai: AI, ids: list[str]) -> None:

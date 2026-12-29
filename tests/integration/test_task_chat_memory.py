@@ -241,7 +241,7 @@ def test_temporary_voice_and_replies_never_reach_a_snapshot_or_replay(
         app.restart()
         speak(app, 4)
     app.message("/temporary", 6)
-    app.message("Объясни Можжевельник", 7)
+    app.message("/ask\nОбъясни Можжевельник", 7)
     app.now += timedelta(minutes=30)
     assert "Можжевельник" not in app.message("/chats", 8).text
     app.message("/private_on", 9)
@@ -373,3 +373,104 @@ def test_manual_history_can_page_through_a_forgotten_conversation(
         preview = app.messages[-1]
     assert "Старейшая реплика" in preview.text
     assert "Не используется" in app.message("/chats", 14).text
+
+
+def test_credential_markers_are_filtered_before_history_and_memory(
+    tmp_path: Path,
+) -> None:
+    from tests.integration.test_task_chat import ChatWire
+
+    wire = ChatWire()
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    response = app.message("Объясни token=DEMO_VALUE", 2)
+    preference = app.message("Запомни технологии access_token=DEMO_VALUE", 3)
+    app.restart()
+    assert not wire.bodies
+    assert "секрет" in response.text and "секрет" in preference.text
+    assert (
+        "DEMO_VALUE"
+        not in app.message("/memory", 4).text + app.message("/chats", 5).text
+    )
+
+
+def test_temporary_followups_recheck_every_ancestor(tmp_path: Path) -> None:
+    from tests.integration.test_task_chat import ChatWire
+    from tests.integration.test_task_search import answer, record
+
+    wire = ChatWire()
+    record(tmp_path / "Условия.md", "Розмарин растёт у окна.")
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    app.message("/temporary", 2)
+    first = app.message("Посоветуй розмарин", 3)
+    app.message("Объясни подробнее", 4)
+    assert "розмарин" in str(wire.payload())
+    (tmp_path / ".private").touch()
+    app.message("Объясни подробнее", 5)
+    app.feed(answer(app, first, "Объясни уход", 6))
+    assert len(wire.bodies) == 2
+
+
+def test_quoted_orders_do_not_change_memory(tmp_path: Path) -> None:
+    from tests.test_capture import incoming
+
+    app = Scenario(tmp_path)
+    app.message("Я предпочитаю Linux", 1)
+    for i, quote in enumerate(("Забудь этот разговор", "Я предпочитаю Mac"), 2):
+        app.feed(
+            incoming(
+                text=quote,
+                message_id=i,
+                entities=[{"type": "blockquote", "offset": 0, "length": len(quote)}],
+            )
+        )
+    assert "Linux" in app.message("/memory", 4).text
+    assert "Не используется" not in app.message("/chats", 5).text
+
+
+def test_restoring_a_database_without_any_chat_history_requires_journal_match(
+    tmp_path: Path,
+    database: "psycopg.Connection[tuple[object,...]]",
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.integration.test_task_search import record
+
+    vault = tmp_path / "Vault"
+    vault.mkdir()
+    monkeypatch.setenv("CHAT_RESTRICTIONS_DIR", str(tmp_path / "journal"))
+    record(vault / "Проект.md", "План для мастерской.")
+    database.execute("CREATE DATABASE before_chat TEMPLATE recovery")
+    try:
+        app = Scenario(vault)
+        app.click(app.message("Забудь всё про мастерскую", 1), "Исключить выбранные")
+        assert "План" not in app.message("/ask мастерской", 2).text
+        database.execute("DROP DATABASE recovery")
+        database.execute("CREATE DATABASE recovery TEMPLATE before_chat")
+        app.restart()
+        assert "сверк" in app.message("/memory", 3).text
+        assert "План" not in app.message("/ask мастерской", 4).text
+        assert "План" in app.message("/search мастерской", 5).text
+    finally:
+        database.execute("DROP DATABASE before_chat")
+
+
+def test_closing_a_parent_note_blocks_reply_preferences(tmp_path: Path) -> None:
+    from tests.integration.test_task_chat import ChatWire
+    from tests.integration.test_task_search import answer, record
+
+    wire = ChatWire()
+    record(tmp_path / "Код.md", "Орхидея для проекта.")
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    source = app.message("/ask Орхидея", 2)
+    assert "Орхидея" in source.text
+    app.feed(answer(app, source, "Я предпочитаю Python", 3))
+    app.click(app.message("/memory", 4), "Разрешить · Технологии")
+    app.message("/new", 5)
+    app.message("Посоветуй язык программирования", 6)
+    assert "Python" in str(wire.payload())
+    (tmp_path / ".private").touch()
+    app.message("Посоветуй язык программирования", 7)
+    assert "Python" not in str(wire.payload())
+    assert "Python" not in app.message("/memory", 8).text

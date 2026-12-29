@@ -204,7 +204,11 @@ def indexed_words(db: Connection, session: TaskSession) -> dict[UUID, str]:
 
 
 def scan(
-    db: Connection, session: TaskSession, previous: Snapshot | None = None
+    db: Connection,
+    session: TaskSession,
+    previous: Snapshot | None = None,
+    *,
+    chat: bool = False,
 ) -> Snapshot:
     cached = (
         {doc.version: doc for doc in previous.documents.values()} if previous else {}
@@ -215,6 +219,16 @@ def scan(
     documents: dict[UUID, Document] = {}
     seen: set[UUID] = set()
     incomplete = False
+    verified = (
+        dict(
+            db.execute(
+                "SELECT task_id,version FROM task_heads WHERE bot_id=%s AND owner_id=%s",
+                (session.bot_id, session.owner_id),
+            )
+        )
+        if chat
+        else {}
+    )
     for root, dirs, names in walk_active(vault):
         dirs[:] = [d for d in dirs if d.casefold() not in EXCLUDED]
         conflicts = {
@@ -300,7 +314,13 @@ def scan(
                     path,
                     fields,
                     body,
-                    bool(fields.get("private")) or not open_folder(vault, path.parent),
+                    bool(fields.get("private"))
+                    or not open_folder(vault, path.parent)
+                    or (
+                        chat
+                        and (identifier in verified or fields.get("type") == "task")
+                        and verified.get(identifier) != sha256(raw).hexdigest()
+                    ),
                 )
             except (
                 OSError,

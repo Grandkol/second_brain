@@ -34,6 +34,23 @@ QUESTION = re.compile(
 )
 
 
+LOOKUP = re.compile(
+    r"(?is)(?:найди|поищи|ищи)\s+(?:(?:ссылку|заметку|статью)\s+(?:на |про |о )?)?(.+)"
+)
+
+
+def settle_voice_privacy(database: str, key: MessageKey, text: str) -> None:
+    # While speech is undecided keep the next delivery protected too.
+    if LOOKUP.fullmatch(text.strip()) and chat_web.direct(text.strip()) is None:
+        return
+    with psycopg.connect(database) as db:
+        db.execute(
+            """UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s
+            AND last_command<%s AND once""",
+            key,
+        )
+
+
 def destination(ai: AI, reply_to: int) -> str | None:
     with psycopg.connect(ai.session.database) as db:
         row = db.execute(
@@ -86,12 +103,7 @@ async def route(
             await (await asyncio.to_thread(chat_memory.panel, ai)).send(bot, ai)
         return True
     web = chat_web.direct(text) is not None
-    if not web and (
-        lookup := re.fullmatch(
-            r"(?is)(?:найди|поищи|ищи)\s+(?:(?:ссылку|заметку|статью)\s+(?:на |про |о )?)?(.+)",
-            text,
-        )
-    ):
+    if not web and (lookup := LOOKUP.fullmatch(text)):
         if voice and not await asyncio.to_thread(end_voice, ai, message_id, False):
             return True
         await search.page(bot, ai.session, State(False, lookup[1]))

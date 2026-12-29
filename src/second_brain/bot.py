@@ -224,6 +224,14 @@ def create_dispatcher(
         ):
             return
         try:
+            if (
+                database
+                and not temporary.active
+                and await search.message(
+                    bot, TaskSession(database, vault, bot.id, owner_id), message
+                )
+            ):
+                return
             if database and await temporary.handle(
                 bot,
                 AI(
@@ -261,8 +269,12 @@ def create_dispatcher(
                     "/review",
                 )
                 return
-            if database and await search.message(
-                bot, TaskSession(database, vault, bot.id, owner_id), message
+            if (
+                database
+                and temporary.active
+                and await search.message(
+                    bot, TaskSession(database, vault, bot.id, owner_id), message
+                )
             ):
                 return
         except (psycopg.Error, OSError):
@@ -809,6 +821,13 @@ def create_dispatcher(
                     await finish()
                     return
                 assert transcript is not None
+                if job.classify and not job.reply_to:
+                    await asyncio.to_thread(
+                        chat_input.settle_voice_privacy,
+                        database,
+                        MessageKey(bot.id, owner_id, message_id),
+                        transcript,
+                    )
                 if reply and reply.token:
                     await progress.finish(
                         bot,

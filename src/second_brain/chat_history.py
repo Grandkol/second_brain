@@ -9,7 +9,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from second_brain import chat_memory, chat_policy, dialogues
-from second_brain.ai import AI
+from second_brain.ai import AI, Account
 from second_brain.ai_provider import Object
 from second_brain.privacy import privacy_mode
 from second_brain.search_documents import Document
@@ -233,13 +233,28 @@ def stage(ai: AI, turn: Turn, content: Object) -> Turn | None:
     return None
 
 
+def accessible(db: Connection, ai: AI, state: Account, turn: Turn) -> bool:
+    # Private mode cancels work in flight. A completed answer keeps its original job epoch.
+    epoch = turn.content.get("epoch")
+    if not epoch:
+        return True
+    return (
+        state.chat
+        and state.chat_epoch == epoch[1]
+        and ai.current_locked(db, state._replace(access_epoch=epoch[0]), turn.id)
+    )
+
+
 def finish(ai: AI, turn: Turn, progress: int, content: Object) -> Turn | None:
     for key in ("parent", "switched"):
         if key in turn.content:
             content[key] = turn.content[key]
     with psycopg.connect(ai.session.database) as db:
-        ai.lock(db)
-        if not chat_memory.valid(db, ai, content):
+        state = ai.lock(db)
+        if not chat_memory.valid(db, ai, content) or (
+            "epoch" in content
+            and content["epoch"] != [state.access_epoch, state.chat_epoch]
+        ):
             db.execute(
                 "UPDATE chat_turns SET status='stale' WHERE id=%s AND status='pending'",
                 (turn.id,),

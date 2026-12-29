@@ -95,7 +95,9 @@ def register(
     database: str, vault: Path, key: MessageKey, payload: Capture, file_id: str
 ) -> bool:
     with psycopg.connect(database) as db:
-        if register_capture(db, key, payload):
+        if register_capture(
+            db, key, payload, pending_speech=payload.classify and not payload.reply_to
+        ):
             return bool(
                 db.execute(
                     """SELECT 1 FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s

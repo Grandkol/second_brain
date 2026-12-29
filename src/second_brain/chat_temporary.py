@@ -30,7 +30,7 @@ TTL = timedelta(minutes=30)
 class Session:
     expires: datetime
     id: UUID = field(default_factory=uuid4)
-    replies: dict[int, bool] = field(default_factory=dict)
+    replies: dict[int, Turn | None] = field(default_factory=dict)
     previous: Turn | None = None
     pending: Turn | None = None
     timer: asyncio.TimerHandle | None = None
@@ -120,7 +120,7 @@ class Temporary:
             )
             return progress
         sent = await bot.send_message(ai.session.owner_id, text, reply_markup=markup)
-        session.replies[sent.message_id] = True
+        session.replies[sent.message_id] = None
 
         def bind() -> None:
             with psycopg.connect(ai.session.database) as db:
@@ -143,21 +143,22 @@ class Temporary:
         text = (message.text or "").strip()
         if not self.active and (message.forward_origin or message.forward_date):
             return False
+        command = text.split(maxsplit=1)[0] if text else ""
         start = bool(START.fullmatch(text))
         if self.active and not self.live(ai, self.active):
             self.stop()
-            if not start and not text.startswith("/"):
+            if not start and (not text.startswith("/") or command == "/ask"):
                 await bot.send_message(ai.session.owner_id, ENDED)
                 return True
         if (
             self.active
             and text.startswith("/")
             and not start
-            and not text.startswith("/ask ")
+            and not chat_model.ASK.fullmatch(text)
         ):
             if text == "/new":
                 self.stop()
-            elif text.startswith(("/note ", "/task ", "/save_chat")):
+            elif command in ("/note", "/task", "/save_chat"):
                 await bot.send_message(
                     ai.session.owner_id,
                     "Чтобы сохранить отдельный результат, завершите временный диалог и пришлите /note с выбранным текстом.",
@@ -209,6 +210,8 @@ class Temporary:
                 text = ""
         if not self.live(ai, session):
             return True
+        if ask := chat_model.ASK.fullmatch(text):
+            text = ask[1]
         if (
             not text
             or message.forward_date
@@ -225,22 +228,18 @@ class Temporary:
                 progress,
             )
             return True
-        kind, question = chat_model.model_kind(text.removeprefix("/ask ").strip())
+        kind, question = chat_model.model_kind(text)
         previous = session.previous
         private = private or bool(chat_memory.PREFERENCE.fullmatch(question))
         follow = bool(
             re.match(r"(?i)^(?:а |почему|подробнее|объясни подробнее)", question)
         )
+        if message.reply_to_message:
+            previous = session.replies.get(message.reply_to_message.message_id)
+            follow = True
+            private = private or previous is None or previous.mode != mode
         if previous and previous.mode == mode and follow:
             private = private or previous.private
-        if message.reply_to_message:
-            private = private or session.replies.get(
-                message.reply_to_message.message_id, True
-            )
-            follow = (
-                previous is not None
-                and message.reply_to_message.message_id == previous.progress
-            )
         content: Object = {
             "kind": kind,
             "revision": revision,
@@ -255,6 +254,9 @@ class Temporary:
             and previous.mode == mode
             and previous.private == private
         ):
+            content["bases"] = (
+                previous.content.get("bases", []) + previous.content["refs"]
+            )
             content["summary"] = "Тема · " + fit(previous.question, 220)
             content["previous"] = fit(previous.question, 220)
         turn = Turn(
@@ -308,12 +310,18 @@ class Temporary:
                 ]
 
         excerpts = await asyncio.to_thread(resolve)
-        if excerpts is None or not self.live(ai, session):
+        if not self.live(ai, session):
             return
         assert turn.progress
-        session.replies[turn.progress] = turn.private or any(
-            r["private"] for r in result["refs"]
-        )
+        if excerpts is None:
+            await self.show(
+                bot,
+                ai,
+                session,
+                "Источники или доступ изменились. Задайте вопрос заново.",
+                turn.progress,
+            )
+            return
         title = ("🔒 " if turn.private else "") + "Временный диалог"
         if "approval" in result:
             session.pending = replace(turn, content=result)
@@ -326,7 +334,12 @@ class Temporary:
                 approval=True,
             )
             return
-        session.previous = replace(turn, private=session.replies[turn.progress])
+        session.previous = replace(
+            turn,
+            private=turn.private or any(r["private"] for r in result["refs"]),
+            content=result,
+        )
+        session.replies[turn.progress] = session.previous
         body = "\n".join(
             str(result[k])
             for k in ("summary", "answer", "notice", "cost")

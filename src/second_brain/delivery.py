@@ -447,6 +447,8 @@ def register_capture(
     key: MessageKey,
     payload: Capture | None,
     now: datetime | None = None,
+    *,
+    pending_speech: bool = False,
 ) -> bool:
     """Return whether the original message was already registered."""
     from second_brain.reading_links import reading_comment
@@ -483,7 +485,7 @@ def register_capture(
                 ),
             )
             resume = inserted.rowcount == 0
-            if once and not resume:
+            if once and not resume and not pending_speech:
                 db.execute(
                     "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s",
                     (key.bot_id, key.chat_id),

@@ -78,17 +78,19 @@ def test_spoken_questions_and_one_correction_share_a_text_conversation(
         assert "рассеянный" in app.messages[-1].text
         assert app.ids[id(app.messages[1])] == app.ids[id(app.messages[-1])]
         assert "Объяснение AI" in app.message("Объясни подробнее", 3).text
+        assert "базилик" in str(wire.payload())
         speak(app, 4)
-        assert "ответа нет" in app.messages[-1].text
+        assert "Объяснение AI" in app.messages[-1].text
+        assert "базилик" in str(wire.payload())
         speak(app, 5)
         correction = app.messages[-1]
-        assert "неразборчиво" in correction.text and len(wire.bodies) == 2
+        assert "неразборчиво" in correction.text and len(wire.bodies) == 3
         fixed = answer(app, correction, "Объясни укроп", 6)
         app.feed(fixed)
         app.restart()
         app.feed(fixed)
         app.feed(answer(app, correction, "Объясни мяту", 7))
-    assert len(wire.bodies) == 3 and wire.payload()["question"] == "Объясни укроп"
+    assert len(wire.bodies) == 4 and wire.payload()["question"] == "Объясни укроп"
     assert all(
         x not in str(wire.bodies)
         for x in ("неразборчиво", "synthetic Ogg", "voice-file")
@@ -223,7 +225,8 @@ def test_one_shot_voice_and_private_followups_never_enter_open_history(
     assert "мирт" not in app.messages[-1].text
     normal = app.message("/chats", 15)
     assert (
-        "базилик" in normal.text
+        "рассеянный" in normal.text
+        and "базилик" in normal.text
         and "мирт" not in normal.text
         and "ель" not in normal.text
     )
@@ -332,3 +335,44 @@ def test_natural_web_request_excludes_quotes_and_stays_separate_from_lookup(
     assert not queries
     app.message(question, 5)
     assert queries == ["Redis"] and not documents(tmp_path)
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_local_voice_search_does_not_consume_private_question(
+    tmp_path: Path, concurrent: bool
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+
+    def transcribe(_: bytes) -> str:
+        started.set()
+        assert release.wait(15)
+        return "Найди заметку про базилик"
+
+    wire = ChatWire()
+    vault = tmp_path / "server"
+    vault.mkdir()
+    app = Scenario(
+        vault, speech=Speech(tmp_path / "speech", transcribe), provider=wire.provider()
+    )
+    app.message("/ai чат вкл", 1)
+    app.message("/save_private", 2)
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        patch.object(Bot, "download", return_value=BytesIO(AUDIO)),
+    ):
+        future = pool.submit(speak, app, 3)
+        assert started.wait(5)
+        try:
+            if concurrent:
+                app.message("Объясни мирт", 4)
+        finally:
+            release.set()
+        future.result()
+        if not concurrent:
+            app.message("Объясни мирт", 4)
+        speak(app, 3)
+    app.message("Объясни укроп", 5)
+    assert len(wire.bodies) == 1 and wire.payload()["question"] == "Объясни укроп"

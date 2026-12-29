@@ -66,11 +66,7 @@ def resolve(db: Connection, ai: AI, turn: Turn) -> dict[UUID, Document] | None:
         or turn.status == "stale"
     ):
         return None
-    if turn.content.get("epoch") and (
-        turn.content["epoch"] != [state.access_epoch, state.chat_epoch]
-        or not state.chat
-        or not ai.current_locked(db, state, turn.id)
-    ):
+    if not history.accessible(db, ai, state, turn):
         return None
     mode = privacy_mode(db, *ai.owner[:2])[0]
     if mode != turn.mode and not (mode and turn.private and turn.status == "done"):
@@ -580,6 +576,17 @@ async def message(
     if message.forward_origin or message.forward_date:
         return False
     text = (message.text or "").strip()
+    if chat_web.quoted(message):
+        question = chat_model.model_kind(text.removeprefix("/ask").strip())[1]
+        if (
+            chat_memory.FORGET.fullmatch(question)
+            or chat_memory.PREFERENCE.fullmatch(question)
+            or chat_memory.BRIEF.fullmatch(question)
+        ):
+            await bot.send_message(
+                ai.session.owner_id, "Для изменения памяти пришлите просьбу без цитаты."
+            )
+            return True
     if (reply := message.reply_to_message) and (
         reply.from_user
         and reply.from_user.id == bot.id
@@ -644,7 +651,7 @@ async def message(
     ):
         await show_dialogues(bot, ai, reply.message_id, title=text)
         return True
-    if found := re.fullmatch(r"/ask\s+(.+)", (message.text or "").strip(), re.DOTALL):
+    if found := chat_model.ASK.fullmatch(text):
         await ask(
             bot,
             ai,

@@ -2,6 +2,7 @@
 
 import json
 import os
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -147,6 +148,13 @@ def directory(ai: AI) -> Path:
     return folder
 
 
+def journal_name(ai: AI) -> str:
+    if "CHAT_RESTRICTIONS_DIR" in os.environ:
+        return "journal.json"
+    # Several separate Vaults can share the same parent directory.
+    return sha256(ai.session.vault.name.encode()).hexdigest() + ".json"
+
+
 def save(db: Connection, ai: AI) -> None:
     row = db.execute(
         """UPDATE chat_journal SET revision=revision+1
@@ -163,12 +171,16 @@ def save(db: Connection, ai: AI) -> None:
         "erased": sorted(map(str, deleted)),
     }
     with private_directory(directory(ai)) as folder:
-        name = identifier.hex + ".json"
+        name = journal_name(ai)
+        temp = name
         if revision > 1:
             previous = json.loads(read_audio(folder, name))
-            if previous.get("revision") != revision - 1:
+            if (
+                previous.get("id") != str(identifier)
+                or previous.get("revision") != revision - 1
+            ):
                 raise OSError("Stale policy store")
-        temp = uuid4().hex
+            temp = uuid4().hex
         with os.fdopen(
             os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder),
             "w",
@@ -176,7 +188,8 @@ def save(db: Connection, ai: AI) -> None:
             json.dump(item, stream)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+        if revision > 1:
+            os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
         os.fsync(folder)
 
 
@@ -210,7 +223,7 @@ def recover(db: Connection, ai: AI) -> None:
     identifier, revision = row
     try:
         with private_directory(directory(ai)) as folder:
-            item = json.loads(read_audio(folder, identifier.hex + ".json"))
+            item = json.loads(read_audio(folder, journal_name(ai)))
         if (
             item["id"] != str(identifier)
             or not isinstance(item["revision"], int)

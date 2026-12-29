@@ -25,7 +25,7 @@ from second_brain.series import exception_map
 from second_brain.task_versions import Connection
 
 SECRET = re.compile(
-    r"(?i)парол|секрет|токен|ключ (?:api|доступа)|api[ _-]?ключ|password|api[ _-]?key|secret|bearer |sk-[\w-]{8,}|\d{7,}:\S{12,}"
+    r"(?i)парол|секрет|токен|ключ (?:api|доступа)|api[ _-]?ключ|token|password|api[ _-]?key|secret|bearer |sk-[\w-]{8,}|\d{7,}:\S{12,}"
 )
 DECISION = re.compile(
     r"(?i)\b(?:решил[аи]?|выбра(?:л[аи]?|но)|остановил(?:ся|ась|ись)|подтвердил[аи]?)\b"
@@ -194,7 +194,7 @@ def select(ai: AI, turn: Turn, *, temporary: bool = False) -> Object:
     with psycopg.connect(session.database) as db:
         if not chat_policy.ready(db, ai):
             return content | {"intent": "continuation", "summary": chat_policy.PAUSED}
-        snapshot = scan(db, session)
+        snapshot = scan(db, session, chat=True)
         indexed = indexed_words(db, session)
         waiting = knowledge.waiting_sources(db, session)
         partial = snapshot.incomplete or bool(waiting)
@@ -271,7 +271,7 @@ def guard(ai: AI, docs: dict[UUID, Document], content: Object) -> list[int]:
 
 
 def valid(docs: dict[UUID, Document], waiting: set[UUID], content: Object) -> bool:
-    for ref in content["refs"]:
+    for ref in (*content["refs"], *content.get("bases", [])):
         if any(UUID(parent) in waiting for parent in ref["versions"]):
             return False
         doc = docs.get(UUID(ref["id"]))
@@ -285,9 +285,9 @@ def current(db: Connection, ai: AI, content: Object) -> dict[UUID, Document] | N
 
     if not chat_policy.ready(db, ai) or not chat_memory.valid(db, ai, content):
         return None
-    if not content.get("refs") and not content.get("origins"):
+    if not any(content.get(key) for key in ("refs", "origins", "bases")):
         return {}
-    docs = chat_policy.documents(db, ai, scan(db, ai.session).documents)
+    docs = chat_policy.documents(db, ai, scan(db, ai.session, chat=True).documents)
     if not valid(docs, knowledge.waiting_sources(db, ai.session), content):
         return None
     if origins := content.get("origins"):

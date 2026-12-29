@@ -19,6 +19,7 @@ from second_brain.ai_provider import Object, request_body
 from second_brain.chat_history import Turn
 from second_brain.task_versions import Connection
 
+ASK = re.compile(r"/ask\s+(.+)", re.DOTALL)
 LIMIT = 1024
 LEVELS = {level.casefold(): kind for kind, (_, level) in CHAT_KINDS.items()}
 
@@ -93,6 +94,10 @@ def generate(
             if query is None
             else {"question": query, "sources": [], "intent": "explanation"}
         )
+        if query is None and (context := content.get("context")):
+            previous = history.load(db, ai, UUID(context))
+            if previous and not restricted(previous.question):
+                payload["previous_question"] = previous.question[:220]
         if temporary and query is None and content.get("previous"):
             payload["previous_question"] = content["previous"]
         if query is None and content.get("shared"):

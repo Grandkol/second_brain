@@ -217,6 +217,10 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
                 knowledge_ai.baseline(db, ai)
             if choice == "off":
                 revoke_ai(db, *ai.owner)
+                db.execute(
+                    "UPDATE ai_accounts SET chat_epoch=chat_epoch+1 WHERE bot_id=%s AND owner_id=%s AND test=%s",
+                    ai.owner,
+                )
             state = ai.lock(db)
         if grant := re.fullmatch(r"approve:([0-9a-f]{32}):(\d+)", action):
             if state.revision != int(grant[2]) or not ai.connected(state):
