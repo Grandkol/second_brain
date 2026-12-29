@@ -187,6 +187,7 @@ def listing(
             )
     if start + 5 < len(items):
         view.button(db, session, "Далее", "relations", start=start + 5, **common)
+    view.button(db, session, "Гипотезы", "hyp_list", **common)
     view.button(db, session, "История", "history", **common)
     return view
 
@@ -281,6 +282,10 @@ def action(
     graph_write.observe(db, session, snapshot)
     if command == "relations":
         return listing(db, session, snapshot, payload.get("start", 0))
+    if command.startswith("hyp_"):
+        from second_brain import graph_hypotheses
+
+        return graph_hypotheses.action(db, session, snapshot, command, payload)
     if "pairs" in payload:
         return decide(db, session, command, payload)
     if command == "history":
