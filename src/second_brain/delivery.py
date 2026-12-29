@@ -87,6 +87,9 @@ class Capture(NamedTuple):
 
 def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
+        from second_brain import knowledge
+
+        knowledge.initialize(db)
         initialize_queue(db)
         initialize_actions(db)
         initialize_context(db)
@@ -1319,9 +1322,31 @@ def capture_message(
         )
 
 
-def mark_answered(database: str, document_id: UUID) -> None:
+def mark_answered(
+    database: str, document_id: UUID, receipt: tuple[int, str, str] | None = None
+) -> None:
     with psycopg.connect(database) as db:
         db.execute(
             "UPDATE telegram_captures SET answered = true WHERE note_id = %s",
             (document_id,),
         )
+
+        if receipt and receipt[0]:
+            register_receipt(db, document_id, receipt)
+
+
+def register_receipt(
+    db: Connection, document_id: UUID, receipt: tuple[int, str, str]
+) -> None:
+    db.execute(
+        """INSERT INTO knowledge_receipts(bot_id,owner_id,note_id,message_id,answer,markup)
+              SELECT c.bot_id,c.chat_id,c.note_id,%s,%s,%s::jsonb FROM telegram_captures c
+              JOIN knowledge_settings s ON s.bot_id=c.bot_id AND s.owner_id=c.chat_id
+              WHERE note_id=%s AND s.enabled ON CONFLICT DO NOTHING""",
+        (*receipt, document_id),
+    )
+    db.execute(
+        """UPDATE telegram_captures SET progress_id=%s WHERE note_id=%s
+                        AND EXISTS(SELECT FROM knowledge_receipts WHERE note_id=%s)""",
+        (receipt[0], document_id, document_id),
+    )

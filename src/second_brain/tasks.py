@@ -262,6 +262,17 @@ class Task:
             link = f"\n\n🔗 {source_url}"
             if len((details + link).encode("utf-16-le")) <= 7000:
                 details += link
+        categories = self.properties.get("categories")
+        if isinstance(categories, str):
+            categories = [categories]
+        if (
+            isinstance(categories, list)
+            and categories
+            and all(isinstance(v, str) for v in categories)
+        ):
+            details += "\n📂 " + " · ".join(
+                v.replace("/", " → ")[:100] for v in categories[:2]
+            )
         private = "\n🔒 Приватная задача" if self.properties.get("private") else ""
         prefix = feedback + "\n\n" if feedback else ""
         if self.status == "active":

@@ -18,17 +18,19 @@ from aiogram.types import (
 from aiogram.utils.formatting import Bold, Text, TextLink, as_list
 from ruamel.yaml.error import YAMLError
 
+from second_brain import knowledge, knowledge_chat, mentions
 from second_brain.note_chat import navigate, propose
 from second_brain.note_reminders import remember_time
 from second_brain.search import (
     LABELS,
     LINKS,
     PAGE_SIZE,
+    Ambiguity,
     Card,
     Filters,
     Location,
     State,
-    available_tags,
+    available_values,
     opened,
     results,
     unchanged,
@@ -48,6 +50,7 @@ class Action(NamedTuple):
     command: Literal[
         "cancel",
         "open",
+        "knowledge",
         "remind",
         "related",
         "page",
@@ -56,12 +59,15 @@ class Action(NamedTuple):
         "period",
         "kind",
         "tags",
+        "entity",
+        "categories",
     ]
     state: State
     location: Location | None = None
     offset: int = 0
     parent: Location | None = None
     reminder: str = ""
+    field: str = ""
 
 
 class Buttons(NamedTuple):
@@ -182,6 +188,30 @@ class SearchChat:
         if result is None:
             await self.stale(bot, session, state)
             return
+        if isinstance(result, Ambiguity):
+            if not await asyncio.to_thread(unchanged, session, result.snapshot):
+                await self.stale(bot, session, state)
+                return
+            rows = [
+                [
+                    (
+                        name,
+                        Action(
+                            "page",
+                            state._replace(
+                                query=name,
+                                page=0,
+                                filters=state.filters._replace(tag=name),
+                            ),
+                        ),
+                    )
+                ]
+                for name in result.names
+            ]
+            await self.send(
+                bot, session, "Выберите основной тег для этого синонима.", rows
+            )
+            return
         cards, more, snapshot = result
         state = state._replace(previous=tuple(c.location for c in cards if c.location))
         if not state.previous:
@@ -227,6 +257,7 @@ class SearchChat:
         title = "Связанные заметки" if parent else heading(items)
         blocks: list[Text] = [Bold("🔎 " + title)]
         rows = []
+        organizer = await asyncio.to_thread(knowledge_chat.available, session)
         for i, item in enumerate(items, 1):
             location = item.location
             assert location
@@ -253,6 +284,13 @@ class SearchChat:
             if item.linked:
                 label = "Связи" if number else "Связанные заметки"
                 choices.append((number + label, Action("related", state, location)))
+            if organizer and knowledge.eligible(snapshot.documents[location.id]):
+                choices.append(
+                    (
+                        number + "Разметка",
+                        Action("knowledge", state, location, parent=parent),
+                    )
+                )
             if choices:
                 rows.append(choices)
         rows.append(navigation)
@@ -266,10 +304,10 @@ class SearchChat:
         state = action.state
         filters = state.filters
         reset = state._replace(page=0, filters=Filters())
-        tags = await asyncio.to_thread(
-            available_tags, session, state.private, state.previous
+        choices = await asyncio.to_thread(
+            available_values, session, state.private, state.previous
         )
-        if tags is None:
+        if choices is None:
             await self.stale(bot, session, state)
             return
         back = ("К результатам", Action("page", state))
@@ -296,24 +334,33 @@ class SearchChat:
                         )
                     ]
                 )
-        elif action.command == "tags":
-            title = "Выберите тег" if tags else "Тегов пока нет."
+        elif action.command == "entity" and not action.field:
+            for field, kind_label in mentions.KINDS.items():
+                if choices.get(field):
+                    rows.append([(kind_label, action._replace(field=field))])
+            title = "Выберите тип сущности" if rows else "Упоминаний пока нет."
+        elif action.command in ("entity", "tags", "categories"):
+            selected = action.field or action.command
+            values = choices.get(selected, [])
+            title = {"categories": "Выберите категорию", "tags": "Выберите тег"}.get(
+                selected, "Выберите имя"
+            )
+            if not values:
+                title = "Нет доступных значений."
             start = action.offset
-            for tag in tags[start : start + 10]:
+            for value in values[start : start + 10]:
+                if action.field:
+                    updated = filters._replace(entity=(selected, value))
+                elif selected == "categories":
+                    updated = filters._replace(category=value)
+                else:
+                    updated = filters._replace(tag=value)
                 rows.append(
-                    [
-                        (
-                            tag[:60],
-                            Action(
-                                "page",
-                                reset._replace(filters=filters._replace(tag=tag)),
-                            ),
-                        )
-                    ]
+                    [(value[:60], Action("page", reset._replace(filters=updated)))]
                 )
             if start:
                 rows.append([("Назад", action._replace(offset=start - 10))])
-            if len(tags) > start + 10:
+            if len(values) > start + 10:
                 rows.append([("Далее", action._replace(offset=start + 10))])
         else:
             title = "Фильтры"
@@ -321,6 +368,11 @@ class SearchChat:
                 title += "\n" + LABELS[filters.kind]
             if filters.tag:
                 title += "\nТег " + filters.tag[:120]
+            if filters.category:
+                title += "\nКатегория " + filters.category[:120]
+            if filters.entity:
+                field, name = filters.entity
+                title += "\n" + mentions.KINDS[field] + " · " + name[:120]
             if filters.period:
                 title += (
                     f"\n{filters.period[0]:%d.%m.%Y} – {filters.period[1]:%d.%m.%Y}"
@@ -330,6 +382,12 @@ class SearchChat:
                     ("Тип", Action("kind", state)),
                     ("Тег", Action("tags", state)),
                     ("Период", Action("period", state)),
+                ]
+            )
+            rows.append(
+                [
+                    ("Категория", Action("categories", state)),
+                    ("Сущность", Action("entity", state)),
                 ]
             )
             rows.append([("Сбросить фильтры", Action("page", reset))])
@@ -408,6 +466,12 @@ class SearchChat:
         if not details:
             await self.stale(bot, session, state)
             return
+        if action.command == "knowledge":
+            card = await asyncio.to_thread(
+                knowledge_chat.card, session, details.snapshot.documents[location.id]
+            )
+            await card.send(bot, session)
+            return
         if action.command == "remind" and details.remind:
             await self.remind(bot, session, action, reply)
             return
@@ -471,7 +535,14 @@ class SearchChat:
                 await self.page(bot, session, state)
             elif action.command == "query":
                 await self.prompt(bot, session, state.private)
-            elif action.command in ("filters", "period", "kind", "tags"):
+            elif action.command in (
+                "filters",
+                "period",
+                "kind",
+                "tags",
+                "entity",
+                "categories",
+            ):
                 await self.filters(bot, session, action)
             elif action.command == "cancel":
                 del self.actions[message_id]

@@ -14,6 +14,7 @@ from second_brain.search_documents import (
     scan,
 )
 from second_brain.task_versions import Connection, TaskSession
+from second_brain.vocabulary import matches, normalized
 
 
 def initialize_search(db: Connection) -> None:
@@ -191,13 +192,24 @@ def refresh_words(
         return current
 
 
+def literal_terms(query: str) -> list[str]:
+    # The PostgreSQL simple dictionary drops punctuation from language names.
+    return re.findall(
+        r"(?<![\w.+])(?:[\w]+(?:\+\+|#)|\.\w+|c|net)(?![\w+#])", query, re.IGNORECASE
+    )
+
+
 def lexical(
-    db: Connection, session: TaskSession, query: str, documents: dict[UUID, Document]
+    db: Connection,
+    session: TaskSession,
+    query: str,
+    documents: dict[UUID, Document],
+    terms: list[str] | None = None,
 ) -> list[tuple[Document, Passage]]:
     rows = db.execute(
         """
-        SELECT document_id,version,field,section,first_char,last_char,content
-        FROM search_passages, plainto_tsquery('simple', %(query)s) q
+        SELECT document_id,version,field,section,first_char,last_char,content,term
+        FROM search_passages, unnest(%(terms)s::text[]) term, plainto_tsquery('simple', term) q
         WHERE bot_id=%(bot)s AND owner_id=%(owner)s AND (
             words @@ q OR (field IN ('url','repository') AND strpos(lower(content),lower(%(query)s))>0))
         ORDER BY CASE WHEN field='url' AND content=%(query)s THEN 0
@@ -205,13 +217,25 @@ def lexical(
                       WHEN field='url' AND strpos(lower(content),lower(%(query)s))>0 THEN 2
                       ELSE 3 END,
             ts_rank_cd(words,q) DESC, document_id,field,first_char""",
-        {"query": query, "bot": session.bot_id, "owner": session.owner_id},
+        {
+            "query": query,
+            "terms": terms or [query],
+            "bot": session.bot_id,
+            "owner": session.owner_id,
+        },
     )
     results: dict[UUID, tuple[Document, Passage]] = {}
     for identifier, version, *data in rows:
         doc = documents.get(identifier)
         if doc and doc.version == version:
+            term = data.pop()
             passage = Passage(*data)
+            if passage.field not in ("url", "repository") or term != passage.text:
+                guards = [term] if terms and len(terms) > 1 else literal_terms(term)
+                if guards and not all(
+                    matches(normalized(passage.text), v) for v in guards
+                ):
+                    continue
             # A short word such as "ai" must match a whole address component.
             if (
                 passage.field in ("url", "repository")

@@ -9,7 +9,7 @@ import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from psycopg.types.json import Jsonb
 
-from second_brain import material_policy
+from second_brain import knowledge_ai, material_policy
 from second_brain.ai import AI, KINDS, STATES, BudgetWarning, dollars, revoke_ai
 from second_brain.comparison import comparison, stop_examples
 
@@ -66,27 +66,58 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
         return AIPage(report, warning=warning)
     with psycopg.connect(ai.session.database) as db:
         state = ai.lock(db)
+        if switch := re.fullmatch(r"/ai разметка (вкл|выкл)", command):
+            db.execute(
+                """UPDATE ai_accounts SET last_command=%s,classify=%s,revision=revision+1
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND last_command<%s""",
+                (message, switch[1] == "вкл", *ai.owner, message),
+            )
+            previous = state
+            state = ai.lock(db)
+            if state.classify and not previous.classify:
+                knowledge_ai.baseline(db, ai)
+            action = "knowledge"
+        if action == "knowledge":
+            button("Расходы", "budget")
+            button("AI", "home")
+            return page(
+                f"Внешняя классификация {'включена' if state.classify else 'выключена'} · до {dollars(state.knowledge_limit, exact=True)} внутри общего лимита.\n"
+                "После принятия словаря новые сложные материалы могут передаваться фрагментами в OpenAI. Ответы попадут в /review.\n"
+                "Включить · /ai разметка вкл\nВыключить · /ai разметка выкл\nИзменить предел · /budget разметка 3"
+            )
         if change := re.fullmatch(
-            r"/(budget|ai порог) (\d{1,5}(?:[.,]\d{1,6})?)", action
+            r"/(budget|budget разметка|ai порог) (\d{1,5}(?:[.,]\d{1,6})?)", command
         ):
             amount = Decimal(change[2].replace(",", "."))
             db.execute(
-                """UPDATE ai_accounts SET last_command=%s,monthly=%s,threshold=%s,revision=revision+1
+                """UPDATE ai_accounts SET last_command=%s,monthly=%s,threshold=%s,knowledge_limit=%s,revision=revision+1
                 WHERE bot_id=%s AND owner_id=%s AND test=%s AND last_command<%s""",
                 (
                     message,
                     amount if change[1] == "budget" else state.monthly,
-                    amount if change[1] != "budget" else state.threshold,
+                    amount if change[1] == "ai порог" else state.threshold,
+                    amount if change[1] == "budget разметка" else state.knowledge_limit,
                     *ai.owner,
                     message,
                 ),
             )
-            db.execute(
-                """UPDATE ai_months SET monthly=%s WHERE bot_id=%s AND owner_id=%s AND test=%s AND period=%s""",
-                (ai.lock(db).monthly, *ai.owner, ai.today(db).replace(day=1)),
-            )
-            action = "/budget" if change[1] == "budget" else "home"
+            previous = state
             state = ai.lock(db)
+            if state.classify and (
+                state.monthly > previous.monthly
+                or state.knowledge_limit > previous.knowledge_limit
+            ):
+                knowledge_ai.baseline(db, ai)
+            db.execute(
+                """UPDATE ai_months SET monthly=%s,knowledge_limit=%s WHERE bot_id=%s AND owner_id=%s AND test=%s AND period=%s""",
+                (
+                    state.monthly,
+                    state.knowledge_limit,
+                    *ai.owner,
+                    ai.today(db).replace(day=1),
+                ),
+            )
+            action = "/budget" if change[1].startswith("budget") else "home"
         if action in ("budget", "/budget"):
             db.commit()
             button("AI", "home")
@@ -146,6 +177,8 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
                     *ai.owner,
                 ),
             )
+            if choice in ("resume", "on") and state.classify:
+                knowledge_ai.baseline(db, ai)
             if choice == "off":
                 revoke_ai(db, *ai.owner)
             state = ai.lock(db)
@@ -175,7 +208,7 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
                 and db.execute(
                     """UPDATE ai_jobs SET state='waiting',resumes=resumes+1,fingerprint=''
                 WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s AND resumes=%s
-                AND priority>=2 AND state IN ('temporary','key')""",
+                AND priority>=2 AND kind<>'knowledge' AND state IN ('temporary','key')""",
                     (*ai.owner, UUID(retry[1]), int(retry[2])),
                 ).rowcount
             )
@@ -215,9 +248,10 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
             if len(jobs) > 15:
                 button("Далее", f"queue:{offset + 15}")
                 jobs = jobs[:15]
-            for _, status, job, quote, revision, priority, resumes, _ in jobs:
+            for kind, status, job, quote, revision, priority, resumes, _ in jobs:
                 if (
                     priority >= 2
+                    and kind != "knowledge"
                     and status in ("temporary", "key")
                     and ai.connected(state)
                 ):
@@ -262,6 +296,7 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
                     )
                 ]
             )
+        button("Организация знаний", "knowledge")
         button("Модели", "models")
         button("Расходы", "budget")
         button(

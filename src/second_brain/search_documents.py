@@ -12,8 +12,9 @@ from zoneinfo import ZoneInfo
 
 from ruamel.yaml.error import YAMLError
 
+from second_brain.mentions import KINDS
 from second_brain.notes import source_address
-from second_brain.privacy import open_folder, reply_sources
+from second_brain.privacy import capture_ids, open_folder, reply_sources
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter, parse_task
 from second_brain.vault import read_document, walk_active
@@ -69,6 +70,7 @@ def passages(doc: Document) -> Iterator[Passage]:
     for key in (
         "tags",
         "categories",
+        *KINDS,
         "aliases",
         "author",
         "channel",
@@ -320,14 +322,15 @@ def scan(
             incomplete = True
     captures = {
         key: (private, parents)
-        for key, private, parents in db.execute(
+        for note, source, plan, article, private, parents in db.execute(
             """
-        SELECT c.note_id,c.private,array_remove(array_append(array_agg(f.reply_to),c.reply_to),NULL)
+        SELECT c.note_id,c.source_id,c.plan,c.article_plan,c.private,array_remove(array_append(array_agg(f.reply_to),c.reply_to),NULL)
         FROM telegram_captures c LEFT JOIN forward_parts f ON f.note_id=c.note_id
         WHERE c.bot_id=%s AND c.chat_id=%s
-        GROUP BY c.note_id,c.private,c.reply_to""",
+        GROUP BY c.bot_id,c.chat_id,c.message_id""",
             owner,
         )
+        for key in capture_ids(note, source, plan, article)
     }
     visible: dict[UUID, Document] = {}
 
