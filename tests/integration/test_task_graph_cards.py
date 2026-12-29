@@ -98,8 +98,8 @@ def test_repeated_publication_is_one_vote_but_owner_argument_counts(
     record(vault / "Копия.md", "pgvector ускоряет поиск объектов.", props)
     record(
         vault / "Пересылка.md",
-        f"pgvector ускоряет поиск, см. {url}",
-        props + 'type: forward\npublication_ids: ["100:1"]\n',
+        f"## Публикация\n\nАвтор\n\nhttps://t.me/demo/1\n\npgvector ускоряет поиск, см. {url}",
+        props + 'type: forward\nurl: https://t.me/demo/1\npublication_ids: ["100:1"]\n',
     )
     record(
         vault / "Повтор.md",

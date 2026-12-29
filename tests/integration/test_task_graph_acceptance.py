@@ -1,0 +1,292 @@
+"""Stage 7, AC-23. One workshop from capture to two independent recoveries."""
+
+import asyncio
+import os
+import stat
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+from shutil import copy2, copytree
+from threading import Event
+from unittest.mock import patch
+
+import psycopg
+import pytest
+
+from tests.integration.article_site import download, process, response
+from tests.integration.scenario import Scenario, visible
+from tests.integration.test_task_article_plans import linked_plan, read
+from tests.integration.test_task_chat import ChatWire
+from tests.integration.test_task_forwards import CHANNEL
+from tests.integration.test_task_graph_cards import cards
+from tests.integration.test_task_graph_hypotheses import hypotheses
+from tests.integration.test_task_graph_navigation import step
+from tests.integration.test_task_graph_write import enable, history, press, settings
+from tests.integration.test_task_knowledge_search import approve
+from tests.integration.test_task_search import record, search
+from tests.integration.test_task_search_semantic import Topics
+from tests.test_capture import incoming
+
+pytestmark = pytest.mark.usefixtures("database", "offline_ai")
+
+URL = "http://example.test/vector"
+COMMENT = "Моя мысль — сверить индексы"
+
+
+def test_workshop_graph_and_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    database: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    monkeypatch.setattr("second_brain.embeddings.configured", lambda _: Topics())
+    vault = tmp_path / "server" / "Vault"
+    vault.mkdir(parents=True)
+    wire = ChatWire()
+    app = Scenario(vault, provider=wire.provider())
+    app.sent = app.now
+    enable(app)
+    approve(app, "#Python")
+    plan = linked_plan(app, f"{URL}\n{COMMENT}\nПрочитать завтра вечером")
+    app.click(plan, "Сохранить статью и задачу")
+    html = "<article><h1>Индекс каталога</h1><p>Технология pgvector ускоряет поиск по каталогу.</p></article>"
+    assert len(download(app, lambda _: response(html))) == 1
+    receipt = app.messages[-1]
+    assert "Статья сохранена" in receipt.text and "Задача сохранена" in receipt.text
+    (article,) = (vault / "02 Материалы/Статьи").glob("*.md")
+    (task,) = (vault / "04 Задачи").glob("*.md")
+    assert read(article)["url"] == URL
+    assert read(task)["source_id"] == read(article)["id"]
+    assert read(task)["source_link"] == f"[[02 Материалы/Статьи/{article.stem}]]"
+    forwarded = incoming(
+        text=f"Технология pgvector ускоряет поиск по каталогу. {URL}",
+        message_id=3,
+        date=app.sent,
+        forward_origin=CHANNEL,
+    )
+    app.feed(forwarded)
+    assert asyncio.run(process(app))
+    app.feed(forwarded)
+    assert not asyncio.run(process(app))
+    (copy,) = (vault / "02 Материалы/Telegram").glob("*.md")
+    assert URL in copy.read_text()
+
+    project = record(
+        vault / "Проекты/Мастерская.md",
+        "Сборка каталога.",
+        "type: project\ntitle: Мастерская\n",
+    )
+    app.message(
+        "/note Технология pgvector у меня заработала после настройки индекса.", 4
+    )
+    (note,) = (vault / "Inbox").glob("*.md")
+    app.restart()
+    group = app.message("/review", 5)
+    assert "pgvector" in group.text, visible(group)
+    press(app, group, "Принять")
+    app.restart()
+    for path in (article, copy, note):
+        assert read(path)["sb_technologies"] == ["pgvector"]
+    assert not cards(vault)
+
+    project.write_text(
+        project.read_text() + "\nТехнология pgvector упрощает подбор деталей."
+    )
+    app.restart()
+    group = app.message("/review", 6)
+    assert "pgvector" in group.text and not cards(vault)
+    press(app, group, "Принять")
+    app.restart()
+    assert read(project)["sb_technologies"] == ["pgvector"]
+    (card,) = cards(vault)
+    assert read(card)["title"] == "pgvector"
+    for path in (article, copy, note, project):
+        assert f"[[{path.relative_to(vault).with_suffix('')}]]" in card.read_text(), (
+            card.read_text()
+        )
+    receipt = next(
+        m for m in reversed(app.messages) if app.ids[id(m)] == app.ids[id(receipt)]
+    )
+    # The receipt pre-dates the approved mentions. Refresh its original view.
+    page = step(app, receipt, "🔗 Связанные материалы · 1")
+    assert "устарел" in page.text
+    page = step(app, page, "Обновить")
+    assert "pgvector · упоминает" in page.text and "Мастерская" not in page.text
+    technology = step(app, page, "pgvector")
+    why = step(app, technology, "Почему связаны?")
+    assert "Индекс каталога → упоминает → pgvector" in why.text
+    technology = step(app, why, "Назад")
+    related = step(app, technology, "🔗 Связанные материалы · 4")
+    assert "Мастерская · упоминается в" in related.text
+    workshop = step(app, related, "Мастерская")
+    assert "🔗 Связанные материалы · 1" in visible(workshop)
+    why = step(app, workshop, "Почему связаны?")
+    assert "Мастерская → упоминает → pgvector" in why.text
+    start = step(app, why, "К исходной записи")
+    assert URL in start.text and COMMENT in start.text
+    page = step(app, start, "🔗 Связанные материалы · 2")
+    reading = step(app, page, "Прочитать статью")
+    assert URL in reading.text and "Выполнено" in visible(reading)
+
+    first = "2026-01-03 Для мастерской рассматривал SQLite."
+    second = "2026-03-07 Для мастерской выбрал PostgreSQL."
+    record(vault / "Вариант.md", first)
+    record(vault / "Выбор.md", second)
+    app.restart()
+    comparison = hypotheses(app)
+    assert comparison.text.index(first) < comparison.text.index(second)
+    assert all(
+        t in comparison.text
+        for t in ("Гипотеза", "Вариант", "Решение", "03.01.2026", "07.03.2026")
+    )
+    assert "противореч" not in comparison.text.lower()
+    press(app, comparison, "Отклонить")
+    assert "Нет гипотез" in hypotheses(app).text
+    assert "мастерск" not in article.read_text().lower()
+    assert not wire.bodies
+
+    desktop = copytree(vault, tmp_path / "desktop" / "Vault")
+    local = desktop / card.relative_to(vault)
+    original = card.read_bytes()
+    removed = next(
+        s for s in local.read_text().splitlines() if "упоминается в [[Inbox/" in s
+    )
+    local.write_text(
+        local.read_text().replace(removed + "\n", "") + "\nУточнение владельца.\n"
+    )
+    assert card.read_bytes() == original
+    conflict = card.with_suffix(".sync-conflict-20261006-093000-DESKTOP.md")
+    copy2(card, conflict)
+    copy2(local, card)
+    app.restart()
+    assert conflict.read_bytes() == original and card.read_bytes() == local.read_bytes()
+    conflict.unlink()
+    app.restart()
+    note.write_text(note.read_text() + "\nПовторная проверка индекса.\n")
+    app.restart()
+    assert card.read_bytes() == local.read_bytes() and removed not in card.read_text()
+    assert read(note)["sb_technologies"] == ["pgvector"]
+
+    budget = app.message("/budget", 20).text
+    reminder_during_scan(app, card, task)
+    assert app.message("/budget", 21).text == budget and not wire.bodies
+    card_id = str(read(card)["id"])
+    verify_graph(app, card_id)
+    change = history(app)
+    assert "Монтаж" in change.text and "Отменить" in visible(change)
+    original_files = files(vault)
+    clean_path = copytree(vault, tmp_path / "clean" / "Vault")
+    database.execute("ALTER DATABASE recovery RENAME TO saved_graph")
+    database.execute("CREATE DATABASE recovery")
+    try:
+        clean = Scenario(clean_path, provider=wire.provider())
+        clean.now = clean.sent = app.now
+        verify_graph(clean, card_id)
+        mode = settings(clean)
+        assert "Только чтение" in mode.text and "История сверена" in visible(mode)
+        assert "нет доступных изменений" in history(clean).text
+        assert first in hypotheses(clean).text
+        assert files(clean_path) == original_files
+    finally:
+        database.execute("DROP DATABASE recovery")
+        database.execute("CREATE DATABASE recovery TEMPLATE saved_graph")
+        database.execute("DROP DATABASE saved_graph")
+
+    app.restart()
+    verify_graph(app, card_id)
+    assert files(vault) == original_files
+    assert "Автоматически" in settings(app).text
+    assert visible(history(app)) == visible(change)
+    assert "Нет гипотез" in hypotheses(app).text
+    note.write_text(note.read_text() + "\nНастроил второй индекс.\n")
+    app.restart()
+    assert removed not in card.read_text() and read(note)["sb_technologies"] == [
+        "pgvector"
+    ]
+    assert app.message("/budget", 22).text == budget and not wire.bodies
+
+
+def files(vault: Path) -> dict[Path, bytes]:
+    return {p.relative_to(vault): p.read_bytes() for p in vault.rglob("*.md")}
+
+
+def verify_graph(app: Scenario, card_id: str) -> None:
+    (card,) = cards(app.vault)
+    assert str(read(card)["id"]) == card_id and read(card)["title"] == "pgvector"
+    links = [
+        line for line in card.read_text().splitlines() if "упоминается в [[" in line
+    ]
+    assert len(links) == 4
+    for line in links:
+        path = line.split("[[", 1)[1].split("]]", 1)[0]
+        assert str(read(app.vault / f"{path}.md")["id"]) in line
+
+    (article,) = search(app, "/search сверить индексы")
+    assert URL in article.text, visible(article)
+    page = step(app, article, "🔗 Связанные материалы · 2")
+    assert (
+        "Прочитать статью · поручение по материалу" in page.text
+        and "pgvector · упоминает" in page.text
+    )
+    task = step(app, page, "Прочитать статью")
+    source = step(app, task, "🔗 Связанные материалы · 1")
+    assert "Индекс каталога · задача по материалу" in source.text
+    article = step(app, source, "Индекс каталога")
+    page = step(app, article, "🔗 Связанные материалы · 2")
+    technology = step(app, page, "pgvector")
+    assert "Уточнение владельца." in technology.text
+    page = step(app, technology, "🔗 Связанные материалы · 4")
+    assert page.text.count(" · упоминается в") == 4
+    assert all(
+        t in page.text
+        for t in (
+            "Мастерская",
+            "Монтаж",
+            "Индекс каталога",
+            "Пересылки",
+            "Технология pgvector",
+        )
+    )
+    assert "Заметка ·" not in page.text
+
+
+def reminder_during_scan(app: Scenario, card: Path, task: Path) -> None:
+    due = datetime.fromisoformat(str(read(task)["due"]) + "+03:00")
+    assert due == datetime.fromisoformat("2026-10-07T20:00+03:00")
+    assert not app.tick((due - timedelta(seconds=1)).isoformat())
+    worker = Scenario(app.vault, provider=app.provider)
+    worker.now = app.now
+    record(
+        app.vault / "Монтаж.md",
+        "Технология pgvector находит чертежи.",
+        "sb_technologies: [pgvector]\n",
+    )
+    link = "упоминается в [[Монтаж]]"
+    started, release = Event(), Event()
+    sync = os.fsync
+
+    def stall(fd: int) -> None:
+        if (
+            not started.is_set()
+            and stat.S_ISREG(os.fstat(fd).st_mode)
+            and link.encode() in Path(f"/proc/self/fd/{fd}").read_bytes()
+        ):
+            started.set()
+            assert release.wait(15)
+        sync(fd)
+
+    with patch("os.fsync", stall), ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(worker.restart)
+        try:
+            assert started.wait(15) and link not in card.read_text()
+            (alarm,) = app.tick(due.isoformat(), workers=2)
+            assert "Прочитать статью" in alarm.text and "Открыть задачу" in visible(
+                alarm
+            )
+        finally:
+            release.set()
+        future.result()
+    assert link in card.read_text()
+    app.sent = app.now
+    app.restart()
+    assert not app.tick((due + timedelta(minutes=1)).isoformat())
+    assert URL in press(app, alarm, "Открыть задачу").text
