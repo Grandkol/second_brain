@@ -2,12 +2,13 @@
 
 import re
 from datetime import datetime, timedelta
+from itertools import pairwise
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import psycopg
 
-from second_brain import chat_policy, knowledge
+from second_brain import chat_policy, graph, graph_entities, graph_paths, knowledge
 from second_brain.ai import AI, restricted
 from second_brain.ai_provider import Object
 from second_brain.chat_history import Turn
@@ -16,6 +17,7 @@ from second_brain.search import LABELS
 from second_brain.search_documents import (
     Document,
     Passage,
+    Snapshot,
     indexed_words,
     passages,
     scan,
@@ -149,6 +151,152 @@ def week(ai: AI, db: Connection, docs: dict[UUID, Document], partial: bool) -> O
     }
 
 
+EXCERPTS = {"body", "author", "comment", "meta.comment", "meta.transcript"}
+WHY = re.compile(r"(?i)\b(?:почему|зачем|по какой причине)\b")
+REASON = re.compile(
+    r"(?i)\b(?:потому что|так как|из-за|поскольку|чтобы|ради|причина)\b"
+)
+
+
+def shareable(snapshot: Snapshot, docs: dict[UUID, Document]) -> set[UUID]:
+    public = {k for k, d in docs.items() if not d.private and not d.unverified}
+    public.difference_update(graph.restricted_blocks(snapshot.documents, public))
+    groups = graph_entities.groups(snapshot)
+    if groups:
+        identities = graph_entities.identities(snapshot)
+        for entity, sources in groups.items():
+            for doc in sources:
+                if doc.id not in public:
+                    continue
+                target = identities.get((doc.id, entity.field, entity.name))
+                if target and target.id in public:
+                    continue
+                # A closed or unresolved mention can also appear in prose.
+                if any(
+                    entity.name in graph.canonical(graph.LINK.sub("", p.text))
+                    for p in passages(doc)
+                    if p.field in EXCERPTS
+                ):
+                    public.discard(doc.id)
+    return {k for k in public if set(map(UUID, provenance(docs, docs[k]))) <= public}
+
+
+def connected(
+    db: Connection,
+    ai: AI,
+    turn: Turn,
+    snapshot: Snapshot,
+    docs: dict[UUID, Document],
+    content: Object,
+) -> None:
+    if not graph.enabled():
+        return
+    public = shareable(snapshot, docs)
+    topic = content.get("topic")
+    candidates = {k: d for k, d in docs.items() if k in public}
+    roots = (
+        [docs[UUID(topic)]]
+        if topic and UUID(topic) in docs
+        else graph_paths.roots(turn.question, candidates)
+        or graph_paths.roots(turn.question, docs)
+    )
+    if len(roots) != 1:
+        return
+    root = roots[0]
+    # The local walk may find shorter routes through a private node.
+    # It must never choose, reorder or displace a public source.
+    for local in (False, True):
+        if not local and root.id not in public or local and public == docs.keys():
+            continue
+        links = graph.relations(
+            db, ai.session, snapshot, False, allowed=set(docs) if local else public
+        )
+        routes, truncated = graph_paths.walk(links, root.id)
+        if not routes:
+            continue
+        if content["intent"] == "project":
+            if local:
+                content["refs"][0]["private"] = True
+            else:
+                content.update(intent=intent(turn.question), refs=[])
+        refs = content["refs"]
+        events = content.get("timeline")
+        decision = DECISION.search(turn.question)
+        existing = {r["id"]: r for r in refs}
+        remaining = 10 - sum(r["private"] == local for r in refs)
+        for key in (root.id, *routes):
+            doc = docs[key]
+            route = routes.get(key)
+            ref = existing.get(str(key))
+            if local and (ref or (not route and key in public)):
+                continue
+            if not ref:
+                if remaining <= 0:
+                    break
+                parts = [p for p in passages(doc) if p.field in EXCERPTS]
+                if not parts:
+                    continue
+                part = next(
+                    (p for p in parts if decision and DECISION.search(p.text)), parts[0]
+                )
+                ref = citation(docs, doc, part, ai.zone)
+                if events is not None:
+                    events.append({"ref": len(refs)})
+                refs.append(ref)
+                remaining -= 1
+            if route:
+                ref["route"] = list(map(str, route))
+                ref["private"] |= local
+                carriers = [links[a][b][0].carrier for a, b in pairwise(route)]
+                ref["carriers"] = list(map(str, carriers))
+                for parent in (*route[:-1], *carriers):
+                    assert parent is not None
+                    ref["versions"].update(provenance(docs, docs[parent]))
+        if truncated:
+            content["cutoff"] = graph_paths.TRUNCATED
+
+    from second_brain import chat_decisions, graph_hypotheses
+
+    if not any(r.get("route") for r in content["refs"]):
+        return
+    # Paths explain discovery. Only a statement by the owner can explain
+    # a personal choice, and a reason needs an explicit causal clause.
+    why = WHY.search(turn.question)
+    if why or DECISION.search(turn.question):
+        evidence = [
+            fragment(docs[UUID(r["id"])], r)
+            for r in content["refs"]
+            if r["author"] == "владелец"
+        ]
+        if DECISION.search(turn.question):
+            evidence = [
+                text
+                for text in evidence
+                if chat_decisions.category(text) == chat_decisions.ACCEPTED
+            ]
+        if why and not any(REASON.search(text) for text in evidence):
+            content["summary"] = (
+                "Недостаточно оснований, чтобы назвать причину. Путь показывает, как найден материал."
+            )
+        elif (
+            evidence and content.get("summary") == "В доступных материалах ответа нет."
+        ):
+            content.pop("summary")
+
+    shown = {UUID(r["id"]) for r in content["refs"] if not r["private"]}
+    if sum(docs[key].kind == "note" for key in shown) >= 2:
+        subset = Snapshot(
+            {key: docs[key] for key in shown}, False, snapshot.unavailable
+        )
+        pairs, _ = graph_hypotheses.review(db, ai.session, subset, False)
+        if pairs:
+            content["hypothesis"] = (
+                "Гипотеза · "
+                + pairs[0].reason
+                + ". Проверьте в /review → Связи → Гипотезы."
+            )
+
+
 def select(ai: AI, turn: Turn, *, temporary: bool = False) -> Object:
     session = ai.session
     query = turn.question
@@ -223,25 +371,37 @@ def select(ai: AI, turn: Turn, *, temporary: bool = False) -> Object:
                 chat_memory.apply(
                     db, ai, turn.conversation, turn.private, query, content
                 )
+            if (
+                content["intent"] in ("project", "timeline")
+                or temporary
+                and graph_paths.projects(query, available)
+            ):
+                connected(db, ai, turn, snapshot, available, content)
+                if not temporary or content["refs"]:
+                    content["partial"] |= partial
+                    content["guard"] = guard(ai, available, content)
+                    return content
             if content["intent"] in (
                 "choice",
-                "project",
                 "explanation",
                 "continuation",
-                "timeline",
             ):
                 content["partial"] = partial
                 return content
     vector = encode_query(session, query)
     with psycopg.connect(session.database, autocommit=True) as db:
         refs = []
+        public = shareable(snapshot, available)
         for private in (False, True):
             scope = {
                 key: d
                 for key, d in available.items()
-                if (d.kind in LABELS or d.kind == "task") and d.private == private
+                if (d.kind in LABELS or d.kind == "task")
+                and (key not in public) == private
             }
-            hits, warning = matches(db, session, query, scope, vector, terms)
+            hits, warning = matches(
+                db, session, query, scope, vector, terms, external=not private
+            )
             partial = (
                 partial
                 or bool(warning)
@@ -257,8 +417,13 @@ def select(ai: AI, turn: Turn, *, temporary: bool = False) -> Object:
                         ),
                         p,
                     )
-                refs.append(citation(snapshot.documents, doc, p, ai.zone))
+                refs.append(
+                    citation(snapshot.documents, doc, p, ai.zone) | {"private": private}
+                )
         content.update(refs=refs, partial=partial)
+        if chat_web.direct(query) is None:
+            connected(db, ai, turn, snapshot, available, content)
+            refs.sort(key=lambda r: r["private"])
         content["guard"] = guard(ai, snapshot.documents, content)
         return content
 
@@ -278,7 +443,14 @@ def valid(docs: dict[UUID, Document], waiting: set[UUID], content: Object) -> bo
         if any(UUID(parent) in waiting for parent in ref["versions"]):
             return False
         doc = docs.get(UUID(ref["id"]))
-        if doc is None or provenance(docs, doc) != ref["versions"]:
+        if doc is None:
+            return False
+        versions = provenance(docs, doc)
+        for key in (*ref.get("route", []), *ref.get("carriers", [])):
+            if UUID(key) not in docs:
+                return False
+            versions.update(provenance(docs, docs[UUID(key)]))
+        if versions != ref["versions"]:
             return False
     return True
 
@@ -290,14 +462,38 @@ def current(db: Connection, ai: AI, content: Object) -> dict[UUID, Document] | N
         return None
     if not any(content.get(key) for key in ("refs", "origins", "bases")):
         return {}
+    snapshot = scan(db, ai.session, chat=True)
     docs = chat_policy.documents(
         db,
         ai,
-        scan(db, ai.session, chat=True).documents,
+        snapshot.documents,
         completions=content.get("intent") == "week",
     )
     if not valid(docs, knowledge.waiting_sources(db, ai.session), content):
         return None
+    # A new competing address can invalidate an edge without changing
+    # either endpoint or its carrier.
+    refs = (*content["refs"], *content.get("bases", []))
+    public = shareable(snapshot, docs)
+    if content["intent"] in ("advice", "facts", "explanation") and any(
+        not ref["private"] and not set(map(UUID, ref["versions"])) <= public
+        for ref in refs
+    ):
+        return None
+    routes = [r for r in refs if r.get("route")]
+    if routes:
+        if not graph.enabled():
+            return None
+        links = graph.relations(db, ai.session, snapshot, False, allowed=set(docs))
+        for ref in routes:
+            for (a, b), carrier in zip(
+                pairwise(map(UUID, ref["route"])), ref["carriers"], strict=True
+            ):
+                if not any(
+                    edge.carrier == UUID(carrier)
+                    for edge in links.get(a, {}).get(b, ())
+                ):
+                    return None
     if origins := content.get("origins"):
         from second_brain import chat_archive
 
@@ -316,17 +512,15 @@ def payload(turn: Turn, content: Object, docs: dict[UUID, Document]) -> Object:
         if (
             ref["private"]
             or any(docs[UUID(k)].unverified for k in ref["versions"])
-            or ref["field"]
-            not in (
-                "body",
-                "author",
-                "comment",
-                "meta.transcript",
-                "meta.comment",
-            )
+            or ref["field"] not in EXCERPTS
         ):
             continue
-        text = fragment(docs[UUID(ref["id"])], ref)[:500]
+        text = fragment(docs[UUID(ref["id"])], ref)
+        # Keep a contiguous, verifiable excerpt. A wiki link can disclose a
+        # closed target or its alias even when the carrier is public.
+        text = text.partition("[[")[0].rstrip()[:500]
+        if "]]" in text:
+            continue
         if not text or restricted(text) or SECRET.search(text):
             continue
         sources.append(
@@ -356,6 +550,7 @@ def checked(value: Object, payload: Object) -> Object:
                 ref
                 and ref["author"] == "владелец"
                 and item.get("quote") == ref["text"]
+                and (not WHY.search(payload["question"]) or REASON.search(ref["text"]))
                 and (
                     not DECISION.search(payload["question"])
                     or DECISION.search(ref["text"])

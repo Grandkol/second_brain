@@ -1,5 +1,6 @@
 """Directed, locally verifiable relations in a Vault snapshot."""
 
+import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -17,12 +18,17 @@ LINK = re.compile(r"(?<![!\\])\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]")
 LABELS = graph_block.LABELS
 
 
+def enabled() -> bool:
+    return os.environ.get("GRAPH_ENABLED") != "0"
+
+
 class Evidence(NamedTuple):
     source: UUID
     target: UUID
     kind: str
     fragment: str
     origin: str
+    carrier: UUID | None = None
 
     def label(self, current: UUID) -> str:
         return LABELS[self.kind][self.source != current]
@@ -81,7 +87,7 @@ def evidence(
             "владелец · источник записи",
         )
 
-    for line in doc.relations:
+    for line in doc.relations if enabled() else ():
         item = graph_block.parse(line)
         if item and resolve(names, item.link, item.other):
             if (
@@ -128,30 +134,56 @@ def addresses(snapshot: Snapshot) -> Names:
     return names
 
 
+def restricted_blocks(documents: dict[UUID, Document], allowed: set[UUID]) -> set[UUID]:
+    """Collect carriers and derived mentions that cannot leave their scope."""
+    blocked = set()
+    for doc in documents.values():
+        for line in doc.relations:
+            entry = graph_block.parse(line)
+            if not entry:
+                blocked.add(doc.id)
+                continue
+            ends = entry.endpoints(doc.id)
+            if doc.id not in allowed or not set(ends) <= allowed:
+                blocked.add(doc.id)
+                if entry.kind == "mention":
+                    blocked.update(ends)
+    return blocked
+
+
 def relations(
     db: Connection,
     session: TaskSession,
     snapshot: Snapshot,
     private: bool,
     *,
+    allowed: set[UUID] | None = None,
     publish: bool = False,
     batch_size: int | None = None,
 ) -> Graph:
+    if publish and not enabled():
+        return {}
     scope = (*session[2:], str(session.vault))
-    indexed = {
-        key: (version, locked, bindings, edges)
-        for key, version, locked, bindings, edges in db.execute(
-            """SELECT node,version,private,bindings,edges FROM graph_nodes
+    indexed = (
+        {
+            key: (version, locked, bindings, edges)
+            for key, version, locked, bindings, edges in db.execute(
+                """SELECT node,version,private,bindings,edges FROM graph_nodes
         WHERE bot_id=%s AND owner_id=%s AND vault=%s""",
-            scope,
-        )
-    }
+                scope,
+            )
+        }
+        if enabled()
+        else {}
+    )
     names = addresses(snapshot)
     documents = snapshot.documents
     active = {
         key: doc
         for key, doc in documents.items()
-        if doc.kind != "summary" and (doc.private or not private)
+        if doc.kind != "summary"
+        and (doc.private or not private)
+        and (allowed is None or key in allowed)
     }
     graph: Graph = {}
     changed = []
@@ -174,6 +206,7 @@ def relations(
                 )
             ):
                 continue
+            edge = edge._replace(carrier=doc.id)
             for a, b in ((source.id, target.id), (target.id, source.id)):
                 graph.setdefault(a, {}).setdefault(b, []).append(edge)
             if publish:
