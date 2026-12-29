@@ -150,6 +150,13 @@ def recover(ai: AI) -> None:
         AND state='running' AND job IN (SELECT id FROM chat_turns WHERE status='interrupted')""",
             ai.owner,
         )
+        db.execute(
+            """UPDATE ai_jobs SET answer_hold=0,
+               state=CASE WHEN state='running' THEN 'review' ELSE state END
+               WHERE bot_id=%s AND owner_id=%s AND test=%s AND kind='web'
+               AND (state='running' OR answer_hold>0)""",
+            ai.owner,
+        )
         db.execute("DELETE FROM chat_buttons WHERE expires<=%s", (ai.clock(),))
         db.execute("DELETE FROM chat_prompts WHERE expires<=%s", (ai.clock(),))
 

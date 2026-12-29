@@ -19,10 +19,12 @@ from aiogram.types import (
 from aiogram.utils.formatting import Text, TextLink, as_list
 
 from second_brain import chat_history as history
-from second_brain import chat_model, chat_sources
+from second_brain import chat_model, chat_sources, chat_web
 from second_brain.ai import AI, dollars
 from second_brain.ai_provider import Object
+from second_brain.articles import accept, register_article
 from second_brain.chat_history import Turn
+from second_brain.delivery import Capture, MessageKey
 from second_brain.privacy import privacy_mode
 from second_brain.search import display_title, excerpt
 from second_brain.search_documents import Document
@@ -100,10 +102,28 @@ def render(
         if reopen:
             lines.append(Text("Вопрос · ", fit(turn.question, 350)))
         decision = bool(chat_sources.DECISION.search(turn.question))
+        if not start and (pages := content.get("pages")):
+            lines.append(Text("Интернет · поиск ", content["checked_at"]))
+            for index, page in enumerate(pages, 1):
+                address = page["url"]
+                date = " · публикация " + page["date"] if page["date"] else ""
+                lines.append(
+                    Text(TextLink(f"{index}. " + fit(address, 160), url=address), date)
+                )
+                label = "Сохранить ссылку" + (f" {index}" if len(pages) > 1 else "")
+                rows.append(
+                    [
+                        button(
+                            db, ai, turn, turn.progress, label, f"bookmark:{index - 1}"
+                        )
+                    ]
+                )
         if not start and (answer := content.get("answer")):
             label = "Совет AI" if content["intent"] == "advice" else "Объяснение AI"
+            if content.get("pages"):
+                label = "Цитата из выдачи"
             lines.append(Text(label, " · ", fit(answer, 1400)))
-            if content["intent"] == "advice":
+            if content["intent"] == "advice" and not content.get("pages"):
                 lines.append(
                     Text(
                         "Неизвестно · ",
@@ -117,22 +137,38 @@ def render(
         elif not start and decision:
             lines.append(Text("В доступных материалах ответа нет."))
         refs = content["refs"]
+        if refs and content.get("pages"):
+            lines.append(Text("Собственная база"))
         locked = False
         for i, ref in enumerate(refs[start : start + 5], start):
             if ref["private"] and not locked:
                 lines.append(Text("🔒 Только локально"))
                 locked = True
             doc = docs[UUID(ref["id"])]
-            title = fit(display_title(doc), 180)
+            title = fit(display_title(doc), 100 if content.get("pages") else 180)
             if doc.url:
                 lines.append(TextLink(title, url=doc.url))
             else:
                 quote = chat_sources.fragment(doc, ref)
-                lines.append(Text(title, " · ", fit(quote, 420)))
+                lines.append(
+                    Text(title, " · ", fit(quote, 245 if content.get("pages") else 420))
+                )
                 rows.append([button(db, ai, turn, turn.progress, title, f"source:{i}")])
         if start + 5 < len(refs):
             rows.append(
                 [button(db, ai, turn, turn.progress, "Подробнее", f"more:{start + 5}")]
+            )
+        if (
+            not start
+            and turn.status == "done"
+            and not turn.private
+            and ai.provider
+            and ai.provider.web
+            and (content.get("draft") or chat_web.direct(turn.question) is None)
+            and not chat_sources.SECRET.search(turn.question)
+        ):
+            rows.append(
+                [button(db, ai, turn, turn.progress, "Искать в интернете", "web")]
             )
         if not lines:
             lines.append(Text("В доступных материалах ответа нет."))
@@ -296,6 +332,17 @@ async def message(
         return True
     reply = message.reply_to_message
     if (
+        (re.match(r"/ask\s", text) or (reply and reply.text == PROMPT))
+        and chat_web.quoted(message)
+        and chat_web.direct(chat_model.model_kind(text.removeprefix("/ask").strip())[1])
+        is not None
+    ):
+        await bot.send_message(
+            ai.session.owner_id,
+            "Для поиска в интернете пришлите публичную фразу без цитаты.",
+        )
+        return True
+    if (
         text
         and not text.startswith("/")
         and reply
@@ -342,6 +389,14 @@ def action(ai: AI, message_id: int, token: UUID) -> tuple[Turn, str] | None:
             (token, message_id, ai.clock()),
         ).fetchone()
         if row and (turn := history.load(db, ai, row[0])):
+            if row[1] == "web" or row[1].startswith("bookmark:"):
+                if turn.status != "done" or resolve(db, ai, turn) is None:
+                    return None
+                if not db.execute(
+                    "DELETE FROM chat_buttons WHERE turn_id=%s AND action=%s",
+                    (turn.id, row[1]),
+                ).rowcount:
+                    return None
             if row[1] in ("approve", "cancel"):
                 ai.lock(db)
                 if (
@@ -359,6 +414,8 @@ def action(ai: AI, message_id: int, token: UUID) -> tuple[Turn, str] | None:
                     ),
                 ).rowcount:
                     return None
+                if row[1] == "cancel":
+                    ai.release_answer(db, turn.id)
                 db.execute("DELETE FROM chat_buttons WHERE turn_id=%s", (turn.id,))
                 turn = history.load(db, ai, row[0])
                 assert turn
@@ -385,6 +442,11 @@ async def choose(bot: Bot, ai: AI, message_id: int, data: str) -> None:
         text = STALE
         if selected:
             turn, command = selected
+            if command == "web" and turn.progress:
+                # The original bot message is the stable delivery id of this one-off action.
+                query = turn.content.get("draft") or turn.question
+                await ask(bot, ai, turn.progress, "Поищи в интернете " + query)
+                return
             if command == "approve":
                 token = uuid4()
                 cancel = InlineKeyboardButton(
@@ -412,6 +474,23 @@ async def choose(bot: Bot, ai: AI, message_id: int, data: str) -> None:
                 await edit(bot, ai, turn, message_id)
                 return
             kind, index = command.split(":")
+            if kind == "bookmark":
+                url = turn.content["pages"][int(index)]["url"]
+                now = ai.clock()
+                article = await asyncio.to_thread(
+                    register_article,
+                    ai.session.database,
+                    ai.session.vault,
+                    MessageKey(*ai.owner[:2], -(turn.message_id * 10 + int(index) + 1)),
+                    Capture(now, url, "note", ai.zone),
+                    url,
+                    now,
+                )
+                if isinstance(article, tuple):
+                    await accept(
+                        bot, ai.session.owner_id, ai.session.database, *article
+                    )
+                return
             if kind == "more":
                 await edit(bot, ai, turn, message_id, int(index))
                 return
