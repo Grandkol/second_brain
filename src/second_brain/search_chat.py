@@ -23,6 +23,7 @@ from second_brain import (
     chat,
     chat_archive,
     graph_chat,
+    graph_review,
     knowledge,
     knowledge_chat,
     mentions,
@@ -131,6 +132,7 @@ class SearchChat:
         text: str | Text,
         rows: list[list[tuple[str, Action]]],
         graph_button: InlineKeyboardButton | None = None,
+        location: Location | None = None,
     ) -> int:
         now = self.clock()
         self.actions = {k: v for k, v in self.actions.items() if v.expires > now}
@@ -145,6 +147,17 @@ class SearchChat:
             keyboard.append(buttons)
         if graph_button:
             keyboard.append([graph_button])
+        shortcut = None
+        if location:
+            shortcut = await asyncio.to_thread(
+                graph_review.opened,
+                session,
+                location.id,
+                location.version,
+                location.private,
+            )
+            if shortcut:
+                keyboard.extend(shortcut.rows)
         body, entities = text.render() if isinstance(text, Text) else (text, None)
         sent = await bot.send_message(
             session.owner_id,
@@ -159,6 +172,8 @@ class SearchChat:
             await asyncio.to_thread(
                 graph_chat.bind, session, graph_button, sent.message_id
             )
+        if shortcut:
+            await asyncio.to_thread(shortcut.bind, session, sent.message_id)
         return sent.message_id
 
     async def deliver(
@@ -184,7 +199,7 @@ class SearchChat:
                     if location
                     else None
                 )
-                await self.send(bot, session, text, rows, extra)
+                await self.send(bot, session, text, rows, extra, location)
                 break
             # Keep the address intact whenever it fits in its own message.
             part = raw[:8192].decode("utf-16-le", errors="ignore")
@@ -342,7 +357,14 @@ class SearchChat:
                 items[0].location.id,
                 state.private,
             )
-        await self.send(bot, session, as_list(*blocks, sep="\n\n"), rows, graph_button)
+        await self.send(
+            bot,
+            session,
+            as_list(*blocks, sep="\n\n"),
+            rows,
+            graph_button,
+            items[0].location if len(items) == 1 else None,
+        )
 
     async def filters(self, bot: Bot, session: TaskSession, action: Action) -> None:
         state = action.state

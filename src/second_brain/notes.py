@@ -15,6 +15,7 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
+from second_brain import graph_block
 from second_brain.article_access import allowed
 from second_brain.article_content import escape, link
 from second_brain.article_http import Unavailable, check_url
@@ -120,6 +121,8 @@ def read_note(
             if identifier.hex.encode() not in raw.lower().replace(b"-", b""):
                 continue
             fields, body = frontmatter(raw)
+            if fields.get("type", "note") == "note":
+                body, _ = graph_block.split(body)
             if "id" not in fields or UUID(str(fields["id"])) != identifier:
                 continue
             if (

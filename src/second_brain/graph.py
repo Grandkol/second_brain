@@ -9,16 +9,12 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+from second_brain import graph_block
 from second_brain.search_documents import Document, Snapshot, prose_lines
 from second_brain.task_versions import Connection, TaskSession
 
 LINK = re.compile(r"(?<![!\\])\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]")
-LABELS = {
-    "project": ("часть проекта", "материал проекта"),
-    "task": ("задача по материалу", "поручение по материалу"),
-    "source": ("имеет источник", "источник для записи"),
-    "link": ("ссылается на", "ссылка из записи"),
-}
+LABELS = graph_block.LABELS
 
 
 class Evidence(NamedTuple):
@@ -85,6 +81,24 @@ def evidence(
             "владелец · источник записи",
         )
 
+    for line in doc.relations:
+        item = graph_block.parse(line)
+        if item and resolve(names, item.link, item.other):
+            if (
+                item.source
+                and resolve(names, item.from_link, item.source) != item.source
+            ):
+                continue
+            source, target = item.endpoints(doc.id)
+            origin = "владелец" if item.origin == "owner" else "автоматически"
+            yield Evidence(
+                source,
+                target,
+                item.kind,
+                item.link,
+                f"{origin} · {item.recorded:%d.%m.%Y}",
+            )
+
     prose = "\n".join(line for _, line in prose_lines(doc.body))
     prose = re.sub(r"(`+).*?\1", " ", prose, flags=re.DOTALL)
     for match in LINK.finditer(prose):
@@ -100,6 +114,18 @@ def evidence(
                 else "владелец · ссылка в тексте"
             )
             yield Evidence(doc.id, target, "link", match[0], origin)
+
+
+def addresses(snapshot: Snapshot) -> Names:
+    names: Names = {}
+    documents = snapshot.documents
+    paths: dict[Path, UUID | None] = {path: None for path in snapshot.unavailable}
+    paths.update({doc.path: doc.id for doc in documents.values()})
+    for path, identifier in paths.items():
+        for key in (path.stem, str(path.with_suffix(""))):
+            names.setdefault(canonical(key), set()).add(identifier)
+
+    return names
 
 
 def relations(
@@ -120,19 +146,13 @@ def relations(
             scope,
         )
     }
-    names: Names = {}
+    names = addresses(snapshot)
     documents = snapshot.documents
     active = {
         key: doc
         for key, doc in documents.items()
         if doc.kind != "summary" and (doc.private or not private)
     }
-    paths: dict[Path, UUID | None] = {path: None for path in snapshot.unavailable}
-    paths.update({doc.path: doc.id for doc in documents.values()})
-    for path, identifier in paths.items():
-        for key in (path.stem, str(path.with_suffix(""))):
-            names.setdefault(canonical(key), set()).add(identifier)
-
     graph: Graph = {}
     changed = []
     for doc in active.values():
@@ -142,20 +162,27 @@ def relations(
         for edge in dict.fromkeys(
             evidence(doc, names, stored[2] if stored else {}, bindings)
         ):
-            target = active.get(edge.target)
+            source, target = active.get(edge.source), active.get(edge.target)
             if (
-                not target
-                or target.id == doc.id
+                not source
+                or not target
+                or target.id == source.id
                 or (edge.kind == "project" and target.kind not in {"project", "note"})
+                or (
+                    doc.id not in (source.id, target.id)
+                    and not (source.private == doc.private == target.private)
+                )
             ):
                 continue
-            for a, b in ((doc.id, target.id), (target.id, doc.id)):
+            for a, b in ((source.id, target.id), (target.id, source.id)):
                 graph.setdefault(a, {}).setdefault(b, []).append(edge)
             if publish:
                 edges.append(
                     {
-                        "target": str(target.id),
+                        "source": str(edge.source),
+                        "target": str(edge.target),
                         "version": target.version,
+                        "source_version": source.version,
                         "kind": edge.kind,
                         "origin": edge.origin,
                         "fragment": edge.fragment,
@@ -209,3 +236,23 @@ def initialize(db: Connection) -> None:
         bot_id bigint, owner_id bigint, vault text, node uuid, version text NOT NULL,
         private boolean NOT NULL, kind text NOT NULL, title text NOT NULL, saved text NOT NULL,
         bindings jsonb NOT NULL, edges jsonb NOT NULL, PRIMARY KEY(bot_id,owner_id,vault,node))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_preferences(
+        bot_id bigint, owner_id bigint, vault text, revision uuid NOT NULL, enabled boolean NOT NULL,
+        PRIMARY KEY(bot_id,owner_id,vault))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_baseline(
+        bot_id bigint, owner_id bigint, vault text, node uuid, digest text NOT NULL,
+        PRIMARY KEY(bot_id,owner_id,vault,node))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_operations(
+        bot_id bigint, owner_id bigint, vault text, operation uuid PRIMARY KEY,
+        carrier uuid NOT NULL, source uuid NOT NULL, target uuid NOT NULL, kind text NOT NULL,
+        private boolean NOT NULL, path text NOT NULL, versions jsonb NOT NULL,
+        line text NOT NULL, prior uuid, before_hash text NOT NULL, after_hash text NOT NULL,
+        status text NOT NULL DEFAULT 'planned', created timestamptz NOT NULL DEFAULT now());
+        CREATE INDEX IF NOT EXISTS graph_by_status ON graph_operations(bot_id,owner_id,vault,status);
+        CREATE TABLE IF NOT EXISTS graph_exclusions(
+        bot_id bigint, owner_id bigint, vault text, source uuid, target uuid, kind text,
+        reason text NOT NULL, PRIMARY KEY(bot_id,owner_id,vault,source,target,kind))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_imported(
+        bot_id bigint, owner_id bigint, vault text, carrier uuid, relation uuid,
+        source uuid NOT NULL, target uuid NOT NULL, kind text NOT NULL, digest text NOT NULL,
+        PRIMARY KEY(bot_id,owner_id,vault,carrier,relation))""")

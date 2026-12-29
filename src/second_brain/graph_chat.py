@@ -320,6 +320,9 @@ def view(
             if len(trail) > 1:
                 heading, _ = reference(neighbors[UUID(trail[-2].key)], current.id)
             text = card(session, current, docs, links, rows, heading)
+            from second_brain import graph_review
+
+            rows.extend(graph_review.shortcut(db, session, current, message).rows)
             if len(trail) > 1:
                 add("Почему связаны?", "why", trail)
             if neighbors:
