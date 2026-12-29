@@ -192,11 +192,11 @@ def recover(db: Connection, ai: AI) -> None:
             ai.owner[:2],
         ).fetchone()
     ):
-        db.execute(
-            "INSERT INTO chat_journal(bot_id,owner_id,id) VALUES(%s,%s,%s)",
-            (*ai.owner[:2], uuid4()),
-        )
         try:
+            db.execute(
+                "INSERT INTO chat_journal(bot_id,owner_id,id) VALUES(%s,%s,%s)",
+                (*ai.owner[:2], uuid4()),
+            )
             save(db, ai)
             return
         except OSError:

@@ -265,6 +265,8 @@ def create_dispatcher(
                 bot, TaskSession(database, vault, bot.id, owner_id), message
             ):
                 return
+        except (psycopg.Error, OSError):
+            await registration_failed(bot)
         except TelegramAPIError:
             return
         if database and (message.forward_origin or message.forward_date):
