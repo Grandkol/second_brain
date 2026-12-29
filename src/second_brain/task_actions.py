@@ -102,6 +102,7 @@ class OpenedTask(NamedTuple):
     task: Task
     signal_id: int | None
     feedback: str = ""
+    discussion: bool = False
 
 
 def card_buttons(
@@ -191,6 +192,10 @@ def action_buttons(
     exit_label: str = "Выйти",
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+    if task.properties.get("chat_turn_ids") and any(
+        a == "completed" for a, _ in actions
+    ):
+        actions = [*actions, ("discussion", "К обсуждению")]
     for action, label in actions:
         token = uuid4()
         db.execute(
@@ -798,8 +803,8 @@ def apply_action(
             ):
                 return OpenedTask(task, signal_id)
             return task
-        if action == "open":
-            return OpenedTask(task, signal_id)
+        if action in ("open", "discussion"):
+            return OpenedTask(task, signal_id, discussion=action == "discussion")
         if action in ("reschedule", "confirm_cancel"):
             subject = "этот экземпляр" if occurrence else "задачу"
             if action == "reschedule":

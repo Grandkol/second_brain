@@ -547,6 +547,7 @@ class AI:
                     f"Диалог {identifier.hex[:8]} · {dollars(cost, exact=True)} · Резерв {dollars(held, exact=True)}"
                     for identifier, cost, held in conversations
                 ),
+                "Сохранение итогов · $0,00 · локально",
                 *details,
             ]
         ), warning

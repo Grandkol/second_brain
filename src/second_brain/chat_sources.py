@@ -12,6 +12,7 @@ from second_brain.ai import AI, restricted
 from second_brain.ai_provider import Object
 from second_brain.chat_history import Turn
 from second_brain.preferences import read_preferences
+from second_brain.privacy import chat_copy
 from second_brain.search import LABELS
 from second_brain.search_documents import (
     Document,
@@ -43,7 +44,7 @@ def intent(question: str) -> str:
     ):
         return "explanation"
     if re.search(
-        r"(?i)совет|порекомендуй|сравни|разбери|проанализируй|как лучше|стоит ли",
+        r"(?i)совет|порекомендуй|сравни|составь план|разбери|проанализируй|как лучше|стоит ли",
         question,
     ):
         return "advice"
@@ -198,7 +199,9 @@ def select(ai: AI, turn: Turn) -> Object:
             k: d
             for k, d in snapshot.documents.items()
             if not any(
-                UUID(parent) in waiting for parent in provenance(snapshot.documents, d)
+                UUID(parent) in waiting
+                or chat_copy(snapshot.documents[UUID(parent)].fields)
+                for parent in provenance(snapshot.documents, d)
             )
         }
         parent = turn.content.get("parent")
@@ -266,7 +269,11 @@ def valid(docs: dict[UUID, Document], waiting: set[UUID], content: Object) -> bo
         if any(UUID(parent) in waiting for parent in ref["versions"]):
             return False
         doc = docs.get(UUID(ref["id"]))
-        if doc is None or provenance(docs, doc) != ref["versions"]:
+        if (
+            doc is None
+            or provenance(docs, doc) != ref["versions"]
+            or any(chat_copy(docs[UUID(p)].fields) for p in ref["versions"])
+        ):
             return False
     return True
 

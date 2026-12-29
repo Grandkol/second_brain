@@ -32,6 +32,8 @@ from aiogram.types import (
 
 from second_brain import (
     chat,
+    chat_archive,
+    chat_bulk,
     chat_history,
     chat_input,
     knowledge,
@@ -913,6 +915,20 @@ def create_dispatcher(
                 else:
                     await deliver(bot, original, None)
             return
+        if removal := chat_bulk.CALLBACK.fullmatch(data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            await chat_bulk.handle(
+                bot,
+                ai,
+                message=message.message_id,
+                token=UUID(removal[1]),
+                action=removal[2],
+            )
+            return
         if data.startswith("chat:"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -927,6 +943,7 @@ def create_dispatcher(
                     ),
                     message.message_id,
                     data,
+                    message.text or "",
                 )
             return
         if data == "/review" or re.fullmatch("knowledge(?::[0-9a-f]{32})?", data):
@@ -1191,7 +1208,7 @@ def create_dispatcher(
             await listen(bot, UUID(hex=data[6:]))
             return
         if re.fullmatch(
-            r"ctx:[0-9a-f]{32}:(?:yes|cancel|single|future|rule:[A-Za-z0-9]+|[1-9][0-9]{0,8})",
+            r"ctx:[0-9a-f]{32}:(?:yes|retry|cancel|single|future|rule:[A-Za-z0-9]+|[1-9][0-9]{0,8})",
             data,
         ):
             with suppress(TelegramAPIError, OSError):
@@ -1330,6 +1347,27 @@ def create_dispatcher(
                 back = await asyncio.to_thread(
                     prompt_route, TaskSession(database, vault, bot.id, owner_id), token
                 )
+            if isinstance(result, OpenedTask) and result.discussion:
+                links = result.task.properties.get("chat_turn_ids")
+                ai = AI(
+                    TaskSession(database, vault, bot.id, owner_id),
+                    provider,
+                    clock,
+                    zone,
+                )
+                turn = (
+                    await asyncio.to_thread(chat_archive.open_turn, ai, str(links[-1]))
+                    if isinstance(links, list) and links
+                    else None
+                )
+                if turn:
+                    await chat.reopen(bot, ai, turn)
+                else:
+                    await bot.send_message(
+                        owner_id,
+                        "Диалог недоступен. Проверьте режим приватности или откройте /chats. Задача сохранена.",
+                    )
+                return True
             if isinstance(result, EventNotice):
                 await display(
                     bot, owner_id, Entry(result.text, result.markup), target, back

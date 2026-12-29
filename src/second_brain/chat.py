@@ -3,6 +3,7 @@
 import asyncio
 import re
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -21,7 +22,9 @@ from aiogram.utils.formatting import Text, TextLink, as_list
 from second_brain import (
     chat_archive,
     chat_model,
+    chat_save,
     chat_sources,
+    chat_tasks,
     chat_topics,
     chat_web,
     dialogues,
@@ -72,9 +75,16 @@ def resolve(db: Connection, ai: AI, turn: Turn) -> dict[UUID, Document] | None:
 
 
 def render(
-    ai: AI, turn: Turn, start: int = 0, *, reopen: bool = False
+    ai: AI,
+    turn: Turn,
+    start: int = 0,
+    *,
+    reopen: bool = False,
+    connection: Connection | None = None,
 ) -> tuple[Text, InlineKeyboardMarkup | None]:
-    with psycopg.connect(ai.session.database) as db:
+    with (
+        nullcontext(connection) if connection else psycopg.connect(ai.session.database)
+    ) as db:
         docs = resolve(db, ai, turn)
         if docs is None:
             return Text(STALE), None
@@ -315,6 +325,23 @@ def render(
                             )
                         ]
                     )
+        if turn.status == "done" and not start:
+            rows.append(
+                [
+                    button(
+                        db, ai, turn, turn.progress, "Сохранить ответ", "save:answer"
+                    ),
+                    button(db, ai, turn, turn.progress, "Сохранить…", "save:menu"),
+                ]
+            )
+            if chat_tasks.candidates(turn):
+                rows.append(
+                    [
+                        button(
+                            db, ai, turn, turn.progress, "Создать задачи", "save:tasks"
+                        )
+                    ]
+                )
         if not lines:
             lines.append(Text("В доступных материалах ответа нет."))
         if turn.content["partial"]:
@@ -524,6 +551,18 @@ async def message(
     if message.forward_origin or message.forward_date:
         return False
     text = (message.text or "").strip()
+    if (reply := message.reply_to_message) and (
+        reply.from_user
+        and reply.from_user.id == bot.id
+        and reply.text == chat_save.EDIT
+        and text
+        and not text.startswith("/")
+    ):
+        await chat_save.correction(bot, ai, reply.message_id, text)
+        return True
+    if text == "/save_chat":
+        await chat_save.handle(bot, ai)
+        return True
     if text == "/ask":
         await prompt(bot, ai.session, ai.clock())
         return True
@@ -643,6 +682,18 @@ def action(ai: AI, message_id: int, token: UUID) -> tuple[Turn, str] | None:
                     )
                 else:
                     return None
+            if command.startswith("save:"):
+                if not db.execute(
+                    "DELETE FROM chat_buttons WHERE token=%s", (token,)
+                ).rowcount:
+                    return None
+                if command.startswith(
+                    ("save:confirm:", "save:edit:", "save:cancel", "save:exclude:")
+                ):
+                    db.execute(
+                        "DELETE FROM chat_buttons WHERE turn_id=%s AND message_id=%s AND action LIKE 'save:%%'",
+                        (turn.id, message_id),
+                    )
             if row[1] == "web" or row[1].startswith("bookmark:"):
                 if turn.status != "done" or resolve(db, ai, turn) is None:
                     return None
@@ -690,12 +741,15 @@ def source(ai: AI, turn: Turn, index: int) -> str:
     return STALE
 
 
-async def choose(bot: Bot, ai: AI, message_id: int, data: str) -> None:
+async def choose(bot: Bot, ai: AI, message_id: int, data: str, preview: str) -> None:
     if found := re.fullmatch("chat:([0-9a-f]{32})", data):
         selected = await asyncio.to_thread(action, ai, message_id, UUID(found[1]))
         text = STALE
         if selected:
             turn, command = selected
+            if command.startswith("save:"):
+                await chat_save.handle(bot, ai, turn, command[5:], preview)
+                return
             if command == "origin":
                 await reopen(bot, ai, turn)
                 return

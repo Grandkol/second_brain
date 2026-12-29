@@ -14,7 +14,7 @@ from ruamel.yaml.error import YAMLError
 
 from second_brain.mentions import KINDS
 from second_brain.notes import source_address
-from second_brain.privacy import capture_ids, open_folder, reply_sources
+from second_brain.privacy import capture_ids, open_folder, reply_sources, saved_copies
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter, parse_task
 from second_brain.vault import read_document, walk_active
@@ -332,6 +332,7 @@ def scan(
         )
         for key in capture_ids(note, source, plan, article)
     }
+    derived = saved_copies(db, owner)
     visible: dict[UUID, Document] = {}
 
     unresolved: set[UUID] = set()
@@ -343,6 +344,9 @@ def scan(
             raise ValueError("Cyclic or unavailable source")
         unresolved.add(key)
         doc = documents[key]
+        if key in derived and "chat_turn_ids" not in doc.fields:
+            # Offline metadata edits cannot turn an assistant response into owner evidence.
+            doc = replace(doc, fields=doc.fields | {"chat_turn_ids": []})
         private, parents = captures.get(key, (False, []))
         sources = set()
         for parent in set(parents):

@@ -87,7 +87,7 @@ class Capture(NamedTuple):
 
 def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
-        from second_brain import chat_history, knowledge
+        from second_brain import chat_bulk, chat_history, knowledge
 
         knowledge.initialize(db)
         initialize_queue(db)
@@ -97,6 +97,7 @@ def initialize(database: str) -> None:
         initialize_privacy(db)
         initialize_search(db)
         chat_history.initialize(db)
+        chat_bulk.initialize(db)
         initialize_ai(db)
         from second_brain.summaries import initialize_summaries
 
@@ -235,6 +236,7 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS chat_choice uuid,
             ADD COLUMN IF NOT EXISTS chat_dialogue uuid,
             ADD COLUMN IF NOT EXISTS chat_private boolean,
+            ADD COLUMN IF NOT EXISTS chat_derived boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS progress_id bigint,
             ADD COLUMN IF NOT EXISTS registered_at timestamptz,
             ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}',
@@ -1214,6 +1216,31 @@ def capture_message(
                 """UPDATE telegram_captures SET plan=%s,category_plan=NULL,reminder_prompt=NULL,chosen_at=%s WHERE note_id=%s""",
                 (Jsonb(properties), now, document_id),
             )
+        if (
+            kind == "task"
+            and "chat_turn_ids" not in properties
+            and (
+                reply_to or re.search(r"(?i)\b(?:напомни(?:те)?|напоминай)\b", pending)
+            )
+        ):
+            if reply_to:
+                origin = db.execute(
+                    """SELECT turn_id FROM chat_receipts WHERE bot_id=%s AND owner_id=%s AND message_id=%s AND turn_id IS NOT NULL ORDER BY response DESC LIMIT 1""",
+                    (key.bot_id, key.chat_id, reply_to),
+                ).fetchone()
+            else:
+                origin = db.execute(
+                    """SELECT t.id FROM chat_turns t JOIN chat_dialogues d ON t.conversation=d.id
+                    WHERE d.bot_id=%s AND d.owner_id=%s AND d.active AND d.private=%s
+                    AND t.message_id<%s AND t.status='done' ORDER BY t.message_id DESC LIMIT 1""",
+                    (key.bot_id, key.chat_id, private, key.message_id),
+                ).fetchone()
+            if origin:
+                properties["chat_turn_ids"] = [str(origin[0])]
+                db.execute(
+                    "UPDATE telegram_captures SET reply_to=NULL,chat_derived=true,plan=%s WHERE note_id=%s",
+                    (Jsonb(properties), document_id),
+                )
         if private:
             properties["private"] = True
         audio = original(

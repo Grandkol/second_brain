@@ -10,7 +10,7 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from second_brain import chat, chat_decisions, chat_web
+from second_brain import chat, chat_bulk, chat_decisions, chat_save, chat_web
 from second_brain.ai import AI
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
@@ -52,6 +52,16 @@ async def route(
     text = text.strip()
     if mixed_parts(text):
         return False
+    if deletion := chat_bulk.REQUEST.fullmatch(text):
+        if voice and not await asyncio.to_thread(end_voice, ai, message_id, False):
+            return True
+        await chat_bulk.handle(bot, ai, deletion[1] or "")
+        return True
+    if kind := chat_save.REQUESTS.get(text.casefold().rstrip(".!")):
+        if voice and not await asyncio.to_thread(end_voice, ai, message_id, False):
+            return True
+        await chat_save.handle(bot, ai, action=kind)
+        return True
     web = chat_web.direct(text) is not None
     if not web and (
         lookup := re.fullmatch(

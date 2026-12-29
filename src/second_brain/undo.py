@@ -64,14 +64,14 @@ def file_bytes(vault: Path, path: Path) -> bytes:
 def remove_note(vault: Path, path: Path, expected: bytes, temporary: str) -> None:
     # The server trash already contains the original. Check the displaced
     # inode before unlinking, including on restart after an interrupted move.
-    with publication_directory(vault, path.parent) as folder:
+    with document_directory(vault, path.parent / "marker.md") as folder:
         names = os.listdir(folder)
         if path.name in names:
             if not matches(folder, path.name, expected):
                 raise OSError("Note changed")
             atomic_rename(folder, path.name, temporary)
         if temporary in os.listdir(folder):
-            with publication_directory(vault, path.parent) as current:
+            with document_directory(vault, path.parent / "marker.md") as current:
                 if not os.path.sameopenfile(current, folder) or not matches(
                     folder, temporary, expected
                 ):
@@ -297,6 +297,10 @@ def undo_task(
 
 def expire_trash(session: TaskSession, now: datetime) -> None:
     with psycopg.connect(session.database) as db:
+        db.execute(
+            "DELETE FROM chat_deletions WHERE bot_id=%s AND owner_id=%s AND expires<=%s",
+            (*session[2:], now),
+        )
         db.execute(
             """UPDATE capture_creations SET trash=NULL
             FROM telegram_captures c WHERE operation=c.note_id AND c.bot_id=%s AND c.chat_id=%s
