@@ -128,6 +128,8 @@ def replace_document(
             stream.flush()
             os.fsync(fd)
             if expected is None:
+                if authorize is not None and not authorize():
+                    raise OSError("Document no longer authorized")
                 with document_directory(vault, path) as current:
                     if not os.path.sameopenfile(directory, current):
                         raise OSError("Document directory changed")

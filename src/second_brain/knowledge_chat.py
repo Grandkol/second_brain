@@ -183,6 +183,9 @@ def action(session: TaskSession, message: int, data: str | Message) -> View | No
             view.button(
                 db, session, "Связи", "relations", **graph_review.context(db, session)
             )
+            view.button(
+                db, session, "Карточки", "cards", **graph_review.context(db, session)
+            )
             return view
         if isinstance(data, Message):
             row = db.execute(
@@ -234,6 +237,9 @@ def action(session: TaskSession, message: int, data: str | Message) -> View | No
                 + display(payload["labels"], payload.get("synonyms"))
             )
             view.button(db, session, "", "reply", rev=payload["rev"])
+            view.button(
+                db, session, "Карточки", "cards", **graph_review.context(db, session)
+            )
             return view
         if isinstance(data, Message):
             if private_reply(db, session, data):

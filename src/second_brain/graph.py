@@ -256,6 +256,14 @@ def initialize(db: Connection) -> None:
         bot_id bigint, owner_id bigint, vault text, carrier uuid, relation uuid,
         source uuid NOT NULL, target uuid NOT NULL, kind text NOT NULL, digest text NOT NULL,
         PRIMARY KEY(bot_id,owner_id,vault,carrier,relation))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_cards(
+        bot_id bigint, owner_id bigint, vault text, card uuid PRIMARY KEY,
+        private boolean NOT NULL, field text NOT NULL, name text NOT NULL,
+        path text NOT NULL, digest text NOT NULL, versions jsonb NOT NULL,
+        status text NOT NULL DEFAULT 'planned', created timestamptz NOT NULL DEFAULT now())""")
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_card_bans(
+        bot_id bigint, owner_id bigint, vault text, private boolean, field text, name text,
+        PRIMARY KEY(bot_id,owner_id,vault,private,field,name))""")
     db.execute("""CREATE TABLE IF NOT EXISTS graph_feedback(
         bot_id bigint, owner_id bigint, vault text, private boolean, source uuid, target uuid,
         kind text, facts text, decision text NOT NULL, created timestamptz NOT NULL DEFAULT now(),

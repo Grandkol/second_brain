@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from second_brain import graph, graph_block, knowledge
+from second_brain import graph, graph_block, graph_entities, knowledge
 from second_brain.privacy import privacy_mode
 from second_brain.search_documents import Document, Snapshot, scan
 from second_brain.task_versions import Connection, TaskSession
@@ -87,28 +87,12 @@ class Choice(NamedTuple):
 
 
 def proposals(snapshot: Snapshot) -> Iterator[Choice]:
-    projects: dict[tuple[bool, str], list[Document]] = {}
-    for doc in snapshot.documents.values():
-        if doc.kind == "project":
-            projects.setdefault((doc.private, graph.canonical(doc.title)), []).append(
-                doc
-            )
-    for doc in snapshot.documents.values():
-        names = doc.fields.get("sb_projects", [])
-        if not isinstance(names, list) or doc.kind not in ("note", "project"):
-            continue
-        for name in names:
-            if not isinstance(name, str):
-                continue
-            hits = projects.get((doc.private, graph.canonical(name)), [])
-            if len(hits) == 1 and hits[0] != doc:
-                yield Choice(
-                    doc,
-                    hits[0],
-                    "mention",
-                    "sb_projects",
-                    "Подтверждённое упоминание проекта",
-                )
+    for (identifier, field, _), card in graph_entities.identities(snapshot).items():
+        doc = snapshot.documents[identifier]
+        host = (
+            doc if field == "sb_projects" and doc.kind in {"note", "project"} else card
+        )
+        yield Choice(doc, card, "mention", field, "Подтверждённое упоминание", host)
 
 
 def pending(
@@ -284,7 +268,16 @@ def observe(db: Connection, session: TaskSession, snapshot: Snapshot) -> None:
 
 def restored(db: Connection, session: TaskSession, snapshot: Snapshot) -> bool:
     observe(db, session, snapshot)
-    return bool(
+    cards = {d.id for d in snapshot.documents.values() if "sb_entity" in d.fields}
+    if cards:
+        cards.difference_update(
+            key
+            for (key,) in db.execute(
+                "SELECT card FROM graph_cards WHERE bot_id=%s AND owner_id=%s AND vault=%s",
+                scope(session),
+            )
+        )
+    return bool(cards) or bool(
         db.execute(
             """SELECT 1 FROM graph_imported WHERE bot_id=%s AND owner_id=%s AND vault=%s LIMIT 1""",
             scope(session),
@@ -431,13 +424,25 @@ def process(session: TaskSession) -> None:
         knowledge.lock(db, session)
         snapshot = scan(db, session)
         observe(db, session, snapshot)
+        from second_brain import graph_cards
+
+        graph_cards.observe(db, session, snapshot)
         if not mode(db, session).enabled:
             return
         allowed = eligible(db, session, snapshot)
-        for choice in pending(db, session, snapshot):
-            if choice.source.id in allowed:
-                try:
-                    apply(db, session, choice)
-                except (ValueError, OSError):
-                    continue
+        try:
+            if graph_cards.process(db, session, snapshot, allowed):
+                snapshot = scan(db, session, snapshot)
+        except (ValueError, OSError):
+            return
+        for _ in range(5):
+            for choice in pending(db, session, snapshot):
+                if choice.source.id in allowed:
+                    try:
+                        apply(db, session, choice)
+                    except (ValueError, OSError):
+                        continue
+                    snapshot = scan(db, session, snapshot)
+                    break
+            else:
                 break
