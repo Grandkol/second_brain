@@ -92,6 +92,18 @@ def forward_fingerprints(db: Connection, identifier: UUID) -> dict[str, object]:
     }
 
 
+def matches_edition(
+    fields: dict[str, object], url: str, digest: object, post_ids: set[str]
+) -> bool:
+    return bool(
+        (url and address(str(fields.get("url", ""))) == address(url))
+        or (digest and fields.get("source_digest") == digest)
+        or post_key(fields) in post_ids
+        or isinstance(ids := fields.get("publication_ids"), list)
+        and post_ids.intersection(ids)
+    )
+
+
 def find_match(db: Connection, vault: Path, identifier: UUID) -> str | None:
     row = db.execute(
         """SELECT bot_id,chat_id,url,private,content,scope FROM article_jobs JOIN telegram_captures USING(note_id)
@@ -128,13 +140,13 @@ def find_match(db: Connection, vault: Path, identifier: UUID) -> str | None:
                 fields, _ = frontmatter(
                     read_document(vault, (folder / name).relative_to(vault))
                 )
-                if not (
-                    (url and address(str(fields.get("url", ""))) == address(url))
-                    or (digest and fields.get("source_digest") == digest)
-                    or post_key(fields) in post_ids
-                    or (
-                        isinstance(ids := fields.get("publication_ids"), list)
-                        and post_ids.intersection(ids)
+                prior = fields.get("sb_merged", [])
+                if not matches_edition(fields, url, digest, post_ids) and not (
+                    isinstance(prior, list)
+                    and any(
+                        isinstance(edition, dict)
+                        and matches_edition(edition, url, digest, post_ids)
+                        for edition in prior
                     )
                 ):
                     continue
