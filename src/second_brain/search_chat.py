@@ -19,7 +19,14 @@ from aiogram.types import (
 from aiogram.utils.formatting import Bold, Text, TextLink, as_list
 from ruamel.yaml.error import YAMLError
 
-from second_brain import chat, chat_archive, knowledge, knowledge_chat, mentions
+from second_brain import (
+    chat,
+    chat_archive,
+    graph_chat,
+    knowledge,
+    knowledge_chat,
+    mentions,
+)
 from second_brain.ai import AI, Provider
 from second_brain.note_chat import navigate, propose
 from second_brain.note_reminders import remember_time
@@ -123,6 +130,7 @@ class SearchChat:
         session: TaskSession,
         text: str | Text,
         rows: list[list[tuple[str, Action]]],
+        graph_button: InlineKeyboardButton | None = None,
     ) -> int:
         now = self.clock()
         self.actions = {k: v for k, v in self.actions.items() if v.expires > now}
@@ -135,6 +143,8 @@ class SearchChat:
                 choices[token] = action
                 buttons.append(InlineKeyboardButton(text=label, callback_data=token))
             keyboard.append(buttons)
+        if graph_button:
+            keyboard.append([graph_button])
         body, entities = text.render() if isinstance(text, Text) else (text, None)
         sent = await bot.send_message(
             session.owner_id,
@@ -145,6 +155,10 @@ class SearchChat:
             reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard),
         )
         self.actions[sent.message_id] = Buttons(now + timedelta(minutes=15), choices)
+        if graph_button:
+            await asyncio.to_thread(
+                graph_chat.bind, session, graph_button, sent.message_id
+            )
         return sent.message_id
 
     async def deliver(
@@ -155,6 +169,7 @@ class SearchChat:
         snapshot: Snapshot,
         text: str,
         rows: list[list[tuple[str, Action]]],
+        location: Location | None = None,
     ) -> bool:
         while text:
             raw = text.encode("utf-16-le")
@@ -162,7 +177,14 @@ class SearchChat:
                 await self.stale(bot, session, state)
                 return False
             if len(raw) <= 8192:
-                await self.send(bot, session, text, rows)
+                extra = (
+                    await asyncio.to_thread(
+                        graph_chat.entry, session, snapshot, location.id, state.private
+                    )
+                    if location
+                    else None
+                )
+                await self.send(bot, session, text, rows, extra)
                 break
             # Keep the address intact whenever it fits in its own message.
             part = raw[:8192].decode("utf-16-le", errors="ignore")
@@ -311,7 +333,16 @@ class SearchChat:
         if not await asyncio.to_thread(unchanged, session, snapshot):
             await self.stale(bot, session, state)
             return
-        await self.send(bot, session, as_list(*blocks, sep="\n\n"), rows)
+        graph_button = None
+        if not parent and len(items) == 1 and items[0].location:
+            graph_button = await asyncio.to_thread(
+                graph_chat.entry,
+                session,
+                snapshot,
+                items[0].location.id,
+                state.private,
+            )
+        await self.send(bot, session, as_list(*blocks, sep="\n\n"), rows, graph_button)
 
     async def filters(self, bot: Bot, session: TaskSession, action: Action) -> None:
         state = action.state
@@ -523,7 +554,9 @@ class SearchChat:
         if details.back:
             rows.append([("К материалу", Action("open", state, details.back))])
         rows.append([back])
-        await self.deliver(bot, session, state, details.snapshot, details.text, rows)
+        await self.deliver(
+            bot, session, state, details.snapshot, details.text, rows, location
+        )
 
     async def choose(
         self, bot: Bot, session: TaskSession, message_id: int, data: str

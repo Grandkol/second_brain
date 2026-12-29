@@ -18,7 +18,7 @@ from aiogram.types import (
 )
 from psycopg.types.json import Jsonb
 
-from second_brain import knowledge, mentions
+from second_brain import graph, graph_chat, knowledge, mentions
 from second_brain.ai import AI
 from second_brain.knowledge import Labels, Settings
 from second_brain.notes import private_reply, valid_reply
@@ -279,33 +279,52 @@ def receipts(session: TaskSession) -> list[tuple[int, View]]:
     results = []
     with psycopg.connect(session.database) as db:
         config = knowledge.settings(db, session)
-        if not config.enabled:
-            return []
-        for message, report in report_updates(db, session):
+        for message, report in report_updates(db, session) if config.enabled else ():
             if report.markup:
                 results.append(
                     (message, View(report.text, report.markup.inline_keyboard))
                 )
         rows = db.execute(
-            """SELECT r.note_id,r.message_id,r.answer,r.markup
-              FROM knowledge_receipts r JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
-              WHERE r.bot_id=%s AND r.owner_id=%s AND NOT n.pending FOR UPDATE OF r""",
-            session[2:],
+            """SELECT r.note_id,r.message_id,r.answer,r.markup,n.note_id
+              FROM knowledge_receipts r LEFT JOIN knowledge_notes n USING(bot_id,owner_id,note_id)
+              WHERE r.bot_id=%s AND r.owner_id=%s AND (NOT %s OR n.pending IS NOT TRUE)
+              LIMIT 32 FOR UPDATE OF r SKIP LOCKED""",
+            (*session[2:], config.enabled),
         ).fetchall()
         if not rows:
             return results
         snapshot = scan(db, session)
         waiting = knowledge.waiting_sources(db, session)
-        for identifier, message, answer, markup in rows:
+        links = graph.relations(db, session, snapshot, False)
+        for identifier, message, answer, markup, classified in rows:
             if identifier in waiting:
                 continue
             doc = snapshot.documents.get(identifier)
-            if not doc:
-                continue
             db.execute(
                 "DELETE FROM knowledge_receipts WHERE bot_id=%s AND owner_id=%s AND note_id=%s",
                 (*session[2:], identifier),
             )
+            if not doc:
+                continue
+            rows_old = InlineKeyboardMarkup.model_validate(markup).inline_keyboard
+            if count := len(links.get(doc.id, {})):
+                rows_old.append(
+                    [
+                        graph_chat.button(
+                            db,
+                            session,
+                            False,
+                            f"🔗 Связанные материалы · {count}",
+                            "list",
+                            [graph_chat.step(doc)],
+                            message,
+                        )
+                    ]
+                )
+            if not config.enabled or not classified:
+                if count:
+                    results.append((message, View(answer, rows_old)))
+                continue
             try:
                 values = knowledge.labels(doc)
             except ValueError:
@@ -320,7 +339,6 @@ def receipts(session: TaskSession) -> list[tuple[int, View]]:
                 (*session[2:], doc.id, knowledge.content(doc), doc.private),
             ).fetchone():
                 answer += "\nЕсть предложения для проверки."
-            rows_old = InlineKeyboardMarkup.model_validate(markup).inline_keyboard
             for row in rows_old:
                 for button in row:
                     if button.text == "Изменить":

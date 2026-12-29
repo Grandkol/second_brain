@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 
-from second_brain import chat_history, search_vectors
+from second_brain import chat_history, graph, search_vectors
 from second_brain.search_documents import (
     Document,
     Passage,
@@ -18,6 +18,7 @@ from second_brain.vocabulary import matches, normalized
 
 
 def initialize_search(db: Connection) -> None:
+    graph.initialize(db)
     search_vectors.initialize(db)
     db.execute("""
         CREATE TABLE IF NOT EXISTS search_passages (
@@ -146,6 +147,9 @@ def refresh_words(
             ).fetchone() != (True,):
                 return None
             reconcile(db, session, documents)
+            graph.relations(
+                db, session, snapshot, False, publish=True, batch_size=batch_size
+            )
             pending = db.execute(
                 """WITH work AS (
                     SELECT document_id FROM search_pending
