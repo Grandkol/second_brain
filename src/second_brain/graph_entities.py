@@ -88,7 +88,7 @@ def candidates(snapshot: Snapshot) -> dict[Entity, list[Document]]:
         edge.target
         for source in snapshot.documents.values()
         if source.fields.get("projects") or source.fields.get("project_ids")
-        for edge in graph.evidence(source, addresses, {}, {})
+        for edge in graph.structured(source, addresses)
         if edge.kind == "project"
         and (target := snapshot.documents.get(edge.target))
         and source.private == target.private
@@ -104,7 +104,9 @@ def candidates(snapshot: Snapshot) -> dict[Entity, list[Document]]:
     return result
 
 
-def identities(snapshot: Snapshot) -> dict[tuple[UUID, str, str], Document]:
+def identities(
+    snapshot: Snapshot, *, unlinked_only: bool = False
+) -> dict[tuple[UUID, str, str], Document]:
     cards = candidates(snapshot)
     result = {}
     names = graph.addresses(snapshot)
@@ -115,7 +117,7 @@ def identities(snapshot: Snapshot) -> dict[tuple[UUID, str, str], Document]:
             doc.relations or doc.fields.get("projects") or doc.fields.get("project_ids")
         ):
             continue
-        for edge in graph.evidence(doc, names, {}, {}):
+        for edge in graph.structured(doc, names):
             target = snapshot.documents.get(edge.target)
             source = snapshot.documents.get(edge.source)
             if (
@@ -143,6 +145,8 @@ def identities(snapshot: Snapshot) -> dict[tuple[UUID, str, str], Document]:
                     card for card in choices if context & examples.get(card.id, set())
                 ]
             if len(choices) == 1 and doc.id != choices[0].id:
+                if unlinked_only and choices[0].id in assigned:
+                    continue
                 result[doc.id, entity.field, entity.name] = choices[0]
     return result
 

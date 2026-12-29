@@ -42,13 +42,26 @@ def canonical(value: str) -> str:
     return normalize("NFC", value.strip()).casefold()
 
 
-def resolve(names: Names, link: str, identifier: object = None) -> UUID | None:
+type Lookups = dict[str, list[str]]
+
+
+def resolve(
+    names: Names,
+    link: str,
+    identifier: object = None,
+    *,
+    lookups: Lookups | None = None,
+) -> UUID | None:
     candidates: set[UUID | None] = set()
     if link:
         match = LINK.fullmatch(link)
         if not match:
             return None
-        candidates = names.get(canonical(match[1]).removesuffix(".md"), set())
+        address = canonical(match[1]).removesuffix(".md")
+        candidates = names.get(address, set())
+        if lookups is not None:
+            # Empty and ambiguous results must be invalidated on a future move too.
+            lookups[address] = sorted(map(str, candidates))
     if identifier is not None:
         try:
             key = UUID(str(identifier))
@@ -72,17 +85,20 @@ def project_pairs(doc: Document) -> list[tuple[object, str]] | None:
     return list(zip(ids or [None] * len(links), links or [""] * len(ids), strict=True))
 
 
-def evidence(
-    doc: Document, names: Names, previous: dict[str, str], bindings: dict[str, str]
+def structured(
+    doc: Document, names: Names, *, lookups: Lookups | None = None
 ) -> Iterator[Evidence]:
+    def target_for(link: str, key: object = None) -> UUID | None:
+        return resolve(names, link, key, lookups=lookups)
+
     fields = doc.fields
     for key, link in project_pairs(doc) or ():
-        if target := resolve(names, link, key):
+        if target := target_for(link, key):
             yield Evidence(
                 doc.id, target, "project", link, "владелец · выбранный проект"
             )
-    if target := resolve(
-        names, str(fields.get("source_link", "")), fields.get("source_id")
+    if target := target_for(
+        str(fields.get("source_link", "")), fields.get("source_id")
     ):
         kind = "task" if doc.kind == "task" else "source"
         yield Evidence(
@@ -95,11 +111,8 @@ def evidence(
 
     for line in doc.relations if enabled() else ():
         item = graph_block.parse(line)
-        if item and resolve(names, item.link, item.other):
-            if (
-                item.source
-                and resolve(names, item.from_link, item.source) != item.source
-            ):
+        if item and target_for(item.link, item.other):
+            if item.source and target_for(item.from_link, item.source) != item.source:
                 continue
             source, target = item.endpoints(doc.id)
             origin = "владелец" if item.origin == "owner" else "автоматически"
@@ -111,6 +124,16 @@ def evidence(
                 f"{origin} · {item.recorded:%d.%m.%Y}",
             )
 
+
+def evidence(
+    doc: Document,
+    names: Names,
+    previous: dict[str, str],
+    bindings: dict[str, str],
+    *,
+    lookups: Lookups | None = None,
+) -> Iterator[Evidence]:
+    yield from structured(doc, names, lookups=lookups)
     prose = "\n".join(line for _, line in prose_lines(doc.body))
     prose = re.sub(r"(`+).*?\1", " ", prose, flags=re.DOTALL)
     for match in LINK.finditer(prose):
@@ -118,7 +141,7 @@ def evidence(
         # Keep it through conflicts so a replacement cannot steal the address.
         if match[0] in previous:
             bindings[match[0]] = previous[match[0]]
-        if target := resolve(names, match[0], previous.get(match[0])):
+        if target := resolve(names, match[0], previous.get(match[0]), lookups=lookups):
             bindings[match[0]] = str(target)
             origin = (
                 "текст источника"
@@ -157,6 +180,35 @@ def restricted_blocks(documents: dict[UUID, Document], allowed: set[UUID]) -> se
     return blocked
 
 
+class Indexed(NamedTuple):
+    version: str
+    private: bool
+    bindings: dict[str, str]
+    edges: list[dict[str, str]]
+    lookups: Lookups | None
+
+    def current(self, doc: Document, names: Names) -> bool:
+        return (
+            self.version == doc.version
+            and self.private == doc.private
+            and self.lookups is not None
+            and all(
+                sorted(map(str, names.get(key, ()))) == values
+                for key, values in self.lookups.items()
+            )
+        )
+
+    def evidence(self) -> Iterator[Evidence]:
+        for row in self.edges:
+            yield Evidence(
+                UUID(row["source"]),
+                UUID(row["target"]),
+                row["kind"],
+                row["fragment"],
+                row["origin"],
+            )
+
+
 def relations(
     db: Connection,
     session: TaskSession,
@@ -172,9 +224,9 @@ def relations(
     scope = (*session[2:], str(session.vault))
     indexed = (
         {
-            key: (version, locked, bindings, edges)
-            for key, version, locked, bindings, edges in db.execute(
-                """SELECT node,version,private,bindings,edges FROM graph_nodes
+            key: Indexed(*row)
+            for key, *row in db.execute(
+                """SELECT node,version,private,bindings,edges,lookups FROM graph_nodes
         WHERE bot_id=%s AND owner_id=%s AND vault=%s""",
                 scope,
             )
@@ -195,11 +247,17 @@ def relations(
     changed = []
     for doc in active.values():
         stored = indexed.get(doc.id)
-        bindings: dict[str, str] = {}
+        if stored and stored.current(doc, names):
+            bindings, lookups = stored.bindings, stored.lookups
+            candidates = stored.evidence()
+        else:
+            bindings, lookups = {}, {}
+            candidates = evidence(
+                doc, names, stored.bindings if stored else {}, bindings, lookups=lookups
+            )
         edges = []
-        for edge in dict.fromkeys(
-            evidence(doc, names, stored[2] if stored else {}, bindings)
-        ):
+        complete = True
+        for edge in dict.fromkeys(candidates):
             source, target = active.get(edge.source), active.get(edge.target)
             if (
                 not source
@@ -211,6 +269,9 @@ def relations(
                     and not (source.private == doc.private == target.private)
                 )
             ):
+                # A missing explicit UUID or a privacy change may become
+                # resolvable without a change to the carrier or to any name.
+                complete = False
                 continue
             edge = edge._replace(carrier=doc.id)
             for a, b in ((source.id, target.id), (target.id, source.id)):
@@ -228,7 +289,11 @@ def relations(
                         "status": "confirmed",
                     }
                 )
-        if publish and stored != (doc.version, doc.private, bindings, edges):
+        if not complete:
+            lookups = None
+        if publish and stored != Indexed(
+            doc.version, doc.private, bindings, edges, lookups
+        ):
             saved = doc.fields.get("saved_at") or doc.fields.get("created") or ""
             changed.append(
                 (
@@ -241,11 +306,14 @@ def relations(
                     str(saved),
                     Jsonb(bindings),
                     Jsonb(edges),
+                    Jsonb(lookups) if lookups is not None else None,
                 )
             )
+            if batch_size is not None and len(changed) >= batch_size:
+                break
 
     if publish:
-        assert not private
+        assert not private and allowed is None
         missing = list(indexed.keys() - active.keys())
         if missing:
             db.execute(
@@ -255,11 +323,11 @@ def relations(
         if changed:
             with db.cursor() as cursor:
                 cursor.executemany(
-                    """INSERT INTO graph_nodes(bot_id,owner_id,vault,node,version,private,kind,title,saved,bindings,edges)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    """INSERT INTO graph_nodes(bot_id,owner_id,vault,node,version,private,kind,title,saved,bindings,edges,lookups)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT(bot_id,owner_id,vault,node) DO UPDATE SET version=excluded.version,private=excluded.private,kind=excluded.kind,
-                    title=excluded.title,saved=excluded.saved,bindings=excluded.bindings,edges=excluded.edges""",
-                    changed[:batch_size],
+                    title=excluded.title,saved=excluded.saved,bindings=excluded.bindings,edges=excluded.edges,lookups=excluded.lookups""",
+                    changed,
                 )
     return graph
 
@@ -275,6 +343,7 @@ def initialize(db: Connection) -> None:
         bot_id bigint, owner_id bigint, vault text, node uuid, version text NOT NULL,
         private boolean NOT NULL, kind text NOT NULL, title text NOT NULL, saved text NOT NULL,
         bindings jsonb NOT NULL, edges jsonb NOT NULL, PRIMARY KEY(bot_id,owner_id,vault,node))""")
+    db.execute("ALTER TABLE graph_nodes ADD COLUMN IF NOT EXISTS lookups jsonb")
     db.execute("""CREATE TABLE IF NOT EXISTS graph_preferences(
         bot_id bigint, owner_id bigint, vault text, revision uuid NOT NULL, enabled boolean NOT NULL,
         PRIMARY KEY(bot_id,owner_id,vault))""")

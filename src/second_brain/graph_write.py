@@ -87,7 +87,9 @@ class Choice(NamedTuple):
 
 
 def proposals(snapshot: Snapshot) -> Iterator[Choice]:
-    for (identifier, field, _), card in graph_entities.identities(snapshot).items():
+    for (identifier, field, _), card in graph_entities.identities(
+        snapshot, unlinked_only=True
+    ).items():
         doc = snapshot.documents[identifier]
         host = (
             doc if field == "sb_projects" and doc.kind in {"note", "project"} else card
@@ -104,14 +106,8 @@ def pending(
             scope(session),
         )
     )
-    links = graph.relations(db, session, snapshot, False)
     for choice in proposals(snapshot):
-        if (choice.source.id, choice.target.id, choice.kind) in blocked:
-            continue
-        edges = links.get(choice.source.id, {}).get(choice.target.id, [])
-        if not any(
-            e.kind == choice.kind and e.source == choice.source.id for e in edges
-        ):
+        if (choice.source.id, choice.target.id, choice.kind) not in blocked:
             yield choice
 
 
@@ -293,6 +289,7 @@ def apply(
     manual: bool = False,
     undo: Change | None = None,
     repair: Change | None = None,
+    snapshot: Snapshot | None = None,
 ) -> str:
     config = mode(db, session)
     source, target = choice.source, choice.target
@@ -378,7 +375,7 @@ def apply(
             (lock_key(session),),
         ).fetchone() != (True,):
             return False
-        current = scan(db, session)
+        current = scan(db, session, snapshot)
         if (
             mode(db, session) != config
             or private != privacy_mode(db, *session[2:])[0]
@@ -388,7 +385,7 @@ def apply(
             or current.documents.get(host.id) != host
             or current.documents.get(source.id) != source
             or current.documents.get(target.id) != target
-            or (not previous and exists(db, session, current, choice))
+            or (manual and not previous and exists(db, session, current, choice))
         ):
             return False
         names = graph.addresses(current)
@@ -441,7 +438,7 @@ def process(session: TaskSession) -> None:
             for choice in pending(db, session, snapshot):
                 if {choice.source.id, choice.host.id} <= allowed:
                     try:
-                        apply(db, session, choice)
+                        apply(db, session, choice, snapshot=snapshot)
                     except (ValueError, OSError):
                         continue
                     snapshot = scan(db, session, snapshot)
