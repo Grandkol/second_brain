@@ -210,6 +210,66 @@ def test_scoped_context_and_revocation_discard_late_or_replayed_answers(
     assert "Потрачено $0,30" in app.message("/budget", 12).text
 
 
+def test_short_chat_reserves_only_the_prepared_request(tmp_path: Path) -> None:
+    wire = Slow()
+    model = Model(
+        "metered",
+        "Standard",
+        fixed=Decimal(0),
+        input_rate=Decimal("0.00000075"),
+        output_rate=Decimal("0.0000045"),
+        max_input=400_000,
+        cached_rate=Decimal("0.000000075"),
+    )
+    record(tmp_path / "Опыт.md", "Базилик растёт у окна 🌿.")
+    app = Scenario(tmp_path, provider=Provider((model,), wire))
+    app.message("/ai чат вкл", 1)
+    app.message("/budget 0,03", 2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(app.message, "/ask [Standard] Посоветуй базилик", 3)
+        try:
+            assert wire.started.wait(5)
+            (body,) = wire.bodies
+            assert "🌿" in str(wire.payload()["sources"])
+            maximum = model.price(len(json.dumps(body).encode()) + 256, 1024)
+            assert maximum and maximum < Decimal("0.03")
+            reserved = format(maximum, "f").rstrip("0").replace(".", ",")
+            assert f"Резерв ${reserved} " in app.message("/budget", 4).text
+        finally:
+            wire.release.set()
+        assert "рассеянный" in job.result().text
+    report = app.message("/budget", 5).text
+    assert "Потрачено $0,00003" in report and "Резерв $0,00" in report
+    assert len(wire.bodies) == 1
+
+
+def test_metered_chat_rechecks_price_and_budget_before_sending(tmp_path: Path) -> None:
+    wire = ChatWire()
+    model = Model(
+        "metered",
+        "Fast",
+        fixed=Decimal(0),
+        input_rate=Decimal("0.00001"),
+        max_input=400_000,
+    )
+    app = Scenario(tmp_path, provider=Provider((model,), wire))
+    app.message("/ai чат вкл", 1)
+    app.message("/budget 0,30", 2)
+    question = "/ask Объясни " + "базилик " * 250
+    quote = app.message(question, 3)
+    assert "Продолжить?" in quote.text and not wire.bodies
+    app.message("/budget 0,10", 4)
+    app.click(quote, "Продолжить")
+    assert not wire.bodies
+    app.message("/budget 0,30", 5)
+    quote = app.message(question, 6)
+    app.click(quote, "Продолжить")
+    (body,) = wire.bodies
+    cost = Decimal(len(json.dumps(body).encode()) + 256) * model.input_rate
+    assert Decimal("0.10") < cost <= Decimal("0.30")
+    assert "Максимум $" + format(cost, "f").rstrip("0").replace(".", ",") in quote.text
+
+
 def test_chat_cost_approval_selection_and_changed_context(tmp_path: Path) -> None:
     wire = ChatWire()
     folder = tmp_path / "shared"

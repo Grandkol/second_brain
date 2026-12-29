@@ -106,6 +106,35 @@ def test_web_and_answer_share_one_quote_and_reservation(tmp_path: Path) -> None:
     assert len(reports) == 1 and len(wire.bodies) == 1
 
 
+def test_metered_web_quote_covers_unknown_snippets_before_search(
+    tmp_path: Path,
+) -> None:
+    wire = ChatWire()
+    queries = []
+
+    def search(query: str, timeout: float) -> list[dict[str, str]]:
+        queries.append(query)
+        return [{"url": "https://public.invalid/guide", "snippet": "Новая версия"}]
+
+    model = replace(
+        wire.provider("0").models[0],
+        max_input=400_000,
+        input_rate=Decimal("0.0000002"),
+    )
+    web = Web("lookup", Decimal("0.03"), search, addresses)
+    app = Scenario(
+        tmp_path, provider=replace(wire.provider(), models=(model,), web=web)
+    )
+    app.message("/ai чат вкл", 1)
+    app.message("/ai интернет вкл", 2)
+    quote = app.message(REQUEST, 3)
+    assert "Максимум $0,11" in quote.text and not queries and not wire.bodies
+    app.click(quote, "Продолжить")
+    assert len(queries) == len(wire.bodies) == 1
+    report = app.message("/budget", 4).text
+    assert "Потрачено $0,030002" in report and "Резерв $0,00" in report
+
+
 def test_web_sources_have_dates_and_only_selected_link_is_saved(tmp_path: Path) -> None:
     from tests.integration.article_site import download, response
 

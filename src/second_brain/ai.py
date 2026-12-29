@@ -771,11 +771,22 @@ class AI:
                     (request.max_output, *key, request.max_output),
                 )
                 model = self.model(state, kind)
-                if (
-                    not model
-                    or (upper := model.price(model.max_input, request.max_output))
-                    is None
-                ):
+                if not model:
+                    return Result("unavailable")
+                inputs = model.max_input
+                if kind in CHAT_KINDS and kind != "web":
+                    body = request_body(
+                        model.name,
+                        request.data,
+                        request.instructions,
+                        request.max_output,
+                    )
+                    bound = model.chat_input_bound(body)
+                    if bound is None:
+                        return Result("unavailable")
+                    inputs = bound
+                upper = model.price(inputs, request.max_output)
+                if upper is None:
                     return Result("unavailable")
                 next_level = {"Fast": "Standard", "Standard": "Advanced"}.get(
                     model.level

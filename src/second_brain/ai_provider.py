@@ -62,6 +62,12 @@ class Model:
     cached_rate: Decimal | None = None
     knowledge_overhead: int | None = None
 
+    def chat_input_bound(self, body: Object) -> int | None:
+        """Allow one token per serialized byte plus the chat framing allowance."""
+        inputs = len(json.dumps(body).encode()) + 256
+        # Fixed-price test models may omit a context limit.
+        return inputs if inputs <= (self.max_input or 16384) else None
+
     def knowledge_capacity(self, *, test: bool) -> int:
         """Worst case: one token per wire byte plus provider-side framing."""
         extra = self.knowledge_overhead

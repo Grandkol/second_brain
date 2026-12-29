@@ -108,7 +108,24 @@ def generate(
             return content
         kind = turn.content["kind"]
         model = ai.model(state, kind)
-        price = model.price(model.max_input, LIMIT) if model else None
+        instructions = (
+            chat_sources.INSTRUCTIONS if query is None else chat_web.INSTRUCTIONS
+        )
+        price = None
+        if model:
+            body = request_body(
+                model.name,
+                json.dumps(payload, ensure_ascii=False),
+                instructions,
+                LIMIT,
+            )
+            inputs = model.chat_input_bound(body)
+            if inputs is None:
+                return content | {
+                    "notice": "Вопрос с фрагментами не помещается в лимит модели."
+                }
+            # Web snippets are unknown until the paid lookup has completed.
+            price = model.price(model.max_input if query is not None else inputs, LIMIT)
         if not model or price is None:
             available = [
                 level
@@ -123,21 +140,6 @@ def generate(
                 else ""
             )
             return content | {"notice": STATES["unavailable"] + "." + hint}
-        instructions = (
-            chat_sources.INSTRUCTIONS if query is None else chat_web.INSTRUCTIONS
-        )
-        body = request_body(
-            model.name,
-            json.dumps(payload, ensure_ascii=False),
-            instructions,
-            LIMIT,
-        )
-        encoded = json.dumps(body).encode()
-        # A byte per token is conservative for text. Bound fixed-price test models too.
-        if len(encoded) + 256 > (model.max_input or 16384):
-            return content | {
-                "notice": "Вопрос с фрагментами не помещается в лимит модели."
-            }
         day = ai.today(db)
         remaining = state.monthly - sum(ai.totals(db, day), Decimal(0))
         total = price
@@ -156,7 +158,7 @@ def generate(
                 "maximum": str(total),
                 "generation": str(price),
                 "month": day.strftime("%Y-%m"),
-                "fingerprint": sha256(encoded).hexdigest(),
+                "fingerprint": sha256(json.dumps(body).encode()).hexdigest(),
             }
             if not approved or turn.content.get("approval") != quote:
                 return (
@@ -217,9 +219,7 @@ def generate(
                 and not chat_sources.SECRET.search(page["text"])
             ]
             body["input"][1]["content"] = json.dumps(payload, ensure_ascii=False)
-            if not payload["sources"] or len(json.dumps(body).encode()) + 256 > (
-                model.max_input or 16384
-            ):
+            if not payload["sources"] or model.chat_input_bound(body) is None:
                 return content | {
                     "cost": cost(ai, "Веб-поиск", search_id),
                     "notice": "Найдены только ссылки. Нет подходящих фрагментов для ответа.",
