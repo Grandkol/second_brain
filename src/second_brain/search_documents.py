@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from ruamel.yaml.error import YAMLError
 
+from second_brain import graph_block
 from second_brain.mentions import KINDS
 from second_brain.notes import source_address
 from second_brain.privacy import capture_ids, open_folder, reply_sources, saved_copies
@@ -30,6 +31,7 @@ class Document:
     private: bool = False
     sources: tuple[UUID, ...] = ()
     unverified: bool = False
+    relations: tuple[str, ...] = ()
 
     @property
     def kind(self) -> str:
@@ -64,6 +66,17 @@ class Passage:
     start: int
     end: int
     text: str
+
+
+def external_excerpt(doc: Document, field: str, offset: int, text: str) -> str:
+    """Keep contiguous prose only, checking links against the unsplit body."""
+    if field in {"body", "author", "comment", "summary"}:
+        # The opening brackets may be in an earlier chunk or straddle the cut.
+        opening = doc.body.rfind("[[", 0, offset + 1)
+        if opening > doc.body.rfind("]]", 0, offset):
+            return ""
+    prefix = text.partition("[[")[0].rstrip()
+    return "" if "]]" in prefix else prefix
 
 
 def passages(doc: Document) -> Iterator[Passage]:
@@ -143,7 +156,40 @@ def prose_lines(body: str) -> Iterator[tuple[int, str]]:
             yield line.start(), text
 
 
+MERGED_SOURCE = re.compile(
+    r"^## Объединение[ \t]*\n(?:\n[^\n]*\n\n[^\n]* · ([0-9a-f-]{36}) · [^\n]*\n\n)?",
+    re.MULTILINE,
+)
+
+
 def sections(doc: Document) -> Iterator[tuple[int, int, str, str]]:
+    originals = doc.fields.get("sb_merged")
+    if doc.kind not in {"article", "bookmark", "forward"} or not isinstance(
+        originals, list
+    ):
+        yield from source_sections(doc)
+        return
+    # A missing closing code fence in a comment must not hide a new source.
+    # Parse every source separately, using its own captured length or summary.
+    headers = {
+        str(item.get("id")): item for item in originals if isinstance(item, dict)
+    }
+    fields = doc.fields
+    start = 0
+    for marker in MERGED_SOURCE.finditer(doc.body):
+        piece = replace(doc, fields=fields, body=doc.body[start : marker.start()])
+        yield from source_sections(piece, start)
+        yield marker.start(), marker.end(), "Объединение", "provenance"
+        fields = headers.get(marker[1], {"type": "article"})
+        start = marker.end()
+    yield from source_sections(
+        replace(doc, fields=fields, body=doc.body[start:]), start
+    )
+
+
+def source_sections(
+    doc: Document, base: int = 0
+) -> Iterator[tuple[int, int, str, str]]:
     headings: dict[int, str] = {}
     start = 0
     field = {"article": "author", "forward": "author", "summary": "summary"}.get(
@@ -161,14 +207,14 @@ def sections(doc: Document) -> Iterator[tuple[int, int, str, str]]:
     for offset, text in prose_lines(doc.body):
         if heading := re.match(r"^(#{1,6})[ \t]+(.+)", text):
             if offset > start:
-                yield start, offset, " › ".join(headings.values()), field
+                yield base + start, base + offset, " › ".join(headings.values()), field
             start = offset
             level = len(heading[1])
             headings = {n: s for n, s in headings.items() if n < level}
             headings[level] = heading[2].strip()
             if headings[level] == "Мой комментарий" and start >= boundary:
                 field = "comment"
-    yield start, len(doc.body), " › ".join(headings.values()), field
+    yield base + start, base + len(doc.body), " › ".join(headings.values()), field
 
 
 EXCLUDED = {
@@ -192,6 +238,8 @@ EXCLUDED = {
 class Snapshot:
     documents: dict[UUID, Document]
     incomplete: bool
+    unavailable: set[Path]
+    conflicts: tuple[tuple[tuple[Path, bool], ...], ...] = ()
 
 
 def indexed_words(db: Connection, session: TaskSession) -> dict[UUID, str]:
@@ -210,6 +258,7 @@ def scan(
     previous: Snapshot | None = None,
     *,
     chat: bool = False,
+    merging: bool = False,
 ) -> Snapshot:
     cached = (
         {doc.version: doc for doc in previous.documents.values()} if previous else {}
@@ -218,7 +267,8 @@ def scan(
     if vault.resolve() != vault:
         raise OSError("Unsafe vault")
     documents: dict[UUID, Document] = {}
-    seen: set[UUID] = set()
+    paths: set[Path] = set()
+    seen: dict[UUID, list[tuple[Path, bool]]] = {}
     incomplete = False
     verified: dict[UUID, str] = (
         dict(
@@ -246,6 +296,7 @@ def scan(
                 or (root / name).is_symlink()
             ):
                 continue
+            paths.add(path)
             try:
                 raw = read_document(vault, path)
                 version = sha256(bytes(path) + b"\0" + raw).hexdigest()
@@ -255,8 +306,14 @@ def scan(
                 else:
                     fields, body = frontmatter(raw)
                 identifier = UUID(str(fields["id"]))
-                duplicate = identifier in seen
-                seen.add(identifier)
+                hidden = fields.get("private", False) is not False or not open_folder(
+                    vault, path.parent
+                )
+                copies = seen.setdefault(identifier, [])
+                copies.append(
+                    (path, hidden or "source_id" in fields or "source_link" in fields)
+                )
+                duplicate = len(copies) > 1
                 if (
                     duplicate
                     or ".sync-conflict-" in name.casefold()
@@ -309,19 +366,25 @@ def scan(
                     for scalar in value if isinstance(value, list) else [value]:
                         if isinstance(scalar, str) and b"\0" in scalar.encode():
                             raise ValueError("Invalid metadata")
+                relations: tuple[str, ...] = ()
+                if fields.get("type", "note") in ("note", "project"):
+                    if known:
+                        relations = known.relations
+                    else:
+                        body, relations = graph_block.split(body)
                 documents[identifier] = Document(
                     identifier,
                     version,
                     path,
                     fields,
                     body,
-                    bool(fields.get("private"))
-                    or not open_folder(vault, path.parent)
+                    hidden
                     or (
                         chat
                         and identifier in verified
                         and verified.get(identifier) != sha256(raw).hexdigest()
                     ),
+                    relations=relations,
                     unverified=chat
                     and fields.get("type") == "task"
                     and identifier not in verified,
@@ -390,9 +453,31 @@ def scan(
         )
         return visible[key]
 
+    if not merging:
+        for (key,) in db.execute(
+            """SELECT unnest(nodes) FROM graph_merges WHERE bot_id=%s AND owner_id=%s AND vault=%s AND state IN ('installing','restoring')""",
+            (*owner, str(vault)),
+        ):
+            incomplete = True
+            documents.pop(key, None)
     for key in documents:
         try:
             resolve(key)
         except (ValueError, TypeError, KeyError, RecursionError):
             continue
-    return Snapshot(visible, incomplete or len(documents) != len(visible))
+    return Snapshot(
+        visible,
+        incomplete or len(documents) != len(visible),
+        paths - {doc.path for doc in visible.values()},
+        tuple(
+            tuple(
+                sorted(
+                    (path, locked or bool(private or parents))
+                    for path, locked in copies
+                )
+            )
+            for key, copies in seen.items()
+            if len(copies) > 1
+            for private, parents in [captures.get(key, (False, []))]
+        ),
+    )

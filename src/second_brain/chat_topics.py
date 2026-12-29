@@ -7,12 +7,19 @@ from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 
-from second_brain import chat_archive, chat_decisions, chat_history, chat_sources
+from second_brain import (
+    chat_archive,
+    chat_decisions,
+    chat_history,
+    chat_sources,
+    graph,
+    knowledge,
+)
 from second_brain.ai import AI
 from second_brain.ai_provider import Object
 from second_brain.chat_history import Turn
 from second_brain.preferences import read_preferences
-from second_brain.search_documents import Document, Passage
+from second_brain.search_documents import Document, Passage, scan
 from second_brain.task_versions import Connection
 
 DURATIONS = {
@@ -115,6 +122,15 @@ def choose(
         answers(
             ai, turn, docs, chat_archive.visible(db, ai, turn.private, docs), content
         )
+    if graph.enabled():
+        snapshot = scan(db, ai.session, chat=True)
+        waiting = knowledge.waiting_sources(db, ai.session)
+        available = {
+            k: d
+            for k, d in docs.items()
+            if not set(map(UUID, chat_sources.provenance(docs, d))) & waiting
+        }
+        chat_sources.connected(db, ai, turn, snapshot, available, content)
     db.execute(
         "UPDATE chat_turns SET content=%s WHERE id=%s", (Jsonb(content), turn.id)
     )

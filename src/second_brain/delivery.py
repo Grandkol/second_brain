@@ -1411,12 +1411,11 @@ def register_receipt(
     db.execute(
         """INSERT INTO knowledge_receipts(bot_id,owner_id,note_id,message_id,answer,markup)
               SELECT c.bot_id,c.chat_id,c.note_id,%s,%s,%s::jsonb FROM telegram_captures c
-              JOIN knowledge_settings s ON s.bot_id=c.bot_id AND s.owner_id=c.chat_id
-              WHERE note_id=%s AND s.enabled ON CONFLICT DO NOTHING""",
+              WHERE note_id=%s ON CONFLICT DO NOTHING""",
         (*receipt, document_id),
     )
     db.execute(
         """UPDATE telegram_captures SET progress_id=%s WHERE note_id=%s
-                        AND EXISTS(SELECT FROM knowledge_receipts WHERE note_id=%s)""",
+                        AND EXISTS(SELECT FROM knowledge_receipts JOIN knowledge_settings USING(bot_id,owner_id) WHERE note_id=%s AND enabled)""",
         (receipt[0], document_id, document_id),
     )

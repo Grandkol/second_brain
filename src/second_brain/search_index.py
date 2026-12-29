@@ -5,10 +5,11 @@ from uuid import UUID, uuid4
 
 import psycopg
 
-from second_brain import chat_history, search_vectors
+from second_brain import chat_history, graph, search_vectors
 from second_brain.search_documents import (
     Document,
     Passage,
+    external_excerpt,
     indexed_words,
     passages,
     scan,
@@ -18,6 +19,7 @@ from second_brain.vocabulary import matches, normalized
 
 
 def initialize_search(db: Connection) -> None:
+    graph.initialize(db)
     search_vectors.initialize(db)
     db.execute("""
         CREATE TABLE IF NOT EXISTS search_passages (
@@ -146,6 +148,9 @@ def refresh_words(
             ).fetchone() != (True,):
                 return None
             reconcile(db, session, documents)
+            graph.relations(
+                db, session, snapshot, False, publish=True, batch_size=batch_size
+            )
             pending = db.execute(
                 """WITH work AS (
                     SELECT document_id FROM search_pending
@@ -206,19 +211,26 @@ def lexical(
     query: str,
     documents: dict[UUID, Document],
     terms: list[str] | None = None,
+    *,
+    external: bool = False,
 ) -> list[tuple[Document, Passage]]:
     rows = db.execute(
         """
         SELECT document_id,version,field,section,first_char,last_char,content,term
-        FROM search_passages, unnest(%(terms)s::text[]) term, plainto_tsquery('simple', term) q
-        WHERE bot_id=%(bot)s AND owner_id=%(owner)s AND document_id=ANY(%(ids)s::uuid[]) AND (
-            words @@ q OR (field IN ('url','repository') AND strpos(lower(content),lower(%(query)s))>0))
+        FROM search_passages, unnest(%(terms)s::text[]) term, plainto_tsquery('simple', term) q,
+             LATERAL (SELECT CASE WHEN %(external)s AND strpos(content,'[[')>0
+                       THEN to_tsvector('simple',split_part(content,'[[',1))
+                       ELSE words END AS visible_words) filtered
+        WHERE bot_id=%(bot)s AND owner_id=%(owner)s AND document_id=ANY(%(ids)s::uuid[])
+        AND (NOT %(external)s OR field NOT LIKE 'meta.sb_%%') AND (
+            visible_words @@ q OR (field IN ('url','repository') AND strpos(lower(content),lower(%(query)s))>0))
         ORDER BY CASE WHEN field='url' AND content=%(query)s THEN 0
                       WHEN field='repository' AND lower(content)=lower(%(query)s) THEN 1
                       WHEN field='url' AND strpos(lower(content),lower(%(query)s))>0 THEN 2
                       ELSE 3 END,
-            ts_rank_cd(words,q) DESC, document_id,field,first_char""",
+            ts_rank_cd(visible_words,q) DESC, document_id,field,first_char""",
         {
+            "external": external,
             "ids": list(documents),
             "query": query,
             "terms": terms or [query],
@@ -232,6 +244,11 @@ def lexical(
         if doc and doc.version == version:
             term = data.pop()
             passage = Passage(*data)
+            # Ignore continuations before they enter the lexical ranking.
+            if external and not external_excerpt(
+                doc, passage.field, passage.start, passage.text
+            ):
+                continue
             if passage.field not in ("url", "repository") or term != passage.text:
                 guards = [term] if terms and len(terms) > 1 else literal_terms(term)
                 if guards and not all(

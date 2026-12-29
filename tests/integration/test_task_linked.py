@@ -129,8 +129,12 @@ def test_resume_interrupted_task_without_replaying_old_choices(tmp_path: Path) -
         app.click(menu, "Завтра в 18:00")
     (task,) = (tmp_path / "04 Задачи").glob("*.md")
     data = task.read_bytes()
+    count = len(app.messages)
     app.restart()
-    assert "Задача сохранена" in app.messages[-1].text
+    task_receipt, refresh = app.messages[count:]
+    assert app.ids[id(refresh)] == app.ids[id(receipt)] != app.ids[id(task_receipt)]
+    assert "🔗 Связанные материалы · 1" in visible(refresh)
+    assert "Задача сохранена" in task_receipt.text
     app.click(menu, "Завтра в 10:00")
     assert task.read_bytes() == data
     (alarm,) = app.tick("2026-10-08T15:00Z")
@@ -342,9 +346,13 @@ def test_resume_published_task_when_note_moved_or_edited(tmp_path: Path) -> None
     original = task.read_bytes()
     note = note.rename(tmp_path / "Другое имя.md")
     note.write_text(note.read_text().replace("Материал", "Новый текст"))
+    count = len(app.messages)
     app.restart()
-    assert "Задача сохранена" in app.messages[-1].text
-    app.click(app.messages[-1], "Открыть задачу")
+    task_receipt, refresh = app.messages[count:]
+    assert app.ids[id(refresh)] == app.ids[id(receipt)] != app.ids[id(task_receipt)]
+    assert "🔗 Связанные материалы · 1" in visible(refresh)
+    assert "Задача сохранена" in task_receipt.text
+    app.click(task_receipt, "Открыть задачу")
     app.click(app.messages[-1], "Читать заметку")
     assert "Новый текст" in app.messages[-1].text
     app.click(menu, "Завтра в 18:00")
@@ -392,13 +400,19 @@ def test_week_survives_note_and_manual_reschedule(tmp_path: Path) -> None:
     from tests.test_capture import incoming
 
     app = Scenario(tmp_path)
-    app.click(app.message("/note Материал"), "🔔 Напомнить")
+    receipt = app.message("/note Материал")
+    app.click(receipt, "🔔 Напомнить")
     app.click(app.messages[-1], "Завтра в 10:00")
     week = app.message("/week", 3)
     app.open_task(week)
     app.click(app.messages[-1], "Читать заметку")
+    note = app.messages[-1]
+    count = len(app.messages)
     app.restart()
-    app.click(app.messages[-1], "К задаче")
+    (refresh,) = app.messages[count:]
+    assert app.ids[id(refresh)] == app.ids[id(receipt)] != app.ids[id(note)]
+    assert "🔗 Связанные материалы · 1" in visible(refresh)
+    app.click(note, "К задаче")
     assert "К списку" in visible(app.messages[-1])
     app.reschedule(app.messages[-1], "Выбрать дату")
     prompt = incoming(message_id=100 + len(app.messages)).message

@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.integration.article_site import download, response
-from tests.integration.scenario import Scenario
+from tests.integration.scenario import Scenario, visible
 from tests.integration.test_task_article_images import HTTP, illustrated
 from tests.integration.test_task_article_plans import MESSAGE, answer, linked_plan, read
 from tests.integration.test_task_article_recovery import stop_after
@@ -136,9 +136,14 @@ def test_repeat_button_reports_only_current_decision(tmp_path: Path) -> None:
     assert app.status == "Ссылка принята"
     download(app, illustrated)
     app.restart()
+    interactions = len(app.messages)
     app.click(draft, "Сохранить статью и задачу")
     assert "Статья сохранена" in (app.status or "")
-    assert len(list(tmp_path.rglob("*.md"))) == 2 and len(app.messages) == 3
+    assert len(list(tmp_path.rglob("*.md"))) == 2
+    assert len(set(app.ids.values())) == 2
+    assert len(app.messages) == interactions == 4
+    assert app.edits == [app.ids[id(app.messages[1])]] * 2
+    assert "🔗 Связанные материалы · 1" in visible(app.messages[-1])
 
 
 def test_due_edit_ignores_url_numbers(tmp_path: Path) -> None:

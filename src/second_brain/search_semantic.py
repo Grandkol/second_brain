@@ -92,15 +92,30 @@ def matches(
     documents: dict[UUID, Document],
     vector: Query | None | embeddings.Unavailable,
     terms: list[str] | None = None,
+    *,
+    external: bool = False,
 ) -> tuple[list[tuple[Document, Passage]], str | None]:
-    words = {doc.id: p for doc, p in lexical(db, session, query, documents, terms)}
+    words = {
+        doc.id: p
+        for doc, p in lexical(db, session, query, documents, terms, external=external)
+    }
     warning = None
     if isinstance(vector, embeddings.Unavailable):
         warning = (
             "Модель недоступна. Работает поиск по словам и адресу. Измените запрос."
         )
         vector = None
-    semantic = nearest(db, session, documents, vector) if vector else {}
+    # Local vectors include wiki aliases. Never use them to order public excerpts.
+    semantic_docs = (
+        {
+            k: d
+            for k, d in documents.items()
+            if "[[" not in d.body and "[[" not in str(d.fields)
+        }
+        if external
+        else documents
+    )
+    semantic = nearest(db, session, semantic_docs, vector) if vector else {}
     if literal_terms(query):
         semantic = {key: words[key] for key in semantic if key in words}
     if vector:

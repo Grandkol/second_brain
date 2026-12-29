@@ -22,8 +22,14 @@ def settings(app: Scenario) -> SendMessage:
     return choose(app, "Организация знаний", app.message("/settings", 1))
 
 
-def answer(app: Scenario, text: str, message_id: int = 100) -> SendMessage:
-    question = app.messages[-1]
+def answer(
+    app: Scenario,
+    text: str,
+    message_id: int = 100,
+    *,
+    question: SendMessage | None = None,
+) -> SendMessage:
+    question = question or app.messages[-1]
     assert isinstance(question.reply_markup, ForceReply)
     prompt = incoming(
         message_id=app.ids[id(question)],

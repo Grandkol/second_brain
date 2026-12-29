@@ -110,16 +110,39 @@ def excluded(db: Connection, key: UUID) -> bool:
     )
 
 
+def restricted_origin(doc: Document, excluded: set[UUID]) -> bool:
+    # Each merge flattens the original headers. Their UUIDs remain policy
+    # roots, not live files from which we could verify current citations.
+    originals = doc.fields.get("sb_merged", [])
+    if not isinstance(originals, list):
+        return True
+    for original in originals:
+        if (
+            not isinstance(original, dict)
+            or "sb_merged" in original
+            or chat_copy(original)
+        ):
+            return True
+        try:
+            if UUID(str(original.get("id"))) in excluded:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
 def documents(
     db: Connection, ai: AI, docs: dict[UUID, Document], *, completions: bool = False
 ) -> dict[UUID, Document]:
     from second_brain.chat_sources import provenance
 
-    blocked = roots(db, ai)
+    excluded = roots(db, ai)
+    blocked = excluded.copy()
     blocked.update(
         k
         for k, d in docs.items()
-        if chat_copy(d.fields) and not (completions and d.kind == "task")
+        if restricted_origin(d, excluded)
+        or (chat_copy(d.fields) and not (completions and d.kind == "task"))
     )
     if not blocked:
         return docs

@@ -16,7 +16,7 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
-from second_brain import material_policy, note_analysis
+from second_brain import graph_chat, material_policy, note_analysis
 from second_brain.ai import AI
 from second_brain.material_actions import forward_actions
 from second_brain.note_reminders import (
@@ -350,6 +350,25 @@ async def show_note(
         view = View(
             "Не удалось проверить заметку. Проверьте доступ, UUID и конфликтные копии в Obsidian."
         )
+    graph_button = None
+    shortcut = None
+    if (
+        isinstance(event, str)
+        and action.startswith("open")
+        and isinstance(view.markup, InlineKeyboardMarkup)
+    ):
+        graph_button = await asyncio.to_thread(
+            graph_chat.available, session, UUID(hex=token)
+        )
+        if graph_button:
+            view.markup.inline_keyboard.append([graph_button])
+        from second_brain import graph_review
+
+        shortcut = await asyncio.to_thread(
+            graph_review.opened, session, UUID(hex=token)
+        )
+        if shortcut:
+            view.markup.inline_keyboard.extend(shortcut.rows)
     sent = await bot.send_message(
         session.owner_id,
         view.text,
@@ -359,6 +378,10 @@ async def show_note(
         parse_mode=None,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
+    if graph_button:
+        await asyncio.to_thread(graph_chat.bind, session, graph_button, sent.message_id)
+    if shortcut:
+        await asyncio.to_thread(shortcut.bind, session, sent.message_id)
     if view.reminder:
         await asyncio.to_thread(remember_time, session, view.reminder, sent.message_id)
     if view.editing:

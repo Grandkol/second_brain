@@ -15,6 +15,7 @@ from aiogram.types import (
 )
 from ruamel.yaml.error import YAMLError
 
+from second_brain import graph_block
 from second_brain.article_access import allowed
 from second_brain.article_content import escape, link
 from second_brain.article_http import Unavailable, check_url
@@ -120,6 +121,8 @@ def read_note(
             if identifier.hex.encode() not in raw.lower().replace(b"-", b""):
                 continue
             fields, body = frontmatter(raw)
+            if fields.get("type", "note") == "note":
+                body, _ = graph_block.split(body)
             if "id" not in fields or UUID(str(fields["id"])) != identifier:
                 continue
             if (
@@ -224,6 +227,18 @@ def task_source_url(session: TaskSession, task: Task) -> str:
                 return ""
             fields, _ = frontmatter(note.raw)
             url = fields.get("url")
+            if original := task.properties.get("sb_original_source"):
+                prior = fields.get("sb_merged", [])
+                if not isinstance(prior, list):
+                    return ""
+                matches = [
+                    item
+                    for item in prior
+                    if isinstance(item, dict) and item.get("id") == original
+                ]
+                if len(matches) != 1:
+                    return ""
+                return source_address(matches[0].get("url"))
             if note.forwarded and not url:
                 # A hidden sender has no public post address. Only show a single
                 # supplied link if it is still present in the accessible copy.
