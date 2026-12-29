@@ -10,7 +10,14 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from second_brain import chat, chat_bulk, chat_decisions, chat_save, chat_web
+from second_brain import (
+    chat,
+    chat_bulk,
+    chat_decisions,
+    chat_memory,
+    chat_save,
+    chat_web,
+)
 from second_brain.ai import AI
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
@@ -62,6 +69,22 @@ async def route(
             return True
         await chat_save.handle(bot, ai, action=kind)
         return True
+    if chat_memory.FORGET.fullmatch(text):
+        if (
+            not voice
+            or await asyncio.to_thread(end_voice, ai, message_id, False) is not None
+        ):
+            await (
+                await asyncio.to_thread(chat_memory.forget, ai, text, message_id)
+            ).send(bot, ai)
+        return True
+    if chat_memory.VIEW.fullmatch(text):
+        if (
+            not voice
+            or await asyncio.to_thread(end_voice, ai, message_id, False) is not None
+        ):
+            await (await asyncio.to_thread(chat_memory.panel, ai)).send(bot, ai)
+        return True
     web = chat_web.direct(text) is not None
     if not web and (
         lookup := re.fullmatch(
@@ -97,7 +120,15 @@ async def route(
         and local_intent(text) != "task"
         and await asyncio.to_thread(chat_decisions.responding, ai)
     )
-    if web or QUESTION.match(text) or followup or target == "prompt" or confirmation:
+    if (
+        chat_memory.PREFERENCE.fullmatch(text)
+        or chat_memory.BRIEF.fullmatch(text)
+        or web
+        or QUESTION.match(text)
+        or followup
+        or target == "prompt"
+        or confirmation
+    ):
         await chat.ask(
             bot,
             ai,

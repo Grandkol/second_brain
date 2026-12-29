@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
@@ -46,7 +47,14 @@ def cost(ai: AI, label: str, *jobs: UUID) -> str:
     return text
 
 
-def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> Object:
+def generate(
+    ai: AI,
+    turn: Turn,
+    content: Object,
+    *,
+    approved: bool = False,
+    temporary: Callable[[Connection], bool] | None = None,
+) -> Object:
     if turn.private or chat_sources.SECRET.search(turn.question):
         return content | {"notice": "🔒 Только локально."}
     if content["intent"] in ("week", "choice", "project", "continuation", "timeline"):
@@ -85,6 +93,12 @@ def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> 
             if query is None
             else {"question": query, "sources": [], "intent": "explanation"}
         )
+        if temporary and query is None and content.get("previous"):
+            payload["previous_question"] = content["previous"]
+        if query is None and content.get("shared"):
+            from second_brain import chat_memory
+
+            payload["preferences"] = chat_memory.outbound(db, ai, content)
         if query is None and not payload["sources"] and content["intent"] == "facts":
             return content
         kind = turn.content["kind"]
@@ -150,7 +164,7 @@ def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> 
         return (
             ai.lock(db) == state
             and ai.today(db).replace(day=1) == day.replace(day=1)
-            and history.load(db, ai, turn.id) == turn
+            and (temporary(db) if temporary else history.load(db, ai, turn.id) == turn)
             and chat_sources.current(db, ai, content) is not None
         )
 

@@ -1232,7 +1232,8 @@ def capture_message(
                 origin = db.execute(
                     """SELECT t.id FROM chat_turns t JOIN chat_dialogues d ON t.conversation=d.id
                     WHERE d.bot_id=%s AND d.owner_id=%s AND d.active AND d.private=%s
-                    AND t.message_id<%s AND t.status='done' ORDER BY t.message_id DESC LIMIT 1""",
+                    AND t.message_id<%s AND t.status='done' AND NOT t.excluded
+                    AND t.content->>'intent'<>'memory' ORDER BY t.message_id DESC LIMIT 1""",
                     (key.bot_id, key.chat_id, private, key.message_id),
                 ).fetchone()
             if origin:

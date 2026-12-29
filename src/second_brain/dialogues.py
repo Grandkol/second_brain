@@ -10,6 +10,7 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
 
+from second_brain import chat_policy
 from second_brain.ai import AI
 from second_brain.privacy import privacy_mode
 from second_brain.task_versions import Connection
@@ -26,6 +27,10 @@ def initialize(db: Connection) -> None:
           private boolean NOT NULL,title text,active boolean NOT NULL DEFAULT true,
           pinned boolean NOT NULL DEFAULT false,updated timestamptz NOT NULL,
           revision bigint NOT NULL DEFAULT 0, position bigint GENERATED ALWAYS AS IDENTITY);
+        ALTER TABLE chat_dialogues ADD COLUMN IF NOT EXISTS personalize boolean NOT NULL DEFAULT true;
+        ALTER TABLE chat_dialogues ADD COLUMN IF NOT EXISTS memory_revision bigint NOT NULL DEFAULT 0;
+        CREATE TABLE IF NOT EXISTS chat_grants(
+          bot_id bigint,owner_id bigint,category text,PRIMARY KEY(bot_id,owner_id,category));
         CREATE UNIQUE INDEX IF NOT EXISTS active_dialogue ON chat_dialogues(bot_id,owner_id,private) WHERE active;
         CREATE TABLE IF NOT EXISTS chat_controls(
           token uuid PRIMARY KEY, conversation uuid REFERENCES chat_dialogues(id) ON DELETE CASCADE,
@@ -143,12 +148,15 @@ class Panel:
 def listing(ai: AI, offset: int = 0) -> Panel:
     with psycopg.connect(ai.session.database) as db:
         mode, _ = privacy_mode(db, *ai.owner[:2])
+        if not chat_policy.ready(db, ai):
+            return Panel(chat_policy.PAUSED)
         rows = db.execute(
             """SELECT id,title,pinned,updated,active,revision FROM chat_dialogues
             WHERE bot_id=%s AND owner_id=%s AND private=%s
             ORDER BY pinned DESC,updated DESC,position DESC LIMIT 6 OFFSET %s""",
             (*ai.owner[:2], mode, offset),
         ).fetchall()
+        excluded = chat_policy.roots(db, ai)
         panel = Panel("🔒 Диалоги" if mode else "Диалоги")
         if not rows:
             panel.text += "\nВ этом режиме ещё нет диалога. Задайте вопрос через /ask."
@@ -157,16 +165,21 @@ def listing(ai: AI, offset: int = 0) -> Panel:
         ):
             suffix = f" {number}" if len(rows) > 1 or offset else ""
             date = stamp.astimezone(ZoneInfo(ai.zone))
+            hidden = identifier in excluded
             panel.text += (
                 f"\n{number}. {'📌 ' if pinned else ''}{title or 'Новый диалог'} · {date:%d.%m.%Y}"
                 + (" · текущий" if active else "")
+                + (" · Не используется" if hidden else "")
             )
             panel.add(
                 db,
                 ai,
                 identifier,
                 revision,
-                ("Продолжить" + suffix, "open"),
+                (
+                    ("Просмотреть" if hidden else "Продолжить") + suffix,
+                    "view:0" if hidden else "open",
+                ),
                 ("Переименовать" + suffix, "rename"),
             )
             panel.add(
@@ -175,6 +188,10 @@ def listing(ai: AI, offset: int = 0) -> Panel:
                 identifier,
                 revision,
                 (("Открепить" if pinned else "Закрепить") + suffix, "pin"),
+                (
+                    ("Вернуть" if hidden else "Забыть") + suffix,
+                    "restore" if hidden else "forget",
+                ),
                 ("Удалить" + suffix, "delete"),
             )
             if active:
@@ -189,26 +206,13 @@ def listing(ai: AI, offset: int = 0) -> Panel:
         return panel
 
 
-def remove(db: Connection, identifier: UUID) -> None:
+def remove(db: Connection, identifier: UUID, ai: AI) -> None:
+    chat_policy.erase(db, ai, [identifier])
     db.execute(
-        """UPDATE ai_jobs SET result=NULL,fingerprint='' WHERE job IN
-        (SELECT id FROM chat_turns WHERE conversation=%s)""",
-        (identifier,),
+        "UPDATE chat_journal SET erased=array_append(erased,%s) WHERE bot_id=%s AND owner_id=%s",
+        (identifier, *ai.owner[:2]),
     )
-    db.execute(
-        """UPDATE ai_jobs SET subject=NULL,fingerprint='',result=NULL,answer_hold=0
-        WHERE kind='web' AND subject IN (SELECT id FROM chat_turns WHERE conversation=%s)""",
-        (identifier,),
-    )
-    # Pending speech may still turn out to be a task. Keep only a retired
-    # binding, so a late question cannot land in a different conversation.
-    db.execute(
-        """UPDATE telegram_captures SET chat_dialogue=CASE WHEN pending_text='' THEN %s::uuid END
-        WHERE chat_dialogue=%s""",
-        (UUID(int=0), identifier),
-    )
-    db.execute("DELETE FROM chat_turns WHERE conversation=%s", (identifier,))
-    db.execute("DELETE FROM chat_dialogues WHERE id=%s", (identifier,))
+    chat_policy.save(db, ai)
 
 
 def choose(
@@ -217,6 +221,8 @@ def choose(
     with psycopg.connect(ai.session.database) as db:
         ai.lock(db)
         mode, _ = privacy_mode(db, *ai.owner[:2])
+        if not chat_policy.ready(db, ai):
+            return Panel(chat_policy.PAUSED)
         row = db.execute(
             """SELECT d.id,d.title,d.revision,c.action FROM chat_controls c
             JOIN chat_dialogues d ON d.id=c.conversation AND c.revision=d.revision
@@ -231,6 +237,10 @@ def choose(
             "DELETE FROM chat_controls WHERE message_id=%s AND conversation=%s",
             (message_id, identifier),
         )
+        if action.startswith("memory:"):
+            from second_brain import chat_memory
+
+            return chat_memory.choose(db, ai, mode, identifier, action)
         if action.startswith("page:"):
             return int(action.split(":")[1])
         if action == "rename":
@@ -249,21 +259,19 @@ def choose(
                 (identifier,),
             )
             return 0
+        if action in ("forget", "restore"):
+            chat_policy.update(db, ai, [identifier], restore=action == "restore")
+            return Panel(
+                "Диалог снова используется."
+                if action == "restore"
+                else "Не используется. Переписка доступна в /chats."
+            )
+        if action.startswith("view:"):
+            return originals(db, ai, identifier, revision, int(action.split(":")[1]))
         if action == "delete":
-            panel = Panel(
-                f"Удалить диалог «{name or 'Новый диалог'}»? История и служебные копии исчезнут. Отдельные записи, расходы, резервные копии и сообщения Telegram сохранятся."
-            )
-            panel.add(
-                db,
-                ai,
-                identifier,
-                revision,
-                ("Подтвердить удаление", "confirm"),
-                ("Отмена", "cancel"),
-            )
-            return panel
+            return deletion(db, ai, identifier, name, revision)
         if action == "confirm":
-            remove(db, identifier)
+            remove(db, identifier, ai)
             return Panel("Диалог удалён. Открыть /chats.")
         if action == "cancel":
             return Panel("Удаление отменено.")
@@ -276,3 +284,50 @@ def choose(
             "Текущий диалог · " + (name or "Новый диалог"),
             turn=turns[0] if turns else None,
         )
+
+
+def originals(
+    db: Connection, ai: AI, identifier: UUID, revision: int, offset: int
+) -> Panel:
+    view = Panel("Не используется · исходная переписка")
+    rows = db.execute(
+        "SELECT question,content FROM chat_turns WHERE conversation=%s ORDER BY message_id DESC LIMIT 2 OFFSET %s",
+        (identifier, offset),
+    ).fetchall()
+    if rows:
+        question, content = rows[0]
+        view.text += "\n" + fit(question, 2100)
+        if answer := content.get("answer"):
+            view.text += "\nAI · " + fit(answer, 1400)
+    if len(rows) > 1:
+        view.add(db, ai, identifier, revision, ("Ранее", f"view:{offset + 1}"))
+    if offset:
+        view.add(db, ai, identifier, revision, ("Позже", f"view:{offset - 1}"))
+    return view
+
+
+def deletion(
+    db: Connection, ai: AI, identifier: UUID, name: str | None, revision: int
+) -> Panel:
+    from second_brain.search_documents import scan
+
+    panel = Panel(
+        f"Удалить диалог «{name or 'Новый диалог'}»? История, связанные ответы и служебные копии исчезнут. Отдельные заметки, напоминания и расходы сохранятся. Сообщения Telegram и данные у провайдера остаются, резервные копии уходят по ротации."
+    )
+    ids = {str(k) for k in chat_policy.dependents(db, ai, {identifier})}
+    for doc in scan(db, ai.session).documents.values():
+        linked = doc.fields.get("chat_turn_ids")
+        if isinstance(linked, list) and any(str(k) in ids for k in linked):
+            panel.text += "\nОстанется · " + fit(doc.title, 120)
+            if len(panel.text) > 3100:
+                panel.text += "\nСписок сокращён."
+                break
+    panel.add(
+        db,
+        ai,
+        identifier,
+        revision,
+        ("Подтвердить удаление", "confirm"),
+        ("Отмена", "cancel"),
+    )
+    return panel

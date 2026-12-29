@@ -6,7 +6,14 @@ from uuid import UUID
 
 import psycopg
 
-from second_brain import chat_sources, dialogues, embeddings, knowledge
+from second_brain import (
+    chat_memory,
+    chat_policy,
+    chat_sources,
+    dialogues,
+    embeddings,
+    knowledge,
+)
 from second_brain.ai import AI
 from second_brain.chat_history import Turn
 from second_brain.privacy import privacy_mode
@@ -18,19 +25,23 @@ def visible(
     db: Connection, ai: AI, private: bool, docs: dict[UUID, Document]
 ) -> dict[str, Turn]:
     state = ai.lock(db)
+    if not chat_policy.ready(db, ai):
+        return {}
     waiting = knowledge.waiting_sources(db, ai.session)
     allowed: dict[str, Turn] = {}
     rows = db.execute(
         """SELECT id,conversation,created,message_id,question,private,mode,status,progress,content
-           FROM chat_turns WHERE bot_id=%s AND owner_id=%s AND private=%s AND status='done'
+           FROM chat_turns WHERE bot_id=%s AND owner_id=%s AND private=%s AND status='done' AND NOT excluded AND content->>'intent'<>'memory'
            ORDER BY message_id""",
         (*ai.owner[:2], private),
     )
     for row in rows:
         turn = Turn(*row)
         content = turn.content
-        if chat_sources.SECRET.search(text(turn)) or not chat_sources.valid(
-            docs, waiting, content
+        if (
+            not chat_memory.valid(db, ai, content)
+            or chat_sources.SECRET.search(text(turn))
+            or not chat_sources.valid(docs, waiting, content)
         ):
             continue
         if content.get("epoch") and (
@@ -76,7 +87,7 @@ def scores(ai: AI, turns: list[Turn], query: str) -> tuple[dict[UUID, float], bo
                 with db.cursor() as cur:
                     cur.executemany(
                         """INSERT INTO chat_vectors SELECT id,%s,%s::vector FROM chat_turns
-                        WHERE id=%s AND status='done' ON CONFLICT DO NOTHING""",
+                        WHERE id=%s AND status='done' AND NOT excluded ON CONFLICT DO NOTHING""",
                         [
                             (model.key, str(v), t.id)
                             for t, v in zip(batch, data, strict=True)

@@ -21,7 +21,9 @@ from aiogram.utils.formatting import Text, TextLink, as_list
 
 from second_brain import (
     chat_archive,
+    chat_memory,
     chat_model,
+    chat_policy,
     chat_save,
     chat_sources,
     chat_tasks,
@@ -57,7 +59,12 @@ def button(
 
 def resolve(db: Connection, ai: AI, turn: Turn) -> dict[UUID, Document] | None:
     state = ai.lock(db)
-    if history.load(db, ai, turn.id) != turn or turn.status == "stale":
+    if (
+        not chat_policy.ready(db, ai)
+        or chat_policy.excluded(db, turn.id)
+        or history.load(db, ai, turn.id) != turn
+        or turn.status == "stale"
+    ):
         return None
     if turn.content.get("epoch") and (
         turn.content["epoch"] != [state.access_epoch, state.chat_epoch]
@@ -102,6 +109,8 @@ def render(
         lines = []
         rows = []
         content = turn.content
+        if content["intent"] == "memory":
+            return Text("Вопрос · ", turn.question), None
         assert turn.progress
         if turn.status == "cancelled":
             lines.append(Text("Отменено."))
@@ -152,11 +161,22 @@ def render(
                         )
                     ]
                 )
+        values = []
+        if not start and (preferences := content.get("preferences")):
+            facts = chat_memory.entries(db, ai, turn.private)
+            values = [facts[UUID(k)]["value"] for k in preferences]
+            lines.append(Text("Учтено локально · ", fit(", ".join(values), 320)))
         if not start and (answer := content.get("answer")):
             label = "Совет AI" if content["intent"] == "advice" else "Объяснение AI"
             if content.get("pages"):
                 label = "Цитата из выдачи"
-            lines.append(Text(label, " · ", fit(answer, 1400)))
+            lines.append(
+                Text(
+                    label,
+                    " · ",
+                    fit(answer, 350 if "короткие ответы" in values else 1400),
+                )
+            )
             if content["intent"] == "advice" and not content.get("pages"):
                 lines.append(
                     Text(
@@ -399,6 +419,15 @@ async def ask(
     if after_registration:
         after_registration()
     owner = ai.session.owner_id
+    if turn.status == "done":
+        notice = (
+            "Только для этого ответа."
+            if turn.content["trait"].get("observed")
+            else "Предпочтение сохранено. Проверить /memory."
+        )
+        sent = await bot.send_message(owner, ("🔒 " if turn.private else "") + notice)
+        await asyncio.to_thread(rebind, ai, turn, None, sent.message_id)
+        return
     token = uuid4()
     cancel = InlineKeyboardButton(text="Отмена", callback_data=f"chat:{token.hex}")
     status = "🔒 Думаю…" if turn.private else "Думаю…"
@@ -562,6 +591,9 @@ async def message(
         return True
     if text == "/save_chat":
         await chat_save.handle(bot, ai)
+        return True
+    if text == "/memory":
+        await (await asyncio.to_thread(chat_memory.panel, ai)).send(bot, ai)
         return True
     if text == "/ask":
         await prompt(bot, ai.session, ai.clock())

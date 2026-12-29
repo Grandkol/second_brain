@@ -421,3 +421,14 @@ def test_bulk_project_review_separates_files_related_by_id_from_dialogues(
     app.click(app.messages[-1], "Подтвердить удаление")
     assert note.exists() and not project.exists()
     assert "Орхидея" not in app.message("/chats", 3).text
+
+
+def test_saving_a_discussion_does_not_export_unrelated_memory_or_use_its_title(
+    tmp_path: Path,
+) -> None:
+    app = Scenario(tmp_path)
+    app.message("Я предпочитаю Python", 1)
+    app.message("Объясни базилик", 2)
+    app.click(app.message("/save_chat", 3), "Вся переписка")
+    body = str(app.read()["body"])
+    assert "Объясни базилик" in body and "Python" not in body

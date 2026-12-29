@@ -25,6 +25,8 @@ async def register_commands(bot: Bot, owner_id: int) -> None:
         "/chats": "Диалоги",
         "/save_chat": "Сохранить обсуждение",
         "/new": "Новый диалог",
+        "/memory": "Личная память и доступ",
+        "/temporary": "Временный диалог",
         "/ai": "Управление AI",
         "/budget": "Расходы AI",
         "/review": "Предложения",

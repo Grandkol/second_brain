@@ -252,13 +252,13 @@ def selection(
         elif any(
             str(key) not in visible
             for (key,) in db.execute(
-                "SELECT id FROM chat_turns WHERE conversation=%s AND status='done'",
+                "SELECT id FROM chat_turns WHERE conversation=%s AND status='done' AND content->>'intent'<>'memory'",
                 (conversation,),
             )
         ):
             return Entry(chat.STALE), None
         private |= any(r["private"] for t in turns for r in t.content["refs"])
-        if kind == "decisions":
+        if kind != "menu":
             title = f"Диалог {turn.conversation.hex[:8]}"
         heading = (
             ("🔒 " if private else "")

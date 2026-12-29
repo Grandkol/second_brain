@@ -12,7 +12,7 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from psycopg.types.json import Jsonb
 
-from second_brain import dialogues
+from second_brain import chat_policy, dialogues
 from second_brain.ai import AI
 from second_brain.privacy import privacy_mode
 from second_brain.reminders import reconcile
@@ -79,6 +79,8 @@ def process(
     with psycopg.connect(ai.session.database) as db:
         ai.lock(db)
         mode, _ = privacy_mode(db, *ai.owner[:2])
+        if not chat_policy.ready(db, ai):
+            return Entry(chat_policy.PAUSED), []
         docs = scan(db, ai.session).documents
         targets: list[list[str]] = []
         if token:
@@ -171,7 +173,7 @@ def process(
                 continue
             identifier = UUID(item)
             if expected.startswith("dialogue-"):
-                dialogues.remove(db, identifier)
+                dialogues.remove(db, identifier, ai)
                 lines.append(label + " · удалён")
             else:
                 try:

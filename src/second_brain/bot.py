@@ -36,6 +36,7 @@ from second_brain import (
     chat_bulk,
     chat_history,
     chat_input,
+    chat_temporary,
     knowledge,
     knowledge_ai,
     knowledge_chat,
@@ -201,6 +202,7 @@ def create_dispatcher(
     if speech:
         speech.validate(vault)
     dispatcher = Dispatcher(disable_fsm=True)
+    temporary = chat_temporary.Temporary()
     search = SearchChat(clock, zone, provider)
     categories = tuple(
         name.strip()
@@ -222,6 +224,19 @@ def create_dispatcher(
         ):
             return
         try:
+            if database and await temporary.handle(
+                bot,
+                AI(
+                    TaskSession(database, vault, bot.id, owner_id),
+                    provider,
+                    clock,
+                    zone,
+                ),
+                message,
+                speech,
+                after_registration,
+            ):
+                return
             if database and await chat.message(
                 bot,
                 AI(
@@ -881,6 +896,21 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if data.startswith("temp:"):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+                await temporary.choose(
+                    bot,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                    message.message_id,
+                    data,
+                )
+            return
         if data in ("/ask", "/chats") or re.fullmatch("dialogue:[0-9a-f]{32}", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -2056,6 +2086,7 @@ async def run_bot(
                                 "qc:accept:",
                                 "voice:",
                                 "chat:",
+                                "temp:pay:",
                                 "intent:",
                             )
                         )
