@@ -87,7 +87,9 @@ class Capture(NamedTuple):
 
 def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
-        from second_brain import knowledge
+        from second_brain import chat_history, knowledge
+
+        chat_history.initialize(db)
 
         knowledge.initialize(db)
         initialize_queue(db)

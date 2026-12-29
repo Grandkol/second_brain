@@ -38,7 +38,13 @@ __all__ = [
 
 INTERACTIVE = ThreadPoolExecutor(max_workers=8)
 
+CHAT_KINDS = {
+    "chat": ("Чат", "Fast"),
+    "comparison": ("Чат · сравнение", "Standard"),
+    "analysis": ("Чат · анализ", "Advanced"),
+}
 KINDS = {
+    **CHAT_KINDS,
     "knowledge": ("Организация знаний", "Fast"),
     "time": ("Срок", "Fast"),
     "plan": ("План", "Fast"),
@@ -94,6 +100,8 @@ def initialize_ai(db: Connection) -> None:
             fingerprint text NOT NULL DEFAULT '', state text NOT NULL, result jsonb, quote numeric, revision bigint,
             PRIMARY KEY(bot_id,owner_id,test,job)
         );
+        ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS chat boolean NOT NULL DEFAULT false,
+                            ADD COLUMN IF NOT EXISTS chat_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS output_limit int NOT NULL DEFAULT 1024;
@@ -150,6 +158,8 @@ class Account(NamedTuple):
     access_epoch: int
     classify: bool
     knowledge_limit: Decimal
+    chat: bool
+    chat_epoch: int
 
 
 @dataclass(frozen=True)
@@ -231,7 +241,7 @@ class AI:
             (*self.owner, catalog),
         )
         row = db.execute(
-            "SELECT monthly,paused,enabled,selected,revision,threshold,failure,access_epoch,classify,knowledge_limit FROM ai_accounts WHERE bot_id=%s AND owner_id=%s AND test=%s FOR UPDATE",
+            "SELECT monthly,paused,enabled,selected,revision,threshold,failure,access_epoch,classify,knowledge_limit,chat,chat_epoch FROM ai_accounts WHERE bot_id=%s AND owner_id=%s AND test=%s FOR UPDATE",
             self.owner,
         ).fetchone()
         assert row
@@ -291,6 +301,8 @@ class AI:
 
     def model(self, state: Account, kind: str) -> Model | None:
         if not self.provider or self.retired(kind):
+            return None
+        if kind in CHAT_KINDS and not state.chat:
             return None
         name = state.selected.get(kind)
         return next(
@@ -485,6 +497,15 @@ class AI:
                 GROUP BY day,model,kind ORDER BY day DESC""",
                 (*self.owner, period),
             ).fetchall()
+            conversations = db.execute(
+                """SELECT conversation,coalesce(sum(actual),0),
+                          coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0)
+                   FROM ai_attempts JOIN chat_turns ON (ai_attempts.bot_id,ai_attempts.owner_id,job)=
+                       (chat_turns.bot_id,chat_turns.owner_id,id)
+                   WHERE ai_attempts.bot_id=%s AND ai_attempts.owner_id=%s AND test=%s
+                     AND date_trunc('month',day)=%s GROUP BY conversation ORDER BY conversation""",
+                (*self.owner, period),
+            ).fetchall()
         if state.failure:
             alert += " " + STATES[state.failure] + ". Платные запросы остановлены."
         details = [
@@ -510,6 +531,10 @@ class AI:
                 f"Освобождено {dollars(amounts[0], exact=True)} · На сверке {dollars(amounts[1], exact=True)}",
                 f"Организация знаний · Лимит {dollars(knowledge_limit, exact=True)} · Потрачено {dollars(classified, exact=True)}",
                 f"Резерв {dollars(held, exact=True)} · Доступно {dollars(available, exact=True)}",
+                *(
+                    f"Диалог {identifier.hex[:8]} · {dollars(cost, exact=True)} · Резерв {dollars(held, exact=True)}"
+                    for identifier, cost, held in conversations
+                ),
                 *details,
             ]
         ), warning
@@ -735,7 +760,7 @@ class AI:
                 )
                 better = (
                     None
-                    if kind == "knowledge"
+                    if kind == "knowledge" or kind in CHAT_KINDS
                     else next(
                         (m for m in self.provider.models if m.level == next_level), None
                     )
@@ -925,7 +950,9 @@ class AI:
                     """UPDATE ai_jobs SET state=%s,result=%s,quote=%s,revision=%s WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s""",
                     (
                         result.status,
-                        Jsonb(result.value) if result.value is not None else None,
+                        Jsonb(result.value)
+                        if result.value is not None and kind not in CHAT_KINDS
+                        else None,
                         quote,
                         current.revision,
                         *key,
@@ -933,6 +960,7 @@ class AI:
                 )
             if (
                 kind != "knowledge"
+                and kind not in CHAT_KINDS
                 and result.status == "temporary"
                 and not retried
                 and not upgraded

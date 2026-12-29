@@ -1,0 +1,423 @@
+"""Telegram interface for owner-initiated knowledge questions."""
+
+import asyncio
+import re
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+import psycopg
+from aiogram import Bot
+from aiogram.types import (
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
+from aiogram.utils.formatting import Text, TextLink, as_list
+
+from second_brain import chat_history as history
+from second_brain import chat_model, chat_sources
+from second_brain.ai import AI, dollars
+from second_brain.ai_provider import Object
+from second_brain.chat_history import Turn
+from second_brain.privacy import privacy_mode
+from second_brain.search import display_title, excerpt
+from second_brain.search_documents import Document
+from second_brain.task_versions import Connection, TaskSession
+from second_brain.tasks import fit
+
+STALE = "Источник или доступ изменился. Обновите ответ через /ask."
+
+
+def button(
+    db: Connection, ai: AI, turn: Turn, message_id: int, label: str, action: str
+) -> InlineKeyboardButton:
+    token = uuid4()
+    db.execute(
+        "INSERT INTO chat_buttons VALUES (%s,%s,%s,%s,%s)",
+        (token, turn.id, message_id, action, ai.clock() + timedelta(minutes=15)),
+    )
+    return InlineKeyboardButton(text=label, callback_data=f"chat:{token.hex}")
+
+
+def resolve(db: Connection, ai: AI, turn: Turn) -> dict[UUID, Document] | None:
+    state = ai.lock(db)
+    if history.load(db, ai, turn.id) != turn or turn.status == "stale":
+        return None
+    if turn.content.get("epoch") and (
+        turn.content["epoch"] != [state.access_epoch, state.chat_epoch]
+        or not state.chat
+        or not ai.current_locked(db, state, turn.id)
+    ):
+        return None
+    if privacy_mode(db, *ai.owner[:2])[0] != turn.mode:
+        return None
+    docs = chat_sources.current(db, ai, turn.content)
+    if docs is None:
+        history.invalidate(db, turn.id)
+    return docs
+
+
+def render(
+    ai: AI, turn: Turn, start: int = 0, *, reopen: bool = False
+) -> tuple[Text, InlineKeyboardMarkup | None]:
+    with psycopg.connect(ai.session.database) as db:
+        docs = resolve(db, ai, turn)
+        if docs is None:
+            return Text(STALE), None
+        if (
+            turn.status not in ("done", "approval", "cancelled")
+            or "refs" not in turn.content
+        ):
+            return Text(
+                {
+                    "cancelled": "Отменено.",
+                    "interrupted": "Операция прервана. Проверьте /budget.",
+                    "pending": "Думаю…",
+                }.get(turn.status, STALE)
+            ), None
+        lines = []
+        rows = []
+        content = turn.content
+        assert turn.progress
+        if turn.status == "cancelled":
+            lines.append(Text("Отменено."))
+        if turn.status == "approval":
+            lines.append(
+                Text(
+                    f"Продолжить? Максимум {dollars(Decimal(content['approval'][0]), exact=True)} · Остаток {dollars(Decimal(content['remaining']), exact=True)}"
+                )
+            )
+            rows.append(
+                [
+                    button(db, ai, turn, turn.progress, "Продолжить", "approve"),
+                    button(db, ai, turn, turn.progress, "Отмена", "cancel"),
+                ]
+            )
+        if reopen:
+            lines.append(Text("Вопрос · ", fit(turn.question, 350)))
+        decision = bool(chat_sources.DECISION.search(turn.question))
+        if not start and (answer := content.get("answer")):
+            label = "Совет AI" if content["intent"] == "advice" else "Объяснение AI"
+            lines.append(Text(label, " · ", fit(answer, 1400)))
+            if content["intent"] == "advice":
+                lines.append(
+                    Text(
+                        "Неизвестно · ",
+                        fit(
+                            content.get("unknown", "какие ограничения ещё важны."), 350
+                        ),
+                    )
+                )
+        if not start and (quote := content.get("quote")):
+            lines.append(Text("Ваши слова · ", fit(quote, 550)))
+        elif not start and decision:
+            lines.append(Text("В доступных материалах ответа нет."))
+        refs = content["refs"]
+        locked = False
+        for i, ref in enumerate(refs[start : start + 5], start):
+            if ref["private"] and not locked:
+                lines.append(Text("🔒 Только локально"))
+                locked = True
+            doc = docs[UUID(ref["id"])]
+            title = fit(display_title(doc), 180)
+            if doc.url:
+                lines.append(TextLink(title, url=doc.url))
+            else:
+                quote = chat_sources.fragment(doc, ref)
+                lines.append(Text(title, " · ", fit(quote, 420)))
+                rows.append([button(db, ai, turn, turn.progress, title, f"source:{i}")])
+        if start + 5 < len(refs):
+            rows.append(
+                [button(db, ai, turn, turn.progress, "Подробнее", f"more:{start + 5}")]
+            )
+        if not lines:
+            lines.append(Text("В доступных материалах ответа нет."))
+        if turn.content["partial"]:
+            lines.append(Text("Индексация не завершена. Результаты неполные."))
+        if cost := content.get("cost"):
+            lines.append(Text(cost))
+        if notice := content.get("notice"):
+            lines.append(Text(notice))
+        return as_list(*lines, sep="\n\n"), InlineKeyboardMarkup(
+            inline_keyboard=rows
+        ) if rows else None
+
+
+def bind(ai: AI, turn: Turn, message_id: int, token: UUID) -> Turn | None:
+    with psycopg.connect(ai.session.database) as db:
+        if not db.execute(
+            "UPDATE chat_turns SET progress=%s WHERE id=%s AND status='pending'",
+            (message_id, turn.id),
+        ).rowcount:
+            return None
+        db.execute(
+            "INSERT INTO chat_buttons VALUES (%s,%s,%s,'cancel',%s)",
+            (token, turn.id, message_id, ai.clock() + timedelta(minutes=15)),
+        )
+        return history.load(db, ai, turn.id)
+
+
+async def ask(
+    bot: Bot,
+    ai: AI,
+    message_id: int,
+    question: str,
+    after_registration: Callable[[], None] | None = None,
+    *,
+    private: bool = False,
+    prompt_id: int | None = None,
+) -> None:
+    kind, question = chat_model.model_kind(question)
+    turn = await asyncio.to_thread(
+        history.register, ai, message_id, question, private, kind, prompt_id
+    )
+    if not turn:
+        return
+    if after_registration:
+        after_registration()
+    owner = ai.session.owner_id
+    token = uuid4()
+    cancel = InlineKeyboardButton(text="Отмена", callback_data=f"chat:{token.hex}")
+    sent = await bot.send_message(
+        owner,
+        "🔒 Думаю…" if turn.private else "Думаю…",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[cancel]]),
+    )
+    turn = await asyncio.to_thread(bind, ai, turn, sent.message_id, token)
+    if not turn:
+        return
+    content = await asyncio.to_thread(chat_sources.select, ai, turn)
+    turn = await asyncio.to_thread(history.stage, ai, turn, content)
+    if turn:
+        await complete(bot, ai, turn, sent.message_id, content)
+
+
+async def complete(
+    bot: Bot,
+    ai: AI,
+    turn: Turn,
+    message_id: int,
+    content: Object,
+    *,
+    approved: bool = False,
+) -> None:
+    content = await asyncio.to_thread(
+        chat_model.generate, ai, turn, content, approved=approved
+    )
+    if "approval" not in content:
+        content.pop("guard", None)
+    done = await asyncio.to_thread(history.finish, ai, turn, message_id, content)
+    if done:
+        await edit(bot, ai, done, message_id)
+
+
+async def edit(bot: Bot, ai: AI, turn: Turn, message_id: int, start: int = 0) -> None:
+    owner = ai.session.owner_id
+    text, markup = await asyncio.to_thread(render, ai, turn, start)
+    body, entities = text.render()
+    await bot.edit_message_text(
+        body,
+        chat_id=owner,
+        message_id=message_id,
+        reply_markup=markup,
+        entities=entities,
+        parse_mode=None,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+def rebind(ai: AI, markup: InlineKeyboardMarkup, message_id: int) -> None:
+    tokens = [
+        UUID(b.callback_data[5:])
+        for row in markup.inline_keyboard
+        for b in row
+        if b.callback_data and b.callback_data.startswith("chat:")
+    ]
+    with psycopg.connect(ai.session.database) as db:
+        db.execute(
+            "UPDATE chat_buttons SET message_id=%s WHERE token=ANY(%s::uuid[])",
+            (message_id, tokens),
+        )
+
+
+async def reopen(bot: Bot, ai: AI, turn: Turn) -> None:
+    text, markup = await asyncio.to_thread(render, ai, turn, reopen=True)
+    body, entities = text.render()
+    sent = await bot.send_message(
+        ai.session.owner_id,
+        body,
+        entities=entities,
+        parse_mode=None,
+        reply_markup=markup,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+    if markup:
+        await asyncio.to_thread(rebind, ai, markup, sent.message_id)
+
+
+PROMPT = "Пришлите вопрос в ответ на это сообщение. Обычный вопрос при включённом чате может быть передан в OpenAI."
+
+
+async def prompt(
+    bot: Bot, session: TaskSession, now: datetime, private: bool = False
+) -> None:
+    sent = await bot.send_message(
+        session.owner_id, PROMPT, reply_markup=ForceReply(force_reply=True)
+    )
+
+    def remember() -> None:
+        with psycopg.connect(session.database) as db:
+            mode, _ = privacy_mode(db, *session[2:])
+            db.execute(
+                "INSERT INTO chat_prompts VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                (
+                    *session[2:],
+                    sent.message_id,
+                    mode or private,
+                    now + timedelta(minutes=15),
+                ),
+            )
+
+    await asyncio.to_thread(remember)
+
+
+async def message(
+    bot: Bot, ai: AI, message: Message, after_registration: Callable[[], None] | None
+) -> bool:
+    if message.forward_origin or message.forward_date:
+        return False
+    text = (message.text or "").strip()
+    if text == "/ask":
+        await prompt(bot, ai.session, ai.clock())
+        return True
+    reply = message.reply_to_message
+    if (
+        text
+        and not text.startswith("/")
+        and reply
+        and reply.from_user
+        and reply.from_user.id == bot.id
+        and reply.text == PROMPT
+    ):
+        await ask(
+            bot,
+            ai,
+            message.message_id,
+            text,
+            after_registration,
+            prompt_id=reply.message_id,
+        )
+        return True
+    if text == "/chats":
+        turn = await asyncio.to_thread(history.latest, ai)
+        if turn:
+            await reopen(bot, ai, turn)
+        else:
+            await bot.send_message(
+                ai.session.owner_id,
+                "В этом режиме ещё нет диалога. Задайте вопрос через /ask.",
+            )
+        return True
+    if found := re.fullmatch(r"/ask\s+(.+)", (message.text or "").strip(), re.DOTALL):
+        await ask(
+            bot,
+            ai,
+            message.message_id,
+            found[1],
+            after_registration,
+            private=bool(message.reply_to_message or message.external_reply),
+        )
+        return True
+    return False
+
+
+def action(ai: AI, message_id: int, token: UUID) -> tuple[Turn, str] | None:
+    with psycopg.connect(ai.session.database) as db:
+        row = db.execute(
+            """SELECT turn_id,action FROM chat_buttons WHERE token=%s AND message_id=%s AND expires>%s""",
+            (token, message_id, ai.clock()),
+        ).fetchone()
+        if row and (turn := history.load(db, ai, row[0])):
+            if row[1] in ("approve", "cancel"):
+                ai.lock(db)
+                if (
+                    turn.status not in ("pending", "approval")
+                    or (row[1] == "approve" and turn.status != "approval")
+                    or turn.mode != privacy_mode(db, *ai.owner[:2])[0]
+                ):
+                    return None
+                if not db.execute(
+                    "UPDATE chat_turns SET status=%s WHERE id=%s AND status=%s",
+                    (
+                        "pending" if row[1] == "approve" else "cancelled",
+                        turn.id,
+                        turn.status,
+                    ),
+                ).rowcount:
+                    return None
+                db.execute("DELETE FROM chat_buttons WHERE turn_id=%s", (turn.id,))
+                turn = history.load(db, ai, row[0])
+                assert turn
+            return turn, row[1]
+    return None
+
+
+def source(ai: AI, turn: Turn, index: int) -> str:
+    with psycopg.connect(ai.session.database) as db:
+        docs = resolve(db, ai, turn)
+        if docs is not None:
+            ref = turn.content["refs"][index]
+            doc = docs[UUID(ref["id"])]
+            return (
+                f"{display_title(doc)} · {ref['author']} {ref['date']}\n\n"
+                + excerpt(doc.body, ref["offset"], 1600)
+            )
+    return STALE
+
+
+async def choose(bot: Bot, ai: AI, message_id: int, data: str) -> None:
+    if found := re.fullmatch("chat:([0-9a-f]{32})", data):
+        selected = await asyncio.to_thread(action, ai, message_id, UUID(found[1]))
+        text = STALE
+        if selected:
+            turn, command = selected
+            if command == "approve":
+                token = uuid4()
+                cancel = InlineKeyboardButton(
+                    text="Отмена", callback_data=f"chat:{token.hex}"
+                )
+                bound = await asyncio.to_thread(bind, ai, turn, message_id, token)
+                if not bound:
+                    return
+                await bot.edit_message_text(
+                    "Думаю…",
+                    chat_id=ai.session.owner_id,
+                    message_id=message_id,
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[cancel]]),
+                )
+                await complete(
+                    bot,
+                    ai,
+                    bound,
+                    message_id,
+                    {k: v for k, v in turn.content.items() if k != "approval"},
+                    approved=True,
+                )
+                return
+            if command == "cancel":
+                await edit(bot, ai, turn, message_id)
+                return
+            kind, index = command.split(":")
+            if kind == "more":
+                await edit(bot, ai, turn, message_id, int(index))
+                return
+            text = await asyncio.to_thread(source, ai, turn, int(index))
+        await bot.send_message(
+            ai.session.owner_id,
+            text,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )

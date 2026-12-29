@@ -18,7 +18,7 @@ from aiogram.types import (
 from aiogram.utils.formatting import Bold, Text, TextLink, as_list
 from ruamel.yaml.error import YAMLError
 
-from second_brain import knowledge, knowledge_chat, mentions
+from second_brain import chat, knowledge, knowledge_chat, mentions
 from second_brain.note_chat import navigate, propose
 from second_brain.note_reminders import remember_time
 from second_brain.search import (
@@ -55,6 +55,7 @@ class Action(NamedTuple):
         "related",
         "page",
         "query",
+        "ask",
         "filters",
         "period",
         "kind",
@@ -232,7 +233,10 @@ class SearchChat:
                 text += "\nСреди проверенных записей совпадений нет."
             await self.send(bot, session, text, [options])
             return
-        navigation = [("Фильтры", Action("filters", state))]
+        navigation = [
+            ("Фильтры", Action("filters", state)),
+            ("Спросить AI", Action("ask", state)),
+        ]
         if state.page:
             navigation.append(
                 ("Назад", Action("page", state._replace(page=state.page - 1)))
@@ -533,6 +537,9 @@ class SearchChat:
                 await self.open(bot, session, action)
             elif action.command == "page":
                 await self.page(bot, session, state)
+            elif action.command == "ask":
+                del buttons.choices[data]
+                await chat.prompt(bot, session, self.clock(), state.private)
             elif action.command == "query":
                 await self.prompt(bot, session, state.private)
             elif action.command in (

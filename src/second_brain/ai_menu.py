@@ -10,7 +10,15 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from psycopg.types.json import Jsonb
 
 from second_brain import knowledge_ai, material_policy
-from second_brain.ai import AI, KINDS, STATES, BudgetWarning, dollars, revoke_ai
+from second_brain.ai import (
+    AI,
+    CHAT_KINDS,
+    KINDS,
+    STATES,
+    BudgetWarning,
+    dollars,
+    revoke_ai,
+)
 from second_brain.comparison import comparison, stop_examples
 
 
@@ -66,6 +74,19 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
         return AIPage(report, warning=warning)
     with psycopg.connect(ai.session.database) as db:
         state = ai.lock(db)
+        if toggle := re.fullmatch(r"/ai чат (вкл|выкл)", command):
+            db.execute(
+                """UPDATE ai_accounts SET last_command=%s,chat=%s,chat_epoch=chat_epoch+1,revision=revision+1
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND last_command<%s""",
+                (message, toggle[1] == "вкл", *ai.owner, message),
+            )
+            state = ai.lock(db)
+            action = "chat"
+        if action == "chat":
+            button("AI", "home")
+            return page(
+                f"Внешний чат {'включён' if state.chat else 'выключен'}. Обычный вопрос и разрешённые фрагменты могут передаваться в OpenAI. Для закрытого вопроса используйте /save_private.\nВключить · /ai чат вкл\nВыключить · /ai чат выкл"
+            )
         if switch := re.fullmatch(r"/ai разметка (вкл|выкл)", command):
             db.execute(
                 """UPDATE ai_accounts SET last_command=%s,classify=%s,revision=revision+1
@@ -126,7 +147,7 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
         if action == "models":
             labels = []
             for kind, (label, level) in KINDS.items():
-                if ai.retired(kind):
+                if ai.retired(kind) or kind in CHAT_KINDS:
                     continue
                 model = ai.model(state, kind)
                 labels.append(
@@ -141,6 +162,7 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
         if (
             action.startswith("pick:")
             and action[5:] in KINDS
+            and action[5:] not in CHAT_KINDS
             and not ai.retired(action[5:])
         ):
             for token, m in choices.items():
@@ -160,6 +182,7 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
             if choice == "set":
                 if (
                     update[3] not in KINDS
+                    or update[3] in CHAT_KINDS
                     or ai.retired(update[3])
                     or update[4] not in choices
                 ):
@@ -296,6 +319,7 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
                     )
                 ]
             )
+        button("Чат", "chat")
         button("Организация знаний", "knowledge")
         button("Модели", "models")
         button("Расходы", "budget")

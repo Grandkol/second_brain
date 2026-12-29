@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 
-from second_brain import search_vectors
+from second_brain import chat_history, search_vectors
 from second_brain.search_documents import (
     Document,
     Passage,
@@ -52,6 +52,7 @@ def reconcile(
     db: Connection, session: TaskSession, documents: dict[UUID, Document]
 ) -> None:
     owner = session.bot_id, session.owner_id
+    chat_history.invalidate_changed(db, owner, documents)
     indexed = indexed_words(db, session)
     missing = list(indexed.keys() - documents.keys())
     if missing:
@@ -210,7 +211,7 @@ def lexical(
         """
         SELECT document_id,version,field,section,first_char,last_char,content,term
         FROM search_passages, unnest(%(terms)s::text[]) term, plainto_tsquery('simple', term) q
-        WHERE bot_id=%(bot)s AND owner_id=%(owner)s AND (
+        WHERE bot_id=%(bot)s AND owner_id=%(owner)s AND document_id=ANY(%(ids)s::uuid[]) AND (
             words @@ q OR (field IN ('url','repository') AND strpos(lower(content),lower(%(query)s))>0))
         ORDER BY CASE WHEN field='url' AND content=%(query)s THEN 0
                       WHEN field='repository' AND lower(content)=lower(%(query)s) THEN 1
@@ -218,6 +219,7 @@ def lexical(
                       ELSE 3 END,
             ts_rank_cd(words,q) DESC, document_id,field,first_char""",
         {
+            "ids": list(documents),
             "query": query,
             "terms": terms or [query],
             "bot": session.bot_id,

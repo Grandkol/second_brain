@@ -21,6 +21,8 @@ PROMPTS: dict[DocumentKind, str] = {
 
 async def register_commands(bot: Bot, owner_id: int) -> None:
     commands = {
+        "/ask": "Спросить AI",
+        "/chats": "Диалоги",
         "/ai": "Управление AI",
         "/budget": "Расходы AI",
         "/review": "Предложения",

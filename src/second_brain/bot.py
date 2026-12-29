@@ -31,6 +31,8 @@ from aiogram.types import (
 )
 
 from second_brain import (
+    chat,
+    chat_history,
     knowledge,
     knowledge_ai,
     knowledge_chat,
@@ -216,6 +218,18 @@ def create_dispatcher(
         ):
             return
         try:
+            if database and await chat.message(
+                bot,
+                AI(
+                    TaskSession(database, vault, bot.id, owner_id),
+                    provider,
+                    clock,
+                    zone,
+                ),
+                message,
+                after_registration,
+            ):
+                return
             if (
                 database
                 and (message.text or "").strip() == "/review"
@@ -818,6 +832,22 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if data.startswith("chat:"):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            with suppress(TelegramAPIError, OSError):
+                await chat.choose(
+                    bot,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                    message.message_id,
+                    data,
+                )
+            return
         if data == "/review" or re.fullmatch("knowledge(?::[0-9a-f]{32})?", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1280,6 +1310,15 @@ def create_dispatcher(
     async def recover(bot: Bot, schedules_ready: asyncio.Event | None = None) -> None:
         if database is not None:
             try:
+                await asyncio.to_thread(
+                    chat_history.recover,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                )
                 if speech:
                     await asyncio.to_thread(
                         speech.clean, database, bot.id, owner_id, clock()
@@ -1892,7 +1931,13 @@ async def run_bot(
                         pending
                         and update.callback_query
                         and (update.callback_query.data or "").startswith(
-                            ("n:structure:", "n:develop:", "qc:accept:", "voice:")
+                            (
+                                "n:structure:",
+                                "n:develop:",
+                                "qc:accept:",
+                                "voice:",
+                                "chat:",
+                            )
                         )
                     ):
                         # These buttons already identify a durable version or retry.
