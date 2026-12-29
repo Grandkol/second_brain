@@ -138,6 +138,14 @@ def open_sources(
                 return False
             documents[identifier] = path, fields, sha256(raw).hexdigest()
 
+    pending = {
+        key
+        for (key,) in db.execute(
+            """SELECT unnest(nodes) FROM graph_merges
+        WHERE bot_id=%s AND owner_id=%s AND vault=%s AND state IN ('installing','restoring')""",
+            (*owner, str(vault)),
+        )
+    }
     derived = saved_copies(db, owner)
     for source in sources:
         seen: set[UUID] = set()
@@ -146,7 +154,8 @@ def open_sources(
             path, fields, version = documents[source]
             current = head(db, (*owner, source))
             if (
-                source in derived
+                source in pending
+                or source in derived
                 or chat_copy(fields)
                 or fields.get("type") == "digest"
                 or (current and (current.conflict or current.version != version))

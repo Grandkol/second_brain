@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
 from uuid import UUID, uuid4
@@ -171,7 +172,9 @@ def setup(
     return view
 
 
-def action(session: TaskSession, message: int, data: str | Message) -> View | None:
+def action(
+    session: TaskSession, message: int, data: str | Message, now: datetime | None = None
+) -> View | None:
     from second_brain import graph_review, review
 
     with psycopg.connect(session.database) as db:
@@ -183,7 +186,29 @@ def action(session: TaskSession, message: int, data: str | Message) -> View | No
         if data == "/review":
             view = review.open_queue(db, session)
             if not graph.enabled():
+                context = graph_review.context(db, session)
+                if db.execute(
+                    """SELECT 1 FROM graph_merges
+                       WHERE bot_id=%s AND owner_id=%s AND vault=%s AND private=%s
+                       AND state <> 'undone' LIMIT 1""",
+                    (*session[2:], context["graph"], context["mode"]),
+                ).fetchone():
+                    view.button(
+                        db,
+                        session,
+                        "История объединений",
+                        "duplicates",
+                        duplicate="history",
+                        **context,
+                    )
                 return view
+            view.button(
+                db,
+                session,
+                "Дубликаты",
+                "duplicates",
+                **graph_review.context(db, session),
+            )
             view.button(
                 db, session, "Связи", "relations", **graph_review.context(db, session)
             )
@@ -218,9 +243,15 @@ def action(session: TaskSession, message: int, data: str | Message) -> View | No
                 return View(STALE)
             command, payload = row
         if "graph" in payload:
-            if not graph.enabled():
+            if not graph.enabled() and payload.get("duplicate") not in {
+                "history",
+                "resume",
+                "undo",
+            }:
                 return View(STALE)
-            return graph_review.action(db, session, command, payload, data)
+            return graph_review.action(
+                db, session, command, payload, data, now or datetime.now(UTC)
+            )
         config = knowledge.settings(db, session)
         if str(config.revision) != payload["rev"]:
             return View(STALE)
@@ -271,14 +302,18 @@ def action(session: TaskSession, message: int, data: str | Message) -> View | No
 
 
 async def handle(
-    bot: Bot, session: TaskSession, message: int, data: str | Message
+    bot: Bot,
+    session: TaskSession,
+    message: int,
+    data: str | Message,
+    now: datetime | None = None,
 ) -> bool:
     if isinstance(data, Message) and (
         not valid_reply(data, session) or (data.text or "").lstrip().startswith("/")
     ):
         return False
     try:
-        view = await asyncio.to_thread(action, session, message, data)
+        view = await asyncio.to_thread(action, session, message, data, now)
     except psycopg.Error:
         if isinstance(data, Message):
             raise

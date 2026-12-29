@@ -305,3 +305,9 @@ def initialize(db: Connection) -> None:
         bot_id bigint, owner_id bigint, vault text, private boolean, condition text,
         state text NOT NULL, updated timestamptz NOT NULL DEFAULT now(),
         PRIMARY KEY(bot_id,owner_id,vault,private,condition))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_merges(
+        bot_id bigint, owner_id bigint, vault text, private boolean,
+        operation uuid PRIMARY KEY, digest text NOT NULL, nodes uuid[] NOT NULL,
+        reversal uuid, reverse_digest text,
+        state text NOT NULL, expires timestamptz NOT NULL, step integer NOT NULL DEFAULT 0,
+        created timestamptz NOT NULL DEFAULT now())""")

@@ -1,5 +1,6 @@
 """Owner controls for relation proposals and changes."""
 
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -243,6 +244,7 @@ def action(
     command: str,
     payload: dict[str, Any],
     data: str | Message,
+    now: datetime,
 ) -> View:
     mode = graph_write.mode(db, session)
     if (
@@ -258,6 +260,10 @@ def action(
         if not current or current.version != version or current.private != private:
             return View(STALE)
         docs.append(current)
+    if command == "duplicates" or "duplicate" in payload:
+        from second_brain import graph_duplicates
+
+        return graph_duplicates.action(db, session, snapshot, docs, payload, now)
     if command == "cards" or "card_action" in payload:
         from second_brain import graph_card_review
 

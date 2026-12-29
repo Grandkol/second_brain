@@ -472,3 +472,27 @@ def test_unresolved_plain_mention_and_wiki_alias_cannot_rank_other_text(
     app.message("/ai чат вкл", 1)
     app.message("/ask План", 2)
     assert [s["text"] for s in wire.payload()["sources"]] == ["План занятия."]
+
+
+def test_disabled_graph_keeps_recovery_for_an_interrupted_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.disk import fail_directory_sync
+    from tests.integration.test_task_graph_duplicates import notes, preview
+    from tests.integration.test_task_graph_write import press
+
+    vault = tmp_path / "server"
+    a, b, _ = notes(vault)
+    app = Scenario(vault)
+    plan = preview(app)
+    with fail_directory_sync(vault, OSError()):
+        stopped = press(app, plan, "Подтвердить объединение")
+    assert "приостановлена" in stopped.text
+    monkeypatch.setenv("GRAPH_ENABLED", "0")
+    app.restart()
+    review = app.message("/review", 1200)
+    assert "Дубликаты" not in visible(review)
+    history = press(app, review, "История объединений")
+    restored = press(app, history, "Продолжить")
+    assert "Объединено" in restored.text and not b.exists()
+    assert a.read_text().count("## Объединение") == 1

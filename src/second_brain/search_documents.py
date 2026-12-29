@@ -213,6 +213,7 @@ def scan(
     previous: Snapshot | None = None,
     *,
     chat: bool = False,
+    merging: bool = False,
 ) -> Snapshot:
     cached = (
         {doc.version: doc for doc in previous.documents.values()} if previous else {}
@@ -402,6 +403,13 @@ def scan(
         )
         return visible[key]
 
+    if not merging:
+        for (key,) in db.execute(
+            """SELECT unnest(nodes) FROM graph_merges WHERE bot_id=%s AND owner_id=%s AND vault=%s AND state IN ('installing','restoring')""",
+            (*owner, str(vault)),
+        ):
+            incomplete = True
+            documents.pop(key, None)
     for key in documents:
         try:
             resolve(key)
