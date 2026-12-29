@@ -19,6 +19,7 @@ from tests.integration.test_task_article_plans import linked_plan, read
 from tests.integration.test_task_chat import ChatWire
 from tests.integration.test_task_forwards import CHANNEL
 from tests.integration.test_task_graph_cards import cards
+from tests.integration.test_task_graph_duplicates import duplicates
 from tests.integration.test_task_graph_hypotheses import hypotheses
 from tests.integration.test_task_graph_navigation import step
 from tests.integration.test_task_graph_write import enable, history, press, settings
@@ -167,6 +168,7 @@ def test_workshop_graph_and_recovery(
     assert read(note)["sb_technologies"] == ["pgvector"]
 
     budget = app.message("/budget", 20).text
+    merge_log = merge_and_undo(app)
     reminder_during_scan(app, card, task)
     assert app.message("/budget", 21).text == budget and not wire.bodies
     card_id = str(read(card)["id"])
@@ -184,6 +186,10 @@ def test_workshop_graph_and_recovery(
         mode = settings(clean)
         assert "Только чтение" in mode.text and "История сверена" in visible(mode)
         assert "нет доступных изменений" in history(clean).text
+        assert (
+            "Оригиналы восстановлены"
+            not in press(clean, duplicates(clean), "История").text
+        )
         assert first in hypotheses(clean).text
         assert files(clean_path) == original_files
     finally:
@@ -196,6 +202,7 @@ def test_workshop_graph_and_recovery(
     assert files(vault) == original_files
     assert "Автоматически" in settings(app).text
     assert visible(history(app)) == visible(change)
+    assert press(app, duplicates(app), "История").text == merge_log
     assert "Нет гипотез" in hypotheses(app).text
     note.write_text(note.read_text() + "\nНастроил второй индекс.\n")
     app.restart()
@@ -247,6 +254,7 @@ def verify_graph(app: Scenario, card_id: str) -> None:
         )
     )
     assert "Заметка ·" not in page.text
+    verify_reference(app, "Опыт")
 
 
 def reminder_during_scan(app: Scenario, card: Path, task: Path) -> None:
@@ -290,3 +298,50 @@ def reminder_during_scan(app: Scenario, card: Path, task: Path) -> None:
     app.restart()
     assert not app.tick((due + timedelta(minutes=1)).isoformat())
     assert URL in press(app, alarm, "Открыть задачу").text
+
+
+def merge_and_undo(app: Scenario) -> str:
+    shared = "https://example.test/workbench"
+    first = record(app.vault / "Замер.md", f"Допуск на резку {shared}")
+    second = record(app.vault / "Опыт.md", f"Подгонка деталей {shared}")
+    reference = record(app.vault / "Протокол.md", "Результат сборки [[Опыт|пример]]")
+    app.restart()
+    original = files(app.vault)
+    queue = duplicates(app)
+    assert "Один источник" in queue.text and "Замер + Опыт" in queue.text, visible(
+        queue
+    )
+    compare = (
+        "Сравнить · Замер + Опыт" if "Сравнить ·" in visible(queue) else "Сравнить"
+    )
+    pair = press(app, queue, compare)
+    assert all(t in pair.text for t in (shared, "Допуск на резку", "Подгонка деталей"))
+    choose = press(app, pair, "Объединить")
+    plan = press(app, choose, "Основная · Замер")
+    assert "[[Замер|пример]]" in plan.text and "Протокол.md" in plan.text, plan.text
+    assert files(app.vault) == original
+    assert "Объединено" in press(app, plan, "Подтвердить объединение").text
+    assert not second.exists() and "[[Замер|пример]]" in reference.read_text()
+    assert all(
+        t in first.read_text() for t in (shared, "Допуск на резку", "Подгонка деталей")
+    )
+    merged = files(app.vault)
+    app.restart()
+    assert "Объединено" in press(app, plan, "Подтвердить объединение").text
+    assert files(app.vault) == merged
+    verify_reference(app, "Замер")
+    undo = press(app, duplicates(app), "История")
+    assert "Объединено · Замер.md" in undo.text
+    assert "Оригиналы восстановлены" in press(app, undo, "Отменить").text
+    assert files(app.vault) == original
+    verify_reference(app, "Опыт")
+    result = press(app, duplicates(app), "История")
+    assert "Оригиналы восстановлены · Замер.md" in result.text
+    return result.text
+
+
+def verify_reference(app: Scenario, target: str) -> None:
+    (protocol,) = search(app, "/search Результат сборки")
+    page = step(app, protocol, "🔗 Связанные материалы · 1")
+    assert f"{target} · ссылается на" in page.text
+    assert "Подгонка деталей" in step(app, page, target).text
