@@ -164,9 +164,14 @@ def family(doc: Document) -> Iterator[tuple[str, str]]:
         for key in values(doc, "publication_ids"):
             yield "post", key
         if doc.kind == "forward":
-            urls = re.findall(r"https?://[^\s<>()]+", doc.body)
+            # A public channel's post URL also appears above the quoted text.
+            urls = {
+                address(link.rstrip(".,!"))
+                for link in re.findall(r"https?://[^\s<>()]+", doc.body)
+            }
+            urls.discard(address(str(doc.fields.get("url", ""))))
             if len(urls) == 1:
-                yield "url", address(urls[0].rstrip(".,!"))
+                yield "url", urls.pop()
 
 
 def independent(docs: Iterable[Document]) -> list[Document]:
