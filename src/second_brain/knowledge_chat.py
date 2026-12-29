@@ -177,9 +177,13 @@ def action(session: TaskSession, message: int, data: str | Message) -> View | No
     with psycopg.connect(session.database) as db:
         knowledge.lock(db, session)
         if data == "graph-settings":
+            if not graph.enabled():
+                return View("Граф отключён на сервере.")
             return graph_review.controls(db, session)
         if data == "/review":
             view = review.open_queue(db, session)
+            if not graph.enabled():
+                return view
             view.button(
                 db, session, "Связи", "relations", **graph_review.context(db, session)
             )
@@ -214,6 +218,8 @@ def action(session: TaskSession, message: int, data: str | Message) -> View | No
                 return View(STALE)
             command, payload = row
         if "graph" in payload:
+            if not graph.enabled():
+                return View(STALE)
             return graph_review.action(db, session, command, payload, data)
         config = knowledge.settings(db, session)
         if str(config.revision) != payload["rev"]:
@@ -310,7 +316,7 @@ def receipts(session: TaskSession) -> list[tuple[int, View]]:
             return results
         snapshot = scan(db, session)
         waiting = knowledge.waiting_sources(db, session)
-        links = graph.relations(db, session, snapshot, False)
+        links = graph.relations(db, session, snapshot, False) if graph.enabled() else {}
         for identifier, message, answer, markup, classified in rows:
             if identifier in waiting:
                 continue
@@ -375,7 +381,8 @@ async def run(bot: Bot, session: TaskSession, ai: AI | None = None) -> None:
     from second_brain.notifications import heading
 
     await asyncio.to_thread(knowledge.process, session, ai)
-    await asyncio.to_thread(graph_write.process, session)
+    if graph.enabled():
+        await asyncio.to_thread(graph_write.process, session)
     for message, view in await asyncio.to_thread(receipts, session):
         try:
             assert isinstance(view.markup, InlineKeyboardMarkup)

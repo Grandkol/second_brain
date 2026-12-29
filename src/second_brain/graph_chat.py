@@ -4,6 +4,7 @@ import asyncio
 import re
 from contextlib import suppress
 from datetime import date
+from itertools import pairwise
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
@@ -13,10 +14,10 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from psycopg.types.json import Jsonb
 
-from second_brain import graph, graph_entities, notes
+from second_brain import graph, graph_entities, graph_paths, notes
 from second_brain.preferences import read_preferences
 from second_brain.privacy import privacy_mode
-from second_brain.search import LINKS, PAGE_SIZE, display_title
+from second_brain.search import LINKS, PAGE_SIZE, Card, display_title
 from second_brain.search_documents import Document, Snapshot, passages, scan, sections
 from second_brain.task_actions import card_buttons
 from second_brain.task_versions import Connection, TaskSession
@@ -64,6 +65,8 @@ def button(
 def entry(
     session: TaskSession, snapshot: Snapshot, key: UUID, private: bool
 ) -> InlineKeyboardButton | None:
+    if not graph.enabled():
+        return None
     with psycopg.connect(session.database) as db:
         count = len(graph.relations(db, session, snapshot, private).get(key, {}))
         if not count:
@@ -75,6 +78,26 @@ def entry(
             f"🔗 Связанные материалы · {count}",
             "list",
             [step(snapshot.documents[key])],
+        )
+
+
+def paths(
+    session: TaskSession, snapshot: Snapshot, items: list[Card], private: bool
+) -> tuple[InlineKeyboardButton, ...]:
+    if not any(item.route for item in items):
+        return ()
+    with psycopg.connect(session.database) as db:
+        return tuple(
+            button(
+                db,
+                session,
+                private,
+                f"{i}. Путь" if len(items) > 1 else "Путь",
+                "path",
+                [step(snapshot.documents[key]) for key in item.route],
+            )
+            for i, item in enumerate(items, 1)
+            if item.route
         )
 
 
@@ -209,7 +232,7 @@ def view(
             "Действие устарело. Откройте запись заново через /search.",
             InlineKeyboardMarkup(inline_keyboard=[]),
         )
-        if mode != privacy_mode(db, *session[2:])[0]:
+        if not graph.enabled() or mode != privacy_mode(db, *session[2:])[0]:
             return expired
         trail = [Step(*s) for s in raw]
         snapshot = scan(db, session)
@@ -247,7 +270,38 @@ def view(
         def add(label: str, action: str, path: list[Step]) -> None:
             rows.append([button(db, session, private, label, action, path, message)])
 
-        if command == "list":
+        if command in ("find", "indirect"):
+            routes, truncated = graph_paths.walk(links, current.id)
+            candidates = [
+                route
+                for key, route in routes.items()
+                if docs[key].kind != "task" and (len(route) > 2 or command == "find")
+            ]
+            start = trail[-1].page
+            lines = [title(current)]
+            if not candidates:
+                lines.append("Других материалов нет.")
+            if truncated:
+                lines.append(graph_paths.TRUNCATED)
+            for route in candidates[start : start + PAGE_SIZE]:
+                target = docs[route[-1]]
+                label = title(target)
+                lines.append(
+                    ("🔒 " if target.private else "")
+                    + label
+                    + " · "
+                    + graph_paths.via(route, docs)
+                )
+                add(label, "path", trail + [step(docs[k]) for k in route[1:]])
+            for label, offset in (
+                ("Предыдущая", start - PAGE_SIZE),
+                ("Далее", start + PAGE_SIZE),
+            ):
+                if 0 <= offset < len(candidates):
+                    add(label, command, [*trail[:-1], trail[-1]._replace(page=offset)])
+            add("Назад", "open", trail)
+            text = "\n".join(lines)
+        elif command == "list":
 
             def group_for(key: UUID) -> str:
                 if any(
@@ -312,6 +366,12 @@ def view(
                 if 0 <= offset < len(neighbors):
                     add(label, "list", [*trail[:-1], trail[-1]._replace(page=offset)])
             add("Назад", "open", trail)
+        elif command == "path":
+            text = "\n\n".join(
+                fit(explanation(links[UUID(a.key)][UUID(b.key)], docs, zone), 3800)
+                for a, b in pairwise(trail[-3:])
+            )
+            add("Открыть материал", "open", trail)
         elif command == "why":
             text = explanation(neighbors[UUID(trail[-2].key)], docs, zone)
             add("Назад", "open", trail)
@@ -326,6 +386,8 @@ def view(
             if len(trail) > 1:
                 add("Почему связаны?", "why", trail)
             if neighbors:
+                add("Через другие записи", "indirect", trail)
+                add("Найти связанные", "find", trail)
                 add(f"🔗 Связанные материалы · {len(neighbors)}", "list", trail)
             if len(trail) > 1:
                 add("Назад", "back", trail)
