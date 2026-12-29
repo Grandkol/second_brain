@@ -264,3 +264,11 @@ def initialize(db: Connection) -> None:
     db.execute("""CREATE TABLE IF NOT EXISTS graph_card_bans(
         bot_id bigint, owner_id bigint, vault text, private boolean, field text, name text,
         PRIMARY KEY(bot_id,owner_id,vault,private,field,name))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_feedback(
+        bot_id bigint, owner_id bigint, vault text, private boolean, source uuid, target uuid,
+        kind text, facts text, decision text NOT NULL, created timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY(bot_id,owner_id,vault,private,source,target,kind,facts))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_comparison_rules(
+        bot_id bigint, owner_id bigint, vault text, private boolean, condition text,
+        state text NOT NULL, updated timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY(bot_id,owner_id,vault,private,condition))""")
