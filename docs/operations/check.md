@@ -2,6 +2,8 @@
 
 Работайте в файловой системе Linux. Нужны чистая копия проекта, Git, GNU Make, uv и доступ к локальному Docker с Compose. На WSL 2 с Ubuntu 22.04 проверены Git 2.34.1, GNU Make 4.3, Docker 29.1.3 и Compose v5.6.0. Общие версии для WSL и CI заданы в [pyproject.toml](../../pyproject.toml), [.python-version](../../.python-version) и [uv.lock](../../uv.lock).
 
+В [GitHub Actions](../../.github/workflows/check.yml) на полный запуск `make check` отведено 30 минут. Если задание остановилось по времени, проверьте журнал последнего шага и повторите весь прогон перед выпуском.
+
 ## Первый запуск
 
 В Ubuntu при необходимости установите Git и Make командой `sudo apt install git make`. Установите [uv 0.11.12](https://github.com/astral-sh/uv/releases/tag/0.11.12) для Linux и добавьте каталог с исполняемым файлом в `PATH`. Включите интеграцию Docker Desktop с дистрибутивом WSL или запустите Docker Engine с плагином Compose в WSL. Из корня проекта выполните команды по порядку.
