@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from ruamel.yaml.error import YAMLError
 
+from second_brain import graph_block
 from second_brain.mentions import KINDS
 from second_brain.notes import source_address
 from second_brain.privacy import capture_ids, open_folder, reply_sources, saved_copies
@@ -30,6 +31,7 @@ class Document:
     private: bool = False
     sources: tuple[UUID, ...] = ()
     unverified: bool = False
+    relations: tuple[str, ...] = ()
 
     @property
     def kind(self) -> str:
@@ -312,6 +314,12 @@ def scan(
                     for scalar in value if isinstance(value, list) else [value]:
                         if isinstance(scalar, str) and b"\0" in scalar.encode():
                             raise ValueError("Invalid metadata")
+                relations: tuple[str, ...] = ()
+                if fields.get("type", "note") in ("note", "project"):
+                    if known:
+                        relations = known.relations
+                    else:
+                        body, relations = graph_block.split(body)
                 documents[identifier] = Document(
                     identifier,
                     version,
@@ -325,6 +333,7 @@ def scan(
                         and identifier in verified
                         and verified.get(identifier) != sha256(raw).hexdigest()
                     ),
+                    relations=relations,
                     unverified=chat
                     and fields.get("type") == "task"
                     and identifier not in verified,

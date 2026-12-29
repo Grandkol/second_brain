@@ -34,7 +34,8 @@ REVIEW_PROMPT = "Ответьте одним значением для выбр�
 PROMPT = "Ответьте полным списком через запятую. Укажите до трёх уровней категорий через / и поставьте # перед тегами."
 SETTINGS = InlineKeyboardMarkup(
     inline_keyboard=[
-        [InlineKeyboardButton(text="Организация знаний", callback_data="knowledge")]
+        [InlineKeyboardButton(text="Организация знаний", callback_data="knowledge")],
+        [InlineKeyboardButton(text="Граф знаний", callback_data="graph-settings")],
     ]
 )
 
@@ -171,12 +172,18 @@ def setup(
 
 
 def action(session: TaskSession, message: int, data: str | Message) -> View | None:
-    from second_brain import review
+    from second_brain import graph_review, review
 
     with psycopg.connect(session.database) as db:
         knowledge.lock(db, session)
+        if data == "graph-settings":
+            return graph_review.controls(db, session)
         if data == "/review":
-            return review.open_queue(db, session)
+            view = review.open_queue(db, session)
+            view.button(
+                db, session, "Связи", "relations", **graph_review.context(db, session)
+            )
+            return view
         if isinstance(data, Message):
             row = db.execute(
                 """SELECT token,command,payload FROM knowledge_actions WHERE bot_id=%s AND owner_id=%s
@@ -203,6 +210,8 @@ def action(session: TaskSession, message: int, data: str | Message) -> View | No
             if not row:
                 return View(STALE)
             command, payload = row
+        if "graph" in payload:
+            return graph_review.action(db, session, command, payload, data)
         config = knowledge.settings(db, session)
         if str(config.revision) != payload["rev"]:
             return View(STALE)
@@ -356,9 +365,11 @@ def receipts(session: TaskSession) -> list[tuple[int, View]]:
 async def run(bot: Bot, session: TaskSession, ai: AI | None = None) -> None:
     from aiogram.exceptions import TelegramAPIError
 
+    from second_brain import graph_write
     from second_brain.notifications import heading
 
     await asyncio.to_thread(knowledge.process, session, ai)
+    await asyncio.to_thread(graph_write.process, session)
     for message, view in await asyncio.to_thread(receipts, session):
         try:
             assert isinstance(view.markup, InlineKeyboardMarkup)

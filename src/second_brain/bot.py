@@ -1015,7 +1015,9 @@ def create_dispatcher(
                     message.text or "",
                 )
             return
-        if data == "/review" or re.fullmatch("knowledge(?::[0-9a-f]{32})?", data):
+        if data in ("/review", "graph-settings") or re.fullmatch(
+            "knowledge(?::[0-9a-f]{32})?", data
+        ):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
             with suppress(TelegramAPIError, OSError):

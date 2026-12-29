@@ -351,6 +351,7 @@ async def show_note(
             "Не удалось проверить заметку. Проверьте доступ, UUID и конфликтные копии в Obsidian."
         )
     graph_button = None
+    shortcut = None
     if (
         isinstance(event, str)
         and action.startswith("open")
@@ -361,6 +362,13 @@ async def show_note(
         )
         if graph_button:
             view.markup.inline_keyboard.append([graph_button])
+        from second_brain import graph_review
+
+        shortcut = await asyncio.to_thread(
+            graph_review.opened, session, UUID(hex=token)
+        )
+        if shortcut:
+            view.markup.inline_keyboard.extend(shortcut.rows)
     sent = await bot.send_message(
         session.owner_id,
         view.text,
@@ -372,6 +380,8 @@ async def show_note(
     )
     if graph_button:
         await asyncio.to_thread(graph_chat.bind, session, graph_button, sent.message_id)
+    if shortcut:
+        await asyncio.to_thread(shortcut.bind, session, sent.message_id)
     if view.reminder:
         await asyncio.to_thread(remember_time, session, view.reminder, sent.message_id)
     if view.editing:
