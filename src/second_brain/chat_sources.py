@@ -181,6 +181,23 @@ def shareable(snapshot: Snapshot, docs: dict[UUID, Document]) -> set[UUID]:
     return {k for k in public if set(map(UUID, provenance(docs, docs[k]))) <= public}
 
 
+def graph_passages(doc: Document) -> list[Passage]:
+    """Keep offsets in the original body, skipping standalone headings and Telegram credits."""
+    start = 0
+    if doc.kind == "forward":
+        # The captured post follows its heading, author and source address.
+        header = re.match(r"\s*## Публикация\r?\n\r?\n[^\n]+\n\r?\n[^\n]+\n", doc.body)
+        if header:
+            start = header.end()
+    return [
+        part
+        for part in passages(doc)
+        if part.field in EXCERPTS
+        and (part.field != "author" or part.start >= start)
+        and not re.fullmatch(r"#{1,6}[ \t]+.*", part.text.strip())
+    ]
+
+
 def connected(
     db: Connection,
     ai: AI,
@@ -233,7 +250,7 @@ def connected(
             if not ref:
                 if remaining <= 0:
                     break
-                parts = [p for p in passages(doc) if p.field in EXCERPTS]
+                parts = graph_passages(doc)
                 if not parts:
                     continue
                 part = next(

@@ -19,6 +19,7 @@ from tests.integration.test_task_article_plans import linked_plan, read
 from tests.integration.test_task_chat import ChatWire
 from tests.integration.test_task_forwards import CHANNEL
 from tests.integration.test_task_graph_cards import cards
+from tests.integration.test_task_graph_duplicates import duplicates
 from tests.integration.test_task_graph_hypotheses import hypotheses
 from tests.integration.test_task_graph_navigation import step
 from tests.integration.test_task_graph_write import enable, history, press, settings
@@ -35,6 +36,7 @@ COMMENT = "Моя мысль — сверить индексы"
 
 def test_workshop_graph_and_recovery(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     database: psycopg.Connection[tuple[object, ...]],
 ) -> None:
@@ -142,7 +144,9 @@ def test_workshop_graph_and_recovery(
     press(app, comparison, "Отклонить")
     assert "Нет гипотез" in hypotheses(app).text
     assert "мастерск" not in article.read_text().lower()
+    find_article(app)
     assert not wire.bodies
+    check_chat_scope(app, wire)
 
     desktop = copytree(vault, tmp_path / "desktop" / "Vault")
     local = desktop / card.relative_to(vault)
@@ -166,9 +170,11 @@ def test_workshop_graph_and_recovery(
     assert card.read_bytes() == local.read_bytes() and removed not in card.read_text()
     assert read(note)["sb_technologies"] == ["pgvector"]
 
-    budget = app.message("/budget", 20).text
+    assert "Потрачено $0,20" in app.message("/budget", 20).text
+    merge_log = merge_and_undo(app)
     reminder_during_scan(app, card, task)
-    assert app.message("/budget", 21).text == budget and not wire.bodies
+    budget = app.message("/budget", 21).text
+    assert "Потрачено $0,20" in budget and len(wire.bodies) == 2
     card_id = str(read(card)["id"])
     verify_graph(app, card_id)
     change = history(app)
@@ -184,6 +190,10 @@ def test_workshop_graph_and_recovery(
         mode = settings(clean)
         assert "Только чтение" in mode.text and "История сверена" in visible(mode)
         assert "нет доступных изменений" in history(clean).text
+        assert (
+            "Оригиналы восстановлены"
+            not in press(clean, duplicates(clean), "История").text
+        )
         assert first in hypotheses(clean).text
         assert files(clean_path) == original_files
     finally:
@@ -196,13 +206,18 @@ def test_workshop_graph_and_recovery(
     assert files(vault) == original_files
     assert "Автоматически" in settings(app).text
     assert visible(history(app)) == visible(change)
+    assert press(app, duplicates(app), "История").text == merge_log
     assert "Нет гипотез" in hypotheses(app).text
     note.write_text(note.read_text() + "\nНастроил второй индекс.\n")
     app.restart()
     assert removed not in card.read_text() and read(note)["sb_technologies"] == [
         "pgvector"
     ]
-    assert app.message("/budget", 22).text == budget and not wire.bodies
+    assert app.message("/budget", 22).text == budget and len(wire.bodies) == 2
+    assert all(
+        t not in str(wire.bodies) + caplog.text
+        for t in ("Образец", "Микрометр", "ВИНТОРЕЗНАЯ", "КАЛИБРОВКА")
+    )
 
 
 def files(vault: Path) -> dict[Path, bytes]:
@@ -247,6 +262,15 @@ def verify_graph(app: Scenario, card_id: str) -> None:
         )
     )
     assert "Заметка ·" not in page.text
+    project = step(app, page, "Мастерская")
+    related = step(app, project, "🔗 Связанные материалы · 2")
+    assert "🔒 Образец · ссылка из записи" in related.text
+    bridge = step(app, related, "Образец")
+    linked = step(app, bridge, "🔗 Связанные материалы · 2")
+    assert "Мастерская · ссылается на" in linked.text
+    assert "Микрометр · ссылается на" in linked.text
+    assert "КАЛИБРОВКА" in step(app, linked, "Микрометр").text
+    verify_reference(app, "Опыт")
 
 
 def reminder_during_scan(app: Scenario, card: Path, task: Path) -> None:
@@ -290,3 +314,99 @@ def reminder_during_scan(app: Scenario, card: Path, task: Path) -> None:
     app.restart()
     assert not app.tick((due + timedelta(minutes=1)).isoformat())
     assert URL in press(app, alarm, "Открыть задачу").text
+
+
+def merge_and_undo(app: Scenario) -> str:
+    shared = "https://example.test/workbench"
+    first = record(app.vault / "Замер.md", f"Допуск на резку {shared}")
+    second = record(app.vault / "Опыт.md", f"Подгонка деталей {shared}")
+    reference = record(app.vault / "Протокол.md", "Результат сборки [[Опыт|пример]]")
+    app.restart()
+    original = files(app.vault)
+    queue = duplicates(app)
+    assert "Один источник" in queue.text and "Замер + Опыт" in queue.text, visible(
+        queue
+    )
+    compare = (
+        "Сравнить · Замер + Опыт" if "Сравнить ·" in visible(queue) else "Сравнить"
+    )
+    pair = press(app, queue, compare)
+    assert all(t in pair.text for t in (shared, "Допуск на резку", "Подгонка деталей"))
+    choose = press(app, pair, "Объединить")
+    plan = press(app, choose, "Основная · Замер")
+    assert "[[Замер|пример]]" in plan.text and "Протокол.md" in plan.text, plan.text
+    assert files(app.vault) == original
+    assert "Объединено" in press(app, plan, "Подтвердить объединение").text
+    assert not second.exists() and "[[Замер|пример]]" in reference.read_text()
+    assert all(
+        t in first.read_text() for t in (shared, "Допуск на резку", "Подгонка деталей")
+    )
+    merged = files(app.vault)
+    app.restart()
+    assert "Объединено" in press(app, plan, "Подтвердить объединение").text
+    assert files(app.vault) == merged
+    verify_reference(app, "Замер")
+    undo = press(app, duplicates(app), "История")
+    assert "Объединено · Замер.md" in undo.text
+    assert "Оригиналы восстановлены" in press(app, undo, "Отменить").text
+    assert files(app.vault) == original
+    verify_reference(app, "Опыт")
+    result = press(app, duplicates(app), "История")
+    assert "Оригиналы восстановлены · Замер.md" in result.text
+    return result.text
+
+
+def verify_reference(app: Scenario, target: str) -> None:
+    (protocol,) = search(app, "/search Результат сборки")
+    page = step(app, protocol, "🔗 Связанные материалы · 1")
+    assert f"{target} · ссылается на" in page.text
+    assert "Подгонка деталей" in step(app, page, target).text
+
+
+def find_article(app: Scenario) -> None:
+    (page,) = search(app, "/search Мастерская")
+    assert "Через технологию pgvector" in page.text and URL in page.text, visible(page)
+    title = next(
+        line for line in page.text.splitlines() if "🔗 Индекс каталога" in line
+    )
+    index = title.split(".", 1)[0]
+    path = step(app, page, f"{index}. Путь")
+    assert "Мастерская → упоминает → pgvector" in path.text
+    assert "Индекс каталога → упоминает → pgvector" in path.text
+    found = step(app, path, "Открыть материал")
+    assert URL in found.text and COMMENT in found.text
+    assert "Сборка каталога." in step(app, found, "К исходной записи").text
+
+
+def check_chat_scope(app: Scenario, wire: ChatWire) -> None:
+    record(app.vault / "Микрометр.md", "КАЛИБРОВКА прибора.")
+    app.restart()
+    app.message("/ai чат вкл", 7)
+    assert "Потрачено $0,00" in app.message("/budget", 8).text
+    question = "/ask Мастерская"
+    app.message(question, 9)
+    assert len(wire.bodies) == 1
+    assert "Технология pgvector ускоряет поиск по каталогу." in {
+        s["text"] for s in wire.payload()["sources"]
+    }
+    assert "Потрачено $0,10" in app.message("/budget", 10).text
+
+    record(
+        app.vault / "Образец.md",
+        "ВИНТОРЕЗНАЯ проба. [[Проекты/Мастерская]] [[Микрометр]]",
+        "private: true\n",
+    )
+    app.restart()
+    (page,) = search(app, "/search Мастерская")
+    assert "🔒" in page.text and "Образец" in page.text, visible(page)
+    app.message("/new", 11)
+    request = incoming(text=question, date=app.sent, message_id=12)
+    app.feed(request)
+    answer = app.messages[-1]
+    more = press(app, answer, "Подробнее")
+    assert "🔒" in more.text and "КАЛИБРОВКА" in more.text, more.text
+    count = len(app.messages)
+    app.feed(request)
+    assert len(app.messages) == count
+    assert len(wire.bodies) == 2 and wire.bodies[0] == wire.bodies[1]
+    assert "Потрачено $0,20" in app.message("/budget", 13).text

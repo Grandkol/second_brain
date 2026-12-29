@@ -496,3 +496,45 @@ def test_disabled_graph_keeps_recovery_for_an_interrupted_merge(
     restored = press(app, history, "Продолжить")
     assert "Объединено" in restored.text and not b.exists()
     assert a.read_text().count("## Объединение") == 1
+
+
+def test_chat_uses_graph_passages_after_capture_headings(tmp_path: Path) -> None:
+    import asyncio
+
+    from tests.integration.article_site import process
+    from tests.integration.test_task_chat import ChatWire
+    from tests.integration.test_task_forwards import CHANNEL
+    from tests.test_capture import incoming
+
+    wire = ChatWire()
+    app = Scenario(tmp_path, provider=wire.provider())
+    post = "В каталоге появился индекс деталей."
+    app.feed(incoming(text=post, forward_origin=CHANNEL, message_id=1))
+    assert asyncio.run(process(app))
+    (forward,) = tmp_path.rglob("*.md")
+    article = "Поиск работает по размерам."
+    record(
+        tmp_path / "Обзор.md",
+        f"# Обзор\n\n## Описание\n\n{article} [[Скрыто|ЗАКРЫТЫЙ]]",
+        f"type: article\nurl: {URL}\n",
+    )
+    record(tmp_path / "Скрыто.md", "Чужая ссылка", "private: true\n")
+    record(
+        tmp_path / "Технология.md",
+        "## Мои заметки\n\n[[Обзор]]",
+        "sb_entity: sb_technologies\n",
+    )
+    record(
+        tmp_path / "Стенд.md",
+        f"Детали. [[Технология]] [[{forward.relative_to(tmp_path).with_suffix('')}]]",
+        "type: project\n",
+    )
+    app.restart()
+    app.message("/ai чат вкл", 2)
+    result = app.message("/ask Стенд", 3)
+    assert URL in [e.url for e in result.entities or []]
+    texts = {s["text"] for s in wire.payload()["sources"] if s["author"] == "источник"}
+    assert texts == {article, post}
+    assert "ЗАКРЫТЫЙ" not in str(wire.bodies) and "## Мои заметки" not in str(
+        wire.bodies
+    )
