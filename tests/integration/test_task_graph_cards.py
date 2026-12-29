@@ -348,6 +348,10 @@ def test_other_person_keeps_original_name_and_explicit_selection(
         tmp_path / "Встреча.md", "Лёша подтвердил время", "sb_people: [Лёша]\n"
     )
     before = note.read_bytes()
+    prompt = press(app, review_cards(app), "Другой человек")
+    app.message("/save_private", 95)
+    protected = answer(app, "Алексей (закрыто)", 96, question=prompt)
+    assert "🔒" in protected.text and not cards(tmp_path)
     press(app, review_cards(app), "Другой человек")
     result = answer(app, "Алексей (тренер)")
     assert "связано" in result.text
@@ -475,3 +479,25 @@ def test_restored_unlinked_card_also_requires_owner_verification(
     panel = settings(restored)
     assert "История сверена" in visible(panel)
     assert "Отменить создание" not in visible(review_cards(restored))
+
+
+def test_short_lists_never_trigger_a_card(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    enable(app)
+    props = "sb_technologies: [pgvector]\n"
+    for i, body in enumerate(
+        (
+            "pgvector, PostGIS",
+            "Redis и pgvector",
+            "pgvector, SQLite",
+            "pgvector или DuckDB",
+        )
+    ):
+        record(tmp_path / f"Список{i}.md", body, props)
+    for i, verb in enumerate(("ускоряет", "улучшает")):
+        record(tmp_path / f"Опыт{i}.md", f"pgvector {verb} поиск", props)
+    app.restart()
+    assert not cards(tmp_path)
+    record(tmp_path / "Выбор.md", "Используем pgvector", props)
+    app.restart()
+    assert len(cards(tmp_path)) == 1

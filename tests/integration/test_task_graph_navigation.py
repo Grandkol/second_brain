@@ -336,3 +336,23 @@ def test_selected_project_without_type_survives_move(tmp_path: Path) -> None:
     target = step(app, page, "Мой сад")
     assert "Теплица" in target.text
     assert "материал проекта" in step(app, target, "🔗 Связанные материалы · 1").text
+
+
+def test_unresolved_edge_rechecks_new_and_competing_paths(tmp_path: Path) -> None:
+    carrier = record(tmp_path / "Корень.md", "Рубин [[Вставка]]")
+    before = carrier.read_bytes()
+    app = Scenario(tmp_path)
+
+    def lookup() -> SendMessage:
+        return search(app, "/search Рубин")[0]
+
+    assert "Связанные материалы" not in visible(lookup())
+    record(tmp_path / "Цех/Вставка.md", "Шлифовка")
+    assert "Связанные материалы · 1" in visible(lookup())
+    app.restart()
+    rival = record(tmp_path / "Дом/Вставка.md", "Сборка")
+    assert "Связанные материалы" not in visible(lookup())
+    app.restart()
+    rival.unlink()
+    assert "Связанные материалы · 1" in visible(lookup())
+    assert carrier.read_bytes() == before

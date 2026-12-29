@@ -327,7 +327,15 @@ def results(
             cards.append(Card(graph_paths.TRUNCATED))
         if limitation:
             cards.append(Card(limitation))
-        if snapshot.incomplete:
+        if graph.enabled() and any(
+            not private or locked for group in snapshot.conflicts for _, locked in group
+        ):
+            cards.append(
+                Card(
+                    "Конфликт UUID. Сверьте пути в /review → Дубликаты. Результаты неполные."
+                )
+            )
+        elif snapshot.incomplete:
             cards.append(
                 Card("Результаты неполные. Проверьте повреждённые или спорные записи.")
             )

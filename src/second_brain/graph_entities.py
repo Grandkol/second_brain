@@ -69,10 +69,12 @@ def display(entity: Entity, doc: Document) -> str:
 def substantive(doc: Document, name: str) -> bool:
     subject = normalized(name.split(" (")[0])
     for _, line in prose_lines(knowledge.matching_text(knowledge.material_lines(doc))):
-        for phrase in re.split(r"[!?;]|\.\s", normalized(line)):
+        # Require context in the same clause as the mention. A neighbouring
+        # item in an enumeration is not a description of its role.
+        for phrase in re.split(
+            r"[!?;,:]|\.\s|\s+(?:и|или|либо|and|or)\s+", normalized(line)
+        ):
             if not matches(phrase, subject):
-                continue
-            if re.search(r"[:,].*[,]", phrase):
                 continue
             if re.search(r"\b\w{3,}\b", phrase.replace(subject, " ")):
                 return True
@@ -86,7 +88,7 @@ def candidates(snapshot: Snapshot) -> dict[Entity, list[Document]]:
         edge.target
         for source in snapshot.documents.values()
         if source.fields.get("projects") or source.fields.get("project_ids")
-        for edge in graph.evidence(source, addresses, {}, {})
+        for edge in graph.structured(source, addresses)
         if edge.kind == "project"
         and (target := snapshot.documents.get(edge.target))
         and source.private == target.private
@@ -102,7 +104,9 @@ def candidates(snapshot: Snapshot) -> dict[Entity, list[Document]]:
     return result
 
 
-def identities(snapshot: Snapshot) -> dict[tuple[UUID, str, str], Document]:
+def identities(
+    snapshot: Snapshot, *, unlinked_only: bool = False
+) -> dict[tuple[UUID, str, str], Document]:
     cards = candidates(snapshot)
     result = {}
     names = graph.addresses(snapshot)
@@ -113,7 +117,7 @@ def identities(snapshot: Snapshot) -> dict[tuple[UUID, str, str], Document]:
             doc.relations or doc.fields.get("projects") or doc.fields.get("project_ids")
         ):
             continue
-        for edge in graph.evidence(doc, names, {}, {}):
+        for edge in graph.structured(doc, names):
             target = snapshot.documents.get(edge.target)
             source = snapshot.documents.get(edge.source)
             if (
@@ -141,6 +145,8 @@ def identities(snapshot: Snapshot) -> dict[tuple[UUID, str, str], Document]:
                     card for card in choices if context & examples.get(card.id, set())
                 ]
             if len(choices) == 1 and doc.id != choices[0].id:
+                if unlinked_only and choices[0].id in assigned:
+                    continue
                 result[doc.id, entity.field, entity.name] = choices[0]
     return result
 

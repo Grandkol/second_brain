@@ -538,3 +538,18 @@ def test_chat_uses_graph_passages_after_capture_headings(tmp_path: Path) -> None
     assert "ЗАКРЫТЫЙ" not in str(wire.bodies) and "## Мои заметки" not in str(
         wire.bodies
     )
+
+
+def test_long_link_cannot_rank_or_disclose_private_target(tmp_path: Path) -> None:
+    from tests.integration.test_task_chat import ChatWire
+
+    record(tmp_path / "Private Location/КВАРЦ.md", "Недоступно", "private: true\n")
+    record(
+        tmp_path / "Открытый.md",
+        "ok " * 394 + "[[Private Location/КВАРЦ|" + "word " * 110 + "]]",
+    )
+    wire = ChatWire()
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    app.message("/ask Посоветуй Location", 2)
+    assert wire.payload()["sources"] == [] and "КВАРЦ" not in str(wire.bodies)

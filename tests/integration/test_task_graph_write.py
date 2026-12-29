@@ -396,3 +396,27 @@ def test_two_articles_need_explicit_note_carrier_and_keep_both_originals(
     host.write_text(host.read_text().replace("id:", "private: true\nid:"))
     app.restart()
     assert "Связанные материалы" not in visible(search(app, "/search берилл")[0])
+
+
+def test_new_source_cannot_authorize_old_carrier(tmp_path: Path) -> None:
+    card = record(tmp_path / "Проект.md", "План", "type: project\nsource: import\n")
+    before = card.read_bytes()
+    app = Scenario(tmp_path)
+    enable(app)
+    record(tmp_path / "Статья.md", "Работа", "type: article\nsb_projects: [Проект]\n")
+    app.restart()
+    assert card.read_bytes() == before
+    press(app, press(app, queue(app), "1 · Статья"), "Принять")
+    assert "[[Статья]]" in card.read_text()
+
+
+def test_group_approval_keeps_all_links_on_same_card(tmp_path: Path) -> None:
+    card = record(tmp_path / "Проект.md", "План", "type: project\n")
+    for title in ("А", "Б"):
+        record(
+            tmp_path / f"{title}.md", "Работа", "type: article\nsb_projects: [Проект]\n"
+        )
+    app = Scenario(tmp_path)
+    page = queue(app)
+    assert "Сохранено связей — 2" in press(app, page, "Принять группу").text
+    assert all(card.read_text().count(f"[[{name}]]") == 1 for name in ("А", "Б"))
