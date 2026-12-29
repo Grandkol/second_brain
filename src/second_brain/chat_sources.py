@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 
-from second_brain import knowledge
+from second_brain import chat_policy, knowledge
 from second_brain.ai import AI, restricted
 from second_brain.ai_provider import Object
 from second_brain.chat_history import Turn
@@ -25,7 +25,7 @@ from second_brain.series import exception_map
 from second_brain.task_versions import Connection
 
 SECRET = re.compile(
-    r"(?i)парол|секрет|токен|password|api[ _-]?key|secret|bearer |sk-[\w-]{8,}|\d{7,}:\S{12,}"
+    r"(?i)парол|секрет|токен|ключ (?:api|доступа)|api[ _-]?ключ|password|api[ _-]?key|secret|bearer |sk-[\w-]{8,}|\d{7,}:\S{12,}"
 )
 DECISION = re.compile(
     r"(?i)\b(?:решил[аи]?|выбра(?:л[аи]?|но)|остановил(?:ся|ась|ись)|подтвердил[аи]?)\b"
@@ -149,11 +149,13 @@ def week(ai: AI, db: Connection, docs: dict[UUID, Document], partial: bool) -> O
     }
 
 
-def select(ai: AI, turn: Turn) -> Object:
+def select(ai: AI, turn: Turn, *, temporary: bool = False) -> Object:
     session = ai.session
     query = turn.question
     purpose = intent(query)
     content: Object = {"intent": purpose, "refs": [], "partial": False}
+    if query.startswith(("🔒 Возможный секрет.", "Уточните категорию в /memory")):
+        return content | {"intent": "continuation", "summary": query}
     terms = [
         w
         for w in re.findall(r"[\w+-]{3,}", query.casefold())
@@ -187,16 +189,18 @@ def select(ai: AI, turn: Turn) -> Object:
             "стоит",
         }
     ][:12]
-    from second_brain import chat_archive, chat_topics, chat_web
+    from second_brain import chat_archive, chat_memory, chat_topics, chat_web
 
     with psycopg.connect(session.database) as db:
+        if not chat_policy.ready(db, ai):
+            return content | {"intent": "continuation", "summary": chat_policy.PAUSED}
         snapshot = scan(db, session)
         indexed = indexed_words(db, session)
         waiting = knowledge.waiting_sources(db, session)
         partial = snapshot.incomplete or bool(waiting)
         available = {
             k: d
-            for k, d in snapshot.documents.items()
+            for k, d in chat_policy.documents(db, ai, snapshot.documents).items()
             if not any(
                 UUID(parent) in waiting for parent in provenance(snapshot.documents, d)
             )
@@ -210,7 +214,12 @@ def select(ai: AI, turn: Turn) -> Object:
         if chat_web.direct(query) is None:
             if WEEK.search(query):
                 return content | week(ai, db, available, partial)
-            chat_topics.select(db, ai, turn, available, content)
+            if not temporary:
+                chat_topics.select(db, ai, turn, available, content)
+            if not temporary and content["intent"] in ("advice", "explanation"):
+                chat_memory.apply(
+                    db, ai, turn.conversation, turn.private, query, content
+                )
             if content["intent"] in (
                 "choice",
                 "project",
@@ -272,9 +281,13 @@ def valid(docs: dict[UUID, Document], waiting: set[UUID], content: Object) -> bo
 
 
 def current(db: Connection, ai: AI, content: Object) -> dict[UUID, Document] | None:
+    from second_brain import chat_memory
+
+    if not chat_policy.ready(db, ai) or not chat_memory.valid(db, ai, content):
+        return None
     if not content.get("refs") and not content.get("origins"):
         return {}
-    docs = scan(db, ai.session).documents
+    docs = chat_policy.documents(db, ai, scan(db, ai.session).documents)
     if not valid(docs, knowledge.waiting_sources(db, ai.session), content):
         return None
     if origins := content.get("origins"):

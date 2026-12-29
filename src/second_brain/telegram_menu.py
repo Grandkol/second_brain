@@ -24,6 +24,8 @@ async def register_commands(bot: Bot, owner_id: int) -> None:
         "/ask": "Спросить AI",
         "/chats": "Диалоги",
         "/new": "Новый диалог",
+        "/memory": "Личная память и доступ",
+        "/temporary": "Временный диалог",
         "/ai": "Управление AI",
         "/budget": "Расходы AI",
         "/review": "Предложения",

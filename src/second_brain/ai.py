@@ -804,6 +804,9 @@ class AI:
                         ]
                     ).encode()
                 ).hexdigest()
+                if kind in CHAT_KINDS:
+                    # No cache or content-derived identifier for conversations.
+                    fingerprint = ""
                 previous = db.execute(
                     """SELECT fingerprint,state,result,revision,kind,priority,access_epoch,subject FROM ai_jobs
                     WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s""",

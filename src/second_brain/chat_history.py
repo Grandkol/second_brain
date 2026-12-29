@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from second_brain import dialogues
+from second_brain import chat_memory, chat_policy, dialogues
 from second_brain.ai import AI
 from second_brain.ai_provider import Object
 from second_brain.privacy import privacy_mode
@@ -42,6 +42,7 @@ def initialize(db: Connection) -> None:
           minutes integer NOT NULL DEFAULT 0, expires timestamptz)
     """)
     dialogues.initialize(db)
+    chat_policy.initialize(db)
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,11 @@ def register(
             if target:
                 if not target[0] or not (parent := load(db, ai, target[0])):
                     return None
+                if (
+                    chat_policy.excluded(db, parent.id)
+                    or parent.content.get("intent") == "memory"
+                ):
+                    return None
                 private = (
                     private
                     or parent.private
@@ -148,6 +154,14 @@ def register(
             else:
                 private = True
         private = mode or once or private
+        from second_brain.chat_sources import SECRET
+
+        if SECRET.search(question):
+            question = "🔒 Возможный секрет. Уберите его и пришлите вопрос заново."
+        elif chat_memory.PREFERENCE.fullmatch(question) and not chat_memory.describe(
+            question
+        ):
+            question = "Уточните категорию в /memory и пришлите «Запомни» с категорией и предпочтением."
         if db.execute(
             "SELECT 1 FROM chat_receipts WHERE bot_id=%s AND owner_id=%s AND message_id=%s AND NOT response",
             (*owner, message_id),
@@ -204,6 +218,8 @@ def register(
                 "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s",
                 owner,
             )
+        if chat_policy.ready(db, ai) and (fact := chat_memory.describe(question)):
+            chat_memory.record(db, ai, identifier, private, fact)
         return load(db, ai, identifier)
 
 
@@ -222,6 +238,13 @@ def finish(ai: AI, turn: Turn, progress: int, content: Object) -> Turn | None:
         if key in turn.content:
             content[key] = turn.content[key]
     with psycopg.connect(ai.session.database) as db:
+        ai.lock(db)
+        if not chat_memory.valid(db, ai, content):
+            db.execute(
+                "UPDATE chat_turns SET status='stale' WHERE id=%s AND status='pending'",
+                (turn.id,),
+            )
+            return None
         if db.execute(
             """UPDATE chat_turns SET progress=%s, content=%s, status=%s
                WHERE bot_id=%s AND owner_id=%s AND id=%s AND status='pending'""",
@@ -242,6 +265,7 @@ def recover(ai: AI) -> None:
     """Never replay interrupted provider calls or uncertain Telegram deliveries."""
     with psycopg.connect(ai.session.database) as db:
         ai.lock(db)
+        chat_policy.recover(db, ai)
         db.execute(
             """UPDATE chat_turns SET status='interrupted' WHERE bot_id=%s AND owner_id=%s AND status='pending'""",
             ai.owner[:2],
