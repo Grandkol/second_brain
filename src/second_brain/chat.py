@@ -32,6 +32,7 @@ from second_brain import (
     chat_topics,
     chat_web,
     dialogues,
+    graph_paths,
 )
 from second_brain import chat_history as history
 from second_brain.ai import AI, dollars
@@ -287,6 +288,12 @@ def render(
                     rows.append(
                         [button(db, ai, turn, turn.progress, title, f"source:{i}")]
                     )
+            if route := ref.get("route"):
+                lines.append(Text(graph_paths.via(tuple(map(UUID, route)), docs)))
+        if not start:
+            for field in ("hypothesis", "cutoff"):
+                if content.get(field):
+                    lines.append(Text(content[field]))
         if clipped:
             rows.append([button(db, ai, turn, turn.progress, "Подробнее", "detail:0")])
         if start + count < len(events):

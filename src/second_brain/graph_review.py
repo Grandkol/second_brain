@@ -65,6 +65,8 @@ def opened(
     version: str | None = None,
     private: bool | None = None,
 ) -> View | None:
+    if not graph.enabled():
+        return None
     with psycopg.connect(session.database) as db:
         doc = scan(db, session).documents.get(key)
         if (
@@ -131,6 +133,10 @@ def listing(
         graph_write.scope(session),
     ).fetchone():
         view.text += "\nНужен разбор после прерванной записи. Сверьте строки в Obsidian. Повтор заблокирован."
+    docs = snapshot.documents
+    public = {key for key, doc in docs.items() if not doc.private}
+    for key in sorted(public & graph.restricted_blocks(docs, public))[:5]:
+        view.text += f"\nСверьте блок связей в «{title(docs[key])}». Доступ или основание изменились."
     names = graph.addresses(snapshot)
     for change in graph_write.history(db, session, snapshot):
         item = graph_block.parse(change.line)

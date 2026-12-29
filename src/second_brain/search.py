@@ -8,7 +8,7 @@ from uuid import UUID
 
 import psycopg
 
-from second_brain import graph, knowledge, mentions
+from second_brain import graph, graph_paths, knowledge, mentions
 from second_brain.notes import task_source_url
 from second_brain.preferences import read_preferences
 from second_brain.search_documents import (
@@ -128,6 +128,7 @@ class Card(NamedTuple):
     url: str = ""
     task: Location | None = None
     title: str = ""
+    route: graph_paths.Route = ()
 
 
 def supports_reminder(doc: Document) -> bool:
@@ -201,6 +202,7 @@ class State(NamedTuple):
     page: int = 0
     filters: Filters = Filters()
     previous: tuple[Location, ...] = ()
+    project: Location | None = None
 
 
 def unchanged(session: TaskSession, snapshot: Snapshot) -> bool:
@@ -211,6 +213,7 @@ def unchanged(session: TaskSession, snapshot: Snapshot) -> bool:
 class Ambiguity(NamedTuple):
     names: list[str]
     snapshot: Snapshot
+    projects: tuple[Location, ...] = ()
 
 
 def results(
@@ -218,7 +221,7 @@ def results(
     state: State,
     zone: str,
 ) -> tuple[list[Card], bool, Snapshot] | Ambiguity | None:
-    private, query, page, filters, previous = state
+    private, query, page, filters, previous, project = state
     with psycopg.connect(session.database, autocommit=True) as db:
         zone = read_preferences(db, session.bot_id, session.owner_id, zone).zone
         vector = encode_query(session, query)
@@ -252,6 +255,53 @@ def results(
         hits, limitation = matches(db, session, query, documents, vector, terms)
         start = page * PAGE_SIZE
         links = graph.relations(db, session, snapshot, private)
+        truncated = False
+        routes: dict[UUID, graph_paths.Route] = {}
+        scope = {k: d for k, d in snapshot.documents.items() if visible(d, private)}
+        projects = graph_paths.projects(query, scope) if graph.enabled() else []
+        if project:
+            projects = [d for d in projects if locate(d) == project]
+            if not projects:
+                return None
+        elif len(projects) > 1:
+            return Ambiguity(
+                [
+                    ("🔒 " if d.private else "")
+                    + display_title(d)
+                    + " · "
+                    + (d.path.parent.name or d.path.stem)
+                    for d in projects
+                ],
+                snapshot,
+                tuple(map(locate, projects)),
+            )
+        roots = projects or [
+            d
+            for d in scope.values()
+            if graph.canonical(query) == graph.canonical(d.title)
+        ]
+        if graph.enabled() and len(roots) == 1:
+            root = roots[0]
+            routes, truncated = graph_paths.walk(links, root.id)
+            if projects or root.id not in {d.id for d, _ in hits}:
+                hits = [
+                    (d, p)
+                    for d, p in hits
+                    if d.id != root.id and (not project or d.kind != "project")
+                ]
+                if root.id in documents:
+                    exact = sum(
+                        p.field in {"url", "repository"}
+                        and query.casefold() == p.text.casefold()
+                        for _, p in hits
+                    )
+                    hits.insert(exact, (root, graph_paths.preview(root)))
+            found = {doc.id for doc, _ in hits}
+            hits.extend(
+                (documents[k], graph_paths.preview(documents[k]))
+                for k in routes
+                if k in documents and k not in found
+            )
         cards = []
         for doc, passage in hits[start : start + PAGE_SIZE]:
             related = links.get(doc.id, {})
@@ -261,12 +311,20 @@ def results(
                 if snapshot.documents[k].kind == "task"
             ]
             task = locate(tasks[0]) if doc.kind in LINKS and len(tasks) == 1 else None
+            result = card(doc, passage, query, zone)
+            if route := routes.get(doc.id):
+                detail = graph_paths.via(route, snapshot.documents)
+                result = result._replace(
+                    text="\n".join(filter(None, [result.text, detail])), route=route
+                )
             cards.append(
-                card(doc, passage, query, zone)._replace(
+                result._replace(
                     linked=bool(related) and (len(related) > 1 or task is None),
                     task=task,
                 )
             )
+        if truncated:
+            cards.append(Card(graph_paths.TRUNCATED))
         if limitation:
             cards.append(Card(limitation))
         if snapshot.incomplete:
