@@ -126,7 +126,7 @@ def register(
                 reply_to = previous[0]
         if reply_to is not None:
             target = db.execute(
-                "SELECT turn_id FROM chat_receipts WHERE bot_id=%s AND owner_id=%s AND message_id=%s",
+                "SELECT turn_id FROM chat_receipts WHERE bot_id=%s AND owner_id=%s AND message_id=%s ORDER BY response DESC LIMIT 1",
                 (*owner, reply_to),
             ).fetchone()
             if target:
@@ -142,7 +142,7 @@ def register(
                 private = True
         private = mode or once or private
         if db.execute(
-            "SELECT 1 FROM chat_receipts WHERE bot_id=%s AND owner_id=%s AND message_id=%s",
+            "SELECT 1 FROM chat_receipts WHERE bot_id=%s AND owner_id=%s AND message_id=%s AND NOT response",
             (*owner, message_id),
         ).fetchone():
             return None
@@ -244,6 +244,13 @@ def recover(ai: AI) -> None:
         AND state='running' AND job IN (SELECT id FROM chat_turns WHERE status='interrupted')""",
             ai.owner,
         )
+        db.execute(
+            """UPDATE ai_jobs SET answer_hold=0,
+               state=CASE WHEN state='running' THEN 'review' ELSE state END
+               WHERE bot_id=%s AND owner_id=%s AND test=%s AND kind='web'
+               AND (state='running' OR answer_hold>0)""",
+            ai.owner,
+        )
         db.execute("DELETE FROM chat_buttons WHERE expires<=%s", (ai.clock(),))
         db.execute("DELETE FROM chat_prompts WHERE expires<=%s", (ai.clock(),))
         db.execute("DELETE FROM chat_controls WHERE expires<=%s", (ai.clock(),))
@@ -282,7 +289,7 @@ def invalidate_changed(
 
 def remember(db: Connection, ai: AI, turn: Turn, message_id: int) -> None:
     db.execute(
-        """INSERT INTO chat_receipts SELECT bot_id,owner_id,%s,id FROM chat_turns
+        """INSERT INTO chat_receipts SELECT bot_id,owner_id,%s,id,true FROM chat_turns
         WHERE id=%s AND bot_id=%s AND owner_id=%s ON CONFLICT DO NOTHING""",
         (message_id, turn.id, *ai.owner[:2]),
     )

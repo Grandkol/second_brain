@@ -297,3 +297,38 @@ def test_implicit_followup_inherits_the_one_shot_question_only(tmp_path: Path) -
     assert "Объяснение AI" in app.message("Объясни укроп", 5).text
     assert len(wire.bodies) == 1 and "мирт" not in str(wire.bodies)
     assert "поливать" not in app.message("/chats", 6).text
+
+
+def test_natural_web_request_excludes_quotes_and_stays_separate_from_lookup(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+    from decimal import Decimal
+
+    from second_brain.ai_provider import Web
+    from tests.integration.test_task_chat_web import addresses
+    from tests.test_capture import incoming
+
+    queries: list[str] = []
+
+    def search(query: str, timeout: float) -> list[dict[str, str]]:
+        queries.append(query)
+        return []
+
+    wire = ChatWire()
+    web = Web("lookup", Decimal("0.04"), search, addresses)
+    app = Scenario(tmp_path, provider=replace(wire.provider("0.04"), web=web))
+    app.message("/ai чат вкл", 1)
+    app.message("/ai интернет вкл", 2)
+    question = "Найди в интернете Redis"
+    app.feed(
+        incoming(
+            text=question,
+            message_id=3,
+            entities=[{"type": "blockquote", "offset": 0, "length": len(question)}],
+        )
+    )
+    app.message("Найди Redis", 4)
+    assert not queries
+    app.message(question, 5)
+    assert queries == ["Redis"] and not documents(tmp_path)

@@ -39,6 +39,7 @@ __all__ = [
 INTERACTIVE = ThreadPoolExecutor(max_workers=8)
 
 CHAT_KINDS = {
+    "web": ("Веб-поиск", "Web"),
     "chat": ("Чат", "Fast"),
     "comparison": ("Чат · сравнение", "Standard"),
     "analysis": ("Чат · анализ", "Advanced"),
@@ -100,13 +101,15 @@ def initialize_ai(db: Connection) -> None:
             fingerprint text NOT NULL DEFAULT '', state text NOT NULL, result jsonb, quote numeric, revision bigint,
             PRIMARY KEY(bot_id,owner_id,test,job)
         );
-        ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS chat boolean NOT NULL DEFAULT false,
+        ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS web boolean NOT NULL DEFAULT false,
+                            ADD COLUMN IF NOT EXISTS chat boolean NOT NULL DEFAULT false,
                             ADD COLUMN IF NOT EXISTS chat_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS output_limit int NOT NULL DEFAULT 1024;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS blocked text;
-        ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS subject uuid,
+        ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS answer_hold numeric NOT NULL DEFAULT 0,
+                            ADD COLUMN IF NOT EXISTS subject uuid,
                             ADD COLUMN IF NOT EXISTS source_version text,
                             ADD COLUMN IF NOT EXISTS dictionary uuid;
         CREATE TABLE IF NOT EXISTS ai_attempts (
@@ -160,6 +163,7 @@ class Account(NamedTuple):
     knowledge_limit: Decimal
     chat: bool
     chat_epoch: int
+    web: bool
 
 
 @dataclass(frozen=True)
@@ -173,6 +177,7 @@ class Request:
     deadline: float
     validate: Callable[[Object], bool] | None
     max_output: int
+    answer: tuple[UUID, Decimal] | None
 
 
 class Result(NamedTuple):
@@ -231,17 +236,19 @@ class AI:
         )
 
     def lock(self, db: Connection) -> Account:
-        catalog = sha256(
-            repr(self.provider.models if self.provider else ()).encode()
+        web = self.provider.web if self.provider else None
+        catalog = self.provider.models if self.provider else ()
+        catalog_hash = sha256(
+            repr((catalog, web.name, web.price) if web else catalog).encode()
         ).hexdigest()
         db.execute(
             """INSERT INTO ai_accounts(bot_id,owner_id,test,catalog) VALUES(%s,%s,%s,%s)
                ON CONFLICT(bot_id,owner_id,test) DO UPDATE SET catalog=EXCLUDED.catalog,
                revision=ai_accounts.revision+1 WHERE ai_accounts.catalog<>EXCLUDED.catalog""",
-            (*self.owner, catalog),
+            (*self.owner, catalog_hash),
         )
         row = db.execute(
-            "SELECT monthly,paused,enabled,selected,revision,threshold,failure,access_epoch,classify,knowledge_limit,chat,chat_epoch FROM ai_accounts WHERE bot_id=%s AND owner_id=%s AND test=%s FOR UPDATE",
+            "SELECT monthly,paused,enabled,selected,revision,threshold,failure,access_epoch,classify,knowledge_limit,chat,chat_epoch,web FROM ai_accounts WHERE bot_id=%s AND owner_id=%s AND test=%s FOR UPDATE",
             self.owner,
         ).fetchone()
         assert row
@@ -304,6 +311,9 @@ class AI:
             return None
         if kind in CHAT_KINDS and not state.chat:
             return None
+        if kind == "web":
+            web = self.provider.web
+            return Model(web.name, "Web", web.price) if state.web and web else None
         name = state.selected.get(kind)
         return next(
             (
@@ -396,7 +406,7 @@ class AI:
         self, db: Connection, day: date, *, knowledge: bool = False
     ) -> tuple[Decimal, Decimal]:
         row = db.execute(
-            """SELECT coalesce(sum(actual),0),coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0)
+            """SELECT coalesce(sum(actual),0),coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0) + coalesce(sum(answer_hold),0)
             FROM ai_attempts JOIN ai_jobs USING(bot_id,owner_id,test,job)
             WHERE bot_id=%s AND owner_id=%s AND test=%s AND date_trunc('month',day)=%s
             AND (NOT %s OR kind='knowledge')""",
@@ -499,10 +509,12 @@ class AI:
             ).fetchall()
             conversations = db.execute(
                 """SELECT conversation,coalesce(sum(actual),0),
-                          coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0)
-                   FROM ai_attempts JOIN chat_turns ON (ai_attempts.bot_id,ai_attempts.owner_id,job)=
+                          coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0) + coalesce(sum(answer_hold),0)
+                   FROM ai_attempts JOIN ai_jobs USING(bot_id,owner_id,test,job)
+                   JOIN chat_turns ON (ai_attempts.bot_id,ai_attempts.owner_id,
+                       CASE WHEN kind='web' THEN subject ELSE job END)=
                        (chat_turns.bot_id,chat_turns.owner_id,id)
-                   WHERE ai_attempts.bot_id=%s AND ai_attempts.owner_id=%s AND test=%s
+                   WHERE ai_attempts.bot_id=%s AND ai_attempts.owner_id=%s AND ai_attempts.test=%s
                      AND date_trunc('month',day)=%s GROUP BY conversation ORDER BY conversation""",
                 (*self.owner, period),
             ).fetchall()
@@ -676,6 +688,7 @@ class AI:
         interactive: bool = False,
         validate: Callable[[Object], bool] | None = None,
         max_output: int = 1024,
+        answer: tuple[UUID, Decimal] | None = None,
     ) -> Result:
         if self.retired(kind):
             return Result("disabled")
@@ -705,6 +718,7 @@ class AI:
             deadline,
             validate,
             max_output,
+            answer,
         )
         if not interactive:
             return self._run(request)
@@ -727,6 +741,13 @@ class AI:
             return not (mode and mode[0]) and allowed(db) is True
         except Exception:  # noqa: BLE001 - never disclose provider or source data
             return False
+
+    def release_answer(self, db: Connection, turn: UUID) -> None:
+        db.execute(
+            """UPDATE ai_jobs SET answer_hold=0 WHERE bot_id=%s AND owner_id=%s AND test=%s
+               AND kind='web' AND subject=%s AND answer_hold>0""",
+            (*self.owner, turn),
+        )
 
     def _run(self, request: Request) -> Result:
         if not self.provider:
@@ -811,6 +832,9 @@ class AI:
                         upgraded = True
                     elif previous[1] != "waiting" and not retried and not upgraded:
                         return Result(previous[1], previous[2])
+                # Exchange the search hold for the real generation attempt under one lock.
+                if kind in CHAT_KINDS and kind != "web":
+                    self.release_answer(db, request.identifier)
                 day = self.today(db)
                 used = sum(self.totals(db, day), Decimal(0))
                 if kind == "knowledge":
@@ -854,7 +878,8 @@ class AI:
                     and used * 10 >= state.monthly * 9
                 ):
                     return Result("paused")
-                if upper and used + upper > state.monthly:
+                total = upper + (request.answer[1] if request.answer else Decimal(0))
+                if total and used + total > state.monthly:
                     return Result("budget")
                 if self._remaining(request.deadline) <= 0:
                     return Result("late")
@@ -871,7 +896,13 @@ class AI:
                         state.access_epoch,
                     ),
                 )
-                self._record_level(db, day, used + upper, state.monthly)
+                if request.answer:
+                    db.execute(
+                        """UPDATE ai_jobs SET subject=%s,answer_hold=%s
+                        WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s""",
+                        (*request.answer, *key),
+                    )
+                self._record_level(db, day, used + total, state.monthly)
                 db.execute(
                     "INSERT INTO ai_attempts VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NULL)",
                     (*key, attempt, day, model.name, upper),
@@ -882,6 +913,9 @@ class AI:
             timeout = self._remaining(request.deadline)
             if not permitted or timeout <= 0:
                 reply = Reply("denied" if not permitted else "late", Decimal(0))
+            elif kind == "web":
+                assert self.provider.web
+                reply = self.provider.web.request(request.data, timeout)
             else:
                 reply = self.provider.request(
                     model,

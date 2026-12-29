@@ -74,6 +74,19 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
         return AIPage(report, warning=warning)
     with psycopg.connect(ai.session.database) as db:
         state = ai.lock(db)
+        if internet := re.fullmatch(r"/ai интернет (вкл|выкл)", command):
+            db.execute(
+                """UPDATE ai_accounts SET last_command=%s,web=%s,revision=revision+1
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND last_command<%s""",
+                (message, internet[1] == "вкл", *ai.owner, message),
+            )
+            state = ai.lock(db)
+            action = "web"
+        if action == "web":
+            button("AI", "home")
+            return page(
+                f"Веб-поиск {'включён' if state.web else 'выключен'}. Каждая проверка требует прямой просьбы и разрешения чата. Поиску передаётся только публичная фраза.\nВключить · /ai интернет вкл\nВыключить · /ai интернет выкл"
+            )
         if toggle := re.fullmatch(r"/ai чат (вкл|выкл)", command):
             db.execute(
                 """UPDATE ai_accounts SET last_command=%s,chat=%s,chat_epoch=chat_epoch+1,revision=revision+1
@@ -320,6 +333,7 @@ def ai_menu(ai: AI, command: str, message: int) -> AIPage:
                 ]
             )
         button("Чат", "chat")
+        button("Интернет", "web")
         button("Организация знаний", "knowledge")
         button("Модели", "models")
         button("Расходы", "budget")

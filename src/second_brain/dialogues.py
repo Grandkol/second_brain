@@ -33,7 +33,8 @@ def initialize(db: Connection) -> None:
         CREATE TABLE IF NOT EXISTS chat_receipts(
           bot_id bigint,owner_id bigint,message_id bigint,
           turn_id uuid REFERENCES chat_turns(id) ON DELETE SET NULL,
-          PRIMARY KEY(bot_id,owner_id,message_id));
+          response boolean NOT NULL DEFAULT false,
+          PRIMARY KEY(bot_id,owner_id,message_id,response));
     """)
 
 
@@ -192,6 +193,11 @@ def remove(db: Connection, identifier: UUID) -> None:
     db.execute(
         """UPDATE ai_jobs SET result=NULL,fingerprint='' WHERE job IN
         (SELECT id FROM chat_turns WHERE conversation=%s)""",
+        (identifier,),
+    )
+    db.execute(
+        """UPDATE ai_jobs SET subject=NULL,fingerprint='',result=NULL,answer_hold=0
+        WHERE kind='web' AND subject IN (SELECT id FROM chat_turns WHERE conversation=%s)""",
         (identifier,),
     )
     # Pending speech may still turn out to be a task. Keep only a retired

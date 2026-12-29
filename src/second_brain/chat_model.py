@@ -6,12 +6,14 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from hashlib import sha256
+from uuid import UUID, uuid5
+from zoneinfo import ZoneInfo
 
 import psycopg
 
 from second_brain import chat_history as history
-from second_brain import chat_sources
-from second_brain.ai import AI, CHAT_KINDS, STATES, dollars
+from second_brain import chat_sources, chat_web
+from second_brain.ai import AI, CHAT_KINDS, STATES, dollars, restricted
 from second_brain.ai_provider import Object, request_body
 from second_brain.chat_history import Turn
 from second_brain.task_versions import Connection
@@ -32,11 +34,36 @@ def model_kind(question: str) -> tuple[str, str]:
     return "chat", question
 
 
+def cost(ai: AI, label: str, *jobs: UUID) -> str:
+    paid = reserved = Decimal(0)
+    for job in jobs:
+        amount, held = ai.cost(job)
+        paid += amount
+        reserved += held
+    text = f"{label} · {dollars(paid, exact=True)}"
+    if reserved:
+        text += " · Резерв " + dollars(reserved, exact=True)
+    return text
+
+
 def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> Object:
     if turn.private or chat_sources.SECRET.search(turn.question):
         return content | {"notice": "🔒 Только локально."}
+    query = chat_web.direct(turn.question)
     with psycopg.connect(ai.session.database) as db:
         state = ai.lock(db)
+        if query is not None:
+            if not state.web or not ai.provider or not ai.provider.web:
+                return content | {
+                    "notice": "Веб-поиск отключён. Проверка не состоялась."
+                }
+            if not chat_web.public(query):
+                draft = chat_web.draft(query)
+                return content | {
+                    "draft": draft,
+                    "notice": "Проверьте публичную фразу. Для правки отправьте команду с нужным текстом\n/ask Поищи в интернете "
+                    + (draft or "…"),
+                }
         if not state.chat or not ai.connected(state):
             return content | {"notice": "Внешний чат отключён."}
         if (
@@ -51,8 +78,12 @@ def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> 
             return content | {
                 "notice": "Источники изменились. Обновите ответ через /ask."
             }
-        payload = chat_sources.payload(turn, content, docs)
-        if not payload["sources"] and content["intent"] == "facts":
+        payload: Object = (
+            chat_sources.payload(turn, content, docs)
+            if query is None
+            else {"question": query, "sources": [], "intent": "explanation"}
+        )
+        if query is None and not payload["sources"] and content["intent"] == "facts":
             return content
         kind = turn.content["kind"]
         model = ai.model(state, kind)
@@ -61,7 +92,8 @@ def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> 
             available = [
                 level
                 for key, (_, level) in CHAT_KINDS.items()
-                if (other := ai.model(state, key))
+                if key != "web"
+                and (other := ai.model(state, key))
                 and other.price(other.max_input, LIMIT) is not None
             ]
             hint = (
@@ -70,10 +102,13 @@ def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> 
                 else ""
             )
             return content | {"notice": STATES["unavailable"] + "." + hint}
+        instructions = (
+            chat_sources.INSTRUCTIONS if query is None else chat_web.INSTRUCTIONS
+        )
         body = request_body(
             model.name,
             json.dumps(payload, ensure_ascii=False),
-            chat_sources.INSTRUCTIONS,
+            instructions,
             LIMIT,
         )
         encoded = json.dumps(body).encode()
@@ -84,10 +119,24 @@ def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> 
             }
         day = ai.today(db)
         remaining = state.monthly - sum(ai.totals(db, day), Decimal(0))
-        if price > remaining:
+        total = price
+        if query is not None:
+            web = ai.model(state, "web")
+            fee = web.price(0, 0) if web else None
+            if fee is None:
+                return content | {
+                    "notice": "Нет тарифа веб-поиска. Проверка не состоялась."
+                }
+            total += fee
+        if total > remaining:
             return content | {"notice": STATES["budget"]}
-        if price > Decimal("0.10"):
-            quote = [str(price), day.strftime("%Y-%m"), sha256(encoded).hexdigest()]
+        if total > Decimal("0.10"):
+            quote = [
+                str(total),
+                str(price),
+                day.strftime("%Y-%m"),
+                sha256(encoded).hexdigest(),
+            ]
             if not approved or turn.content.get("approval") != quote:
                 return (
                     content
@@ -98,29 +147,84 @@ def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> 
     def allowed(db: Connection) -> bool:
         return (
             ai.lock(db) == state
+            and ai.today(db).replace(day=1) == day.replace(day=1)
             and history.load(db, ai, turn.id) == turn
             and chat_sources.current(db, ai, content) is not None
         )
 
     start = ai.clock() if approved else turn.created
-    result = replace(ai, expires=start + timedelta(seconds=30)).ask(
-        turn.id,
-        kind,
-        payload,
-        chat_sources.INSTRUCTIONS,
-        allowed,
-        interactive=True,
-        max_output=LIMIT,
+    bounded = replace(ai, expires=start + timedelta(seconds=30))
+    search_id = uuid5(turn.id, "web")
+    try:
+        if query is not None:
+            search = bounded.ask(
+                search_id,
+                "web",
+                {"query": query},
+                "",
+                allowed,
+                interactive=True,
+                answer=(turn.id, price),
+            )
+            if (
+                search.status != "ready"
+                or not search.value
+                or not search.value["pages"]
+            ):
+                return content | {
+                    "cost": cost(ai, "Веб-поиск", search_id),
+                    "notice": "Проверка в интернете не состоялась. "
+                    + STATES[search.status]
+                    if search.status != "ready"
+                    else "В интернете нет результатов.",
+                }
+            pages = search.value["pages"]
+            content["pages"] = [{"url": p["url"], "date": p["date"]} for p in pages]
+            content["checked_at"] = (
+                ai.clock().astimezone(ZoneInfo(ai.zone)).isoformat(timespec="minutes")
+            )
+            payload["sources"] = [
+                {
+                    "id": f"W{i}",
+                    "text": page["text"],
+                    "author": "интернет",
+                    "date": page["date"],
+                }
+                for i, page in enumerate(pages, 1)
+                if page["text"]
+                and not restricted(page["text"])
+                and not chat_sources.SECRET.search(page["text"])
+            ]
+            body["input"][1]["content"] = json.dumps(payload, ensure_ascii=False)
+            if not payload["sources"] or len(json.dumps(body).encode()) + 256 > (
+                model.max_input or 16384
+            ):
+                return content | {
+                    "cost": cost(ai, "Веб-поиск", search_id),
+                    "notice": "Найдены только ссылки. Нет подходящих фрагментов для ответа.",
+                }
+        result = bounded.ask(
+            turn.id,
+            kind,
+            payload,
+            instructions,
+            allowed,
+            interactive=True,
+            max_output=LIMIT,
+        )
+    finally:
+        if query is not None:
+            with psycopg.connect(ai.session.database) as db:
+                ai.lock(db)
+                ai.release_answer(db, turn.id)
+    content["cost"] = (
+        cost(ai, f"Веб-поиск + {model.level}", search_id, turn.id)
+        if query is not None
+        else cost(ai, model.level, turn.id)
     )
-    paid, reserved = ai.cost(turn.id)
-    cost = f"{model.level} · {dollars(paid, exact=True)}"
-    if reserved:
-        cost += " · Резерв " + dollars(reserved, exact=True)
     if result.status != "ready" or result.value is None:
-        return content | {"notice": STATES[result.status], "cost": cost}
-    checked = chat_sources.checked(result.value, payload)
-    return (
-        content
-        | checked
-        | {"epoch": [state.access_epoch, state.chat_epoch], "cost": cost}
-    )
+        content.pop("pages", None)
+        return content | {"notice": STATES[result.status]}
+    check = chat_web.checked if query is not None else chat_sources.checked
+    checked = check(result.value, payload)
+    return content | checked | {"epoch": [state.access_epoch, state.chat_epoch]}

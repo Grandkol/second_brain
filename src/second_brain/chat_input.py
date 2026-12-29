@@ -10,7 +10,7 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from second_brain import chat
+from second_brain import chat, chat_web
 from second_brain.ai import AI
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
@@ -52,9 +52,12 @@ async def route(
     text = text.strip()
     if mixed_parts(text):
         return False
-    if lookup := re.fullmatch(
-        r"(?is)(?:найди|поищи|ищи)\s+(?:(?:ссылку|заметку|статью)\s+(?:на |про |о )?)?(.+)",
-        text,
+    web = chat_web.direct(text) is not None
+    if not web and (
+        lookup := re.fullmatch(
+            r"(?is)(?:найди|поищи|ищи)\s+(?:(?:ссылку|заметку|статью)\s+(?:на |про |о )?)?(.+)",
+            text,
+        )
     ):
         if voice and not await asyncio.to_thread(end_voice, ai, message_id, False):
             return True
@@ -63,7 +66,7 @@ async def route(
     if (
         voice
         and re.search(r"(?i)неразборчиво|не слышно|\[\?\]|…|\.\.\.", text)
-        and (QUESTION.match(text) or text.endswith("?"))
+        and (web or QUESTION.match(text) or text.endswith("?"))
     ):
         progress = await asyncio.to_thread(end_voice, ai, message_id, True)
         if progress:
@@ -79,7 +82,7 @@ async def route(
         and local_intent(text) != "task"
         and not re.match(r"(?i)(?:заметка|идея|мысль|напомни)\b", text)
     )
-    if QUESTION.match(text) or followup or target == "prompt":
+    if web or QUESTION.match(text) or followup or target == "prompt":
         await chat.ask(
             bot,
             ai,
