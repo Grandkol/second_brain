@@ -80,7 +80,9 @@ def save_document(
             },
             text,
         )
-    elif properties and "original_message" in properties:
+    elif properties and (
+        "original_message" in properties or properties.get("source") == "chat"
+    ):
         content = task_markdown(
             {
                 "id": str(note_id),

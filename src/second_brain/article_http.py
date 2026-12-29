@@ -32,7 +32,12 @@ class Resource(NamedTuple):
 def public_socket(info: aiohttp.AddrInfoType) -> socket.socket:
     # Validate exactly the numeric address handed to connect(), including literals.
     family, kind, protocol, _, address = info
-    ip = ip_address(address[0])
+    check_address(address[0])
+    return socket.socket(family, kind, protocol)
+
+
+def check_address(host: str) -> None:
+    ip = ip_address(host)
     if (
         not ip.is_global
         or ip.is_multicast
@@ -48,7 +53,6 @@ def public_socket(info: aiohttp.AddrInfoType) -> socket.socket:
         )
     ):
         raise Unavailable(BLOCKED)
-    return socket.socket(family, kind, protocol)
 
 
 def check_url(url: str) -> None:

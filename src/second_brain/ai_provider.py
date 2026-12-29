@@ -4,11 +4,16 @@ import json
 import math
 import os
 import re
+import socket
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 from http.client import HTTPSConnection
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
+
+from second_brain.article_http import Unavailable, check_address, check_url
 
 type Object = dict[str, Any]
 type Transport = Callable[[str, dict[str, str], Object, float], tuple[int, Object]]
@@ -57,6 +62,12 @@ class Model:
     cached_rate: Decimal | None = None
     knowledge_overhead: int | None = None
 
+    def chat_input_bound(self, body: Object) -> int | None:
+        """Allow one token per serialized byte plus the chat framing allowance."""
+        inputs = len(json.dumps(body).encode()) + 256
+        # Fixed-price test models may omit a context limit.
+        return inputs if inputs <= (self.max_input or 16384) else None
+
     def knowledge_capacity(self, *, test: bool) -> int:
         """Worst case: one token per wire byte plus provider-side framing."""
         extra = self.knowledge_overhead
@@ -103,12 +114,77 @@ class Reply(NamedTuple):
     value: Object | None = None
 
 
+def resolve(host: str) -> list[str]:
+    return [str(entry[4][0]) for entry in socket.getaddrinfo(host, None)]
+
+
+@dataclass(frozen=True)
+class Web:
+    """Fixed-price search service. Only a public phrase crosses this boundary."""
+
+    name: str
+    price: Decimal | None
+    transport: Callable[[str, float], list[dict[str, str]]]
+    addresses: Callable[[str], list[str]] = resolve
+
+    def sources(self, pages: list[dict[str, str]]) -> list[Object]:
+        results: list[Object] = []
+        for page in pages[:5]:
+            if not isinstance(page, dict):
+                continue
+            url = page.get("url")
+            if (
+                not isinstance(url, str)
+                or not storable(url)
+                or not re.fullmatch(r"[^\s?#\x00-\x1f]{1,512}", url)
+                or any(result["url"] == url for result in results)
+            ):
+                continue
+            try:
+                check_url(url)
+                addresses = self.addresses(urlsplit(url).hostname or "")
+                if not addresses:
+                    continue
+                for address in addresses:
+                    check_address(address)
+            except (OSError, ValueError, Unavailable):
+                continue
+            snippet = page.get("snippet", "")
+            published = page.get("published", "")
+            try:
+                published = date.fromisoformat(published).isoformat()
+            except (ValueError, TypeError):
+                published = ""
+            results.append(
+                {
+                    "url": url,
+                    "date": published,
+                    "text": snippet[:300]
+                    if isinstance(snippet, str) and storable(snippet)
+                    else "",
+                }
+            )
+            if len(results) >= 3:
+                break
+        return results
+
+    def request(self, data: str, timeout: float) -> Reply:
+        try:
+            pages = self.transport(json.loads(data)["query"], timeout)
+        except Exception:  # noqa: BLE001 - never log provider exceptions or repeat uncertain calls
+            return Reply("review")
+        if not isinstance(pages, list):
+            return Reply("invalid", self.price)
+        return Reply("ready", self.price, {"pages": self.sources(pages)})
+
+
 @dataclass(frozen=True)
 class Provider:
     models: tuple[Model, ...]
     transport: Transport = post
     key: str = field(default="", repr=False)
     activated: bool = False
+    web: Web | None = None
 
     @property
     def test(self) -> bool:
@@ -171,6 +247,45 @@ class Provider:
         return Reply("invalid", cost)
 
 
+def configured_web() -> Web | None:
+    """Optional operator-selected HTTPS endpoint with a fixed price per request."""
+    host = os.getenv("SECOND_BRAIN_WEB_HOST", "").strip()
+    key = os.getenv("SECOND_BRAIN_WEB_KEY", "").strip()
+    price = os.getenv("SECOND_BRAIN_WEB_PRICE", "")
+    if (
+        os.getenv("SECOND_BRAIN_WEB") != "enabled"
+        or not re.fullmatch(r"[a-zA-Z0-9.-]{1,60}\.[a-zA-Z]{2,20}", host)
+        or not key
+    ):
+        return None
+
+    def search(query: str, timeout: float) -> list[dict[str, str]]:
+        connection = HTTPSConnection(host, timeout=timeout)
+        try:
+            headers = {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            }
+            connection.request(
+                "POST", "/v1/search", json.dumps({"query": query}), headers
+            )
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError
+            body = response.read(65_537)
+            if len(body) > 65_536:
+                raise ValueError
+            pages: list[dict[str, str]] = json.loads(body)["pages"]
+            return pages
+        finally:
+            connection.close()
+
+    fee = (
+        Decimal(price) if re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,15})?", price) else None
+    )
+    return Web(host, fee, search)
+
+
 def configured_provider() -> Provider | None:
     """Live access requires separate opt-in and an explicit price for every component."""
     if os.getenv("SECOND_BRAIN_AI") != "enabled":
@@ -208,6 +323,6 @@ def configured_provider() -> Provider | None:
             models.append(model)
         if not 1 <= len(models) <= 30 or len({m.name for m in models}) != len(models):
             return None
-        return Provider(tuple(models), key=key, activated=True)
+        return Provider(tuple(models), key=key, activated=True, web=configured_web())
     except (ValueError, TypeError, KeyError, RecursionError):
         return None

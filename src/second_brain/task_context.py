@@ -597,12 +597,44 @@ def context_request(
             if any(not writable(session, files[key]) for key in edits):
                 return Reply("Проверьте права и версии файлов. Изменения не внесены.")
             tokens = journal_edits(session, files, edits, now)
+            report = []
+            failed = False
+            remaining = []
             for task_id, updated in edits.items():
                 task = files[task_id]
-                replace_document(vault, task.path, task.raw, updated.raw)
-                if read_task(vault, task.path).raw != updated.raw:
-                    raise OSError("Concurrent task edit")
-                finish_action(db, *owner, tokens[task_id], updated, now)
+                try:
+                    replace_document(vault, task.path, task.raw, updated.raw)
+                    if read_task(vault, task.path).raw != updated.raw:
+                        raise OSError("Concurrent task edit")
+                except (OSError, ValueError, YAMLError):
+                    failed = True
+                    # An interrupted rename may already have published the new
+                    # version. Only offer a retry for an intact original.
+                    try:
+                        intact = read_task(vault, task.path).raw == task.raw
+                    except (OSError, ValueError, YAMLError):
+                        intact = False
+                    if intact:
+                        remaining.append(str(task_id))
+                    status = "без изменений" if intact else "сверьте версию"
+                else:
+                    finish_action(db, *owner, tokens[task_id], updated, now)
+                    status = "сохранено"
+                report.append(f"{task.text[:150]} · {status}")
+            if failed:
+                retry = uuid4()
+                remaining_targets = [row for row in targets if row["id"] in remaining]
+                db.execute(
+                    """UPDATE task_requests SET targets=%s,token=%s,choices=ARRAY['retry','cancel']
+                    WHERE bot_id=%s AND owner_id=%s AND message_id=%s""",
+                    (Jsonb(remaining_targets), retry, *owner, message_id),
+                )
+                return Reply(
+                    "Изменения внесены частично.\n" + "\n".join(report),
+                    buttons(retry, [("retry", "Повторить оставшиеся")])
+                    if remaining_targets
+                    else None,
+                )
             return Reply(
                 "Изменения сохранены.",
                 events=tuple(t.id for t in edits.values() if t.schedule.event_end),

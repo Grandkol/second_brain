@@ -87,8 +87,9 @@ class Capture(NamedTuple):
 
 def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
-        from second_brain import knowledge
+        from second_brain import chat_bulk, chat_history, knowledge
 
+        chat_history.lock_startup(db)
         knowledge.initialize(db)
         initialize_queue(db)
         initialize_actions(db)
@@ -96,6 +97,8 @@ def initialize(database: str) -> None:
         initialize_preferences(db)
         initialize_privacy(db)
         initialize_search(db)
+        chat_history.initialize(db)
+        chat_bulk.initialize(db)
         initialize_ai(db)
         from second_brain.summaries import initialize_summaries
 
@@ -231,6 +234,12 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS prompt uuid,
             ADD COLUMN IF NOT EXISTS known_part text,
             ADD COLUMN IF NOT EXISTS analyzing boolean NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS chat_choice uuid,
+            ADD COLUMN IF NOT EXISTS chat_dialogue uuid,
+            ADD COLUMN IF NOT EXISTS chat_private boolean,
+            ADD COLUMN IF NOT EXISTS chat_derived boolean NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS chat_plan jsonb,
+            ADD COLUMN IF NOT EXISTS chat_recovered boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS progress_id bigint,
             ADD COLUMN IF NOT EXISTS registered_at timestamptz,
             ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}',
@@ -261,7 +270,7 @@ def unanswered(database: str, bot_id: int, owner_id: int) -> list[int]:
             """
             SELECT message_id FROM telegram_captures
             WHERE bot_id = %s AND chat_id = %s AND NOT answered
-              AND article_plan IS NULL
+              AND article_plan IS NULL AND chat_choice IS NULL
               AND NOT EXISTS (SELECT FROM article_jobs WHERE article_jobs.note_id=telegram_captures.note_id)
               AND (voice_retry IS NULL OR (batch IS NOT NULL AND plan IS NOT NULL))
               AND (voice_file IS NULL OR pending_text IS DISTINCT FROM '')
@@ -441,6 +450,8 @@ def register_capture(
     key: MessageKey,
     payload: Capture | None,
     now: datetime | None = None,
+    *,
+    pending_speech: bool = False,
 ) -> bool:
     """Return whether the original message was already registered."""
     from second_brain.reading_links import reading_comment
@@ -477,7 +488,7 @@ def register_capture(
                 ),
             )
             resume = inserted.rowcount == 0
-            if once and not resume:
+            if once and not resume and not pending_speech:
                 db.execute(
                     "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s",
                     (key.bot_id, key.chat_id),
@@ -498,6 +509,25 @@ def choose_schedule(
     if not properties and (correction or (proposal and proposal.when)):
         raise Clarify()
     return properties
+
+
+def related_reminder(text: str, topic: str) -> bool:
+    if re.search(r"(?i)продолжить (?:этот )?(?:разговор|диалог|обсуждение)", text):
+        return True
+    if re.search(r"(?i)\bпроверить\b", text) and re.search(r"(?i)\bплан\b", topic):
+        return True
+    words = set(re.findall(r"\w{3,}", text.casefold())) - {
+        "завтра",
+        "сегодня",
+        "проверить",
+        "напомни",
+        "купить",
+        "через",
+        "часа",
+        "час",
+        "для",
+    }
+    return bool(words.intersection(re.findall(r"\w{3,}", topic.casefold())))
 
 
 def capture_message(
@@ -1210,6 +1240,46 @@ def capture_message(
                 """UPDATE telegram_captures SET plan=%s,category_plan=NULL,reminder_prompt=NULL,chosen_at=%s WHERE note_id=%s""",
                 (Jsonb(properties), now, document_id),
             )
+        if (
+            kind == "task"
+            and "chat_turn_ids" not in properties
+            and (
+                reply_to or re.search(r"(?i)\b(?:напомни(?:те)?|напоминай)\b", pending)
+            )
+        ):
+            if reply_to:
+                origin = db.execute(
+                    """SELECT turn_id FROM chat_receipts WHERE bot_id=%s AND owner_id=%s AND message_id=%s AND turn_id IS NOT NULL ORDER BY response DESC LIMIT 1""",
+                    (key.bot_id, key.chat_id, reply_to),
+                ).fetchone()
+            else:
+                origin = db.execute(
+                    """SELECT t.id,concat_ws(' ',t.question,t.content->>'answer',t.content->>'summary'),f.anchor IS NOT NULL
+                    FROM chat_turns t JOIN chat_dialogues d ON t.conversation=d.id
+                    LEFT JOIN chat_focus f ON f.conversation=d.id AND f.minutes=0
+                    WHERE d.bot_id=%s AND d.owner_id=%s AND d.active AND d.private=%s
+                    AND t.message_id<%s AND t.status='done' AND NOT t.excluded AND t.created>%s
+                    AND t.content->>'intent'<>'memory' ORDER BY t.message_id DESC LIMIT 1""",
+                    (
+                        key.bot_id,
+                        key.chat_id,
+                        private,
+                        key.message_id,
+                        now - timedelta(hours=2),
+                    ),
+                ).fetchone()
+                if (
+                    origin
+                    and not origin[2]
+                    and not related_reminder(pending, origin[1])
+                ):
+                    origin = None
+            if origin:
+                properties["chat_turn_ids"] = [str(origin[0])]
+                db.execute(
+                    "UPDATE telegram_captures SET reply_to=NULL,chat_derived=true,plan=%s WHERE note_id=%s",
+                    (Jsonb(properties), document_id),
+                )
         if private:
             properties["private"] = True
         audio = original(

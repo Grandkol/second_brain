@@ -92,6 +92,25 @@ def open_folder(vault: Path, folder: Path) -> bool:
     return True
 
 
+def saved_copies(
+    db: psycopg.Connection[tuple[object, ...]], owner: tuple[int, int]
+) -> set[UUID]:
+    return {
+        item
+        for (item,) in db.execute(
+            """SELECT item FROM capture_creations JOIN telegram_captures ON operation=note_id
+        WHERE bot_id=%s AND chat_id=%s AND chat_derived""",
+            owner,
+        )
+        if isinstance(item, UUID)
+    }
+
+
+def chat_copy(fields: dict[str, object]) -> bool:
+    # Derived text remains local, even when its conversation has disappeared.
+    return fields.get("source") == "chat" or "chat_turn_ids" in fields
+
+
 def open_sources(
     vault: Path,
     sources: set[UUID],
@@ -119,14 +138,18 @@ def open_sources(
                 return False
             documents[identifier] = path, fields, sha256(raw).hexdigest()
 
+    derived = saved_copies(db, owner)
     for source in sources:
         seen: set[UUID] = set()
         while source not in seen:
             seen.add(source)
             path, fields, version = documents[source]
             current = head(db, (*owner, source))
-            if fields.get("type") == "digest" or (
-                current and (current.conflict or current.version != version)
+            if (
+                source in derived
+                or chat_copy(fields)
+                or fields.get("type") == "digest"
+                or (current and (current.conflict or current.version != version))
             ):
                 return False
             if not isinstance(fields.get("private", False), bool):

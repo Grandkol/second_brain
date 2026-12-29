@@ -95,7 +95,9 @@ def register(
     database: str, vault: Path, key: MessageKey, payload: Capture, file_id: str
 ) -> bool:
     with psycopg.connect(database) as db:
-        if register_capture(db, key, payload):
+        if register_capture(
+            db, key, payload, pending_speech=payload.classify and not payload.reply_to
+        ):
             return bool(
                 db.execute(
                     """SELECT 1 FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND message_id=%s
@@ -120,7 +122,9 @@ def register(
         except WriteFailure:
             private = True
         stored = db.execute(
-            """UPDATE telegram_captures SET voice_file=%s,private=private OR %s
+            """UPDATE telegram_captures c SET voice_file=%s,chat_private=private,private=private OR %s,
+            chat_dialogue=(SELECT id FROM chat_dialogues d WHERE d.bot_id=c.bot_id
+                AND d.owner_id=c.chat_id AND d.active AND d.private=c.private)
         WHERE bot_id=%s AND chat_id=%s AND message_id=%s RETURNING private""",
             (file_id, private, *key),
         ).fetchone()

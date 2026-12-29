@@ -31,6 +31,12 @@ from aiogram.types import (
 )
 
 from second_brain import (
+    chat,
+    chat_archive,
+    chat_bulk,
+    chat_history,
+    chat_input,
+    chat_temporary,
     knowledge,
     knowledge_ai,
     knowledge_chat,
@@ -92,6 +98,7 @@ from second_brain.privacy import privacy_command
 from second_brain.recognition import Fast
 from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
+from second_brain.search import State
 from second_brain.search_chat import SearchChat
 from second_brain.search_index import refresh as refresh_search
 from second_brain.series import series_hint
@@ -195,7 +202,8 @@ def create_dispatcher(
     if speech:
         speech.validate(vault)
     dispatcher = Dispatcher(disable_fsm=True)
-    search = SearchChat(clock, zone)
+    temporary = chat_temporary.Temporary()
+    search = SearchChat(clock, zone, provider)
     categories = tuple(
         name.strip()
         for name in os.getenv("MATERIAL_CATEGORIES", "").split(",")
@@ -218,6 +226,39 @@ def create_dispatcher(
         try:
             if (
                 database
+                and not temporary.active
+                and await search.message(
+                    bot, TaskSession(database, vault, bot.id, owner_id), message
+                )
+            ):
+                return
+            if database and await temporary.handle(
+                bot,
+                AI(
+                    TaskSession(database, vault, bot.id, owner_id),
+                    provider,
+                    clock,
+                    zone,
+                ),
+                message,
+                speech,
+                after_registration,
+            ):
+                return
+            if database and await chat.message(
+                bot,
+                AI(
+                    TaskSession(database, vault, bot.id, owner_id),
+                    provider,
+                    clock,
+                    zone,
+                ),
+                message,
+                after_registration,
+            ):
+                return
+            if (
+                database
                 and (message.text or "").strip() == "/review"
                 and not message.forward_origin
             ):
@@ -228,10 +269,16 @@ def create_dispatcher(
                     "/review",
                 )
                 return
-            if database and await search.message(
-                bot, TaskSession(database, vault, bot.id, owner_id), message
+            if (
+                database
+                and temporary.active
+                and await search.message(
+                    bot, TaskSession(database, vault, bot.id, owner_id), message
+                )
             ):
                 return
+        except (psycopg.Error, OSError):
+            await registration_failed(bot)
         except TelegramAPIError:
             return
         if database and (message.forward_origin or message.forward_date):
@@ -546,6 +593,32 @@ def create_dispatcher(
             and await handle_context(bot, message.message_id, message.date, text)
         ):
             return
+        if database and not command and not prompted:
+            try:
+                if await chat_input.route(
+                    bot,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                    search,
+                    message.message_id,
+                    text,
+                    message.date,
+                    after_registration,
+                    reply_to=message.reply_to_message.message_id
+                    if message.reply_to_message
+                    else -1
+                    if message.external_reply
+                    else None,
+                ):
+                    return
+            except TelegramAPIError:
+                return
+            except psycopg.Error:
+                await registration_failed(bot)
         await deliver(
             bot,
             message.message_id,
@@ -748,6 +821,13 @@ def create_dispatcher(
                     await finish()
                     return
                 assert transcript is not None
+                if job.classify and not job.reply_to:
+                    await asyncio.to_thread(
+                        chat_input.settle_voice_privacy,
+                        database,
+                        MessageKey(bot.id, owner_id, message_id),
+                        transcript,
+                    )
                 if reply and reply.token:
                     await progress.finish(
                         bot,
@@ -798,6 +878,25 @@ def create_dispatcher(
                 ):
                     await finish()
                     return
+                if job.classify and await chat_input.route(
+                    bot,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                    search,
+                    message_id,
+                    transcript,
+                    job.created,
+                    reply_to=job.reply_to,
+                    voice=True,
+                ):
+                    await asyncio.to_thread(
+                        speech.clean, database, bot.id, owner_id, clock()
+                    )
+                    return
             except (TelegramAPIError, OSError):
                 await warn(
                     bot, database, MessageKey(bot.id, owner_id, message_id), clock()
@@ -818,6 +917,86 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if data.startswith("temp:"):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+                await temporary.choose(
+                    bot,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                    message.message_id,
+                    data,
+                )
+            return
+        if data in ("/ask", "/chats") or re.fullmatch("dialogue:[0-9a-f]{32}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            with suppress(TelegramAPIError, OSError):
+                if data == "/ask":
+                    await chat.prompt(bot, ai.session, clock())
+                elif data == "/chats":
+                    await chat.show_dialogues(bot, ai)
+                else:
+                    await chat.show_dialogues(
+                        bot, ai, message.message_id, UUID(data[9:])
+                    )
+            return
+        if choice := re.fullmatch(r"intent:(ask|find|note|task):([0-9a-f]{32})", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            selected = await asyncio.to_thread(
+                chat_input.choose, ai, message.message_id, choice[1], UUID(choice[2])
+            )
+            if selected:
+                original, text = selected
+                if choice[1] == "ask":
+                    await chat.ask(bot, ai, original, text, captured=UUID(choice[2]))
+                elif choice[1] == "find":
+                    await search.page(bot, ai.session, State(False, text))
+                else:
+                    await deliver(bot, original, None)
+            return
+        if removal := chat_bulk.CALLBACK.fullmatch(data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            ai = AI(
+                TaskSession(database, vault, bot.id, owner_id), provider, clock, zone
+            )
+            await chat_bulk.handle(
+                bot,
+                ai,
+                message=message.message_id,
+                token=UUID(removal[1]),
+                action=removal[2],
+            )
+            return
+        if data.startswith("chat:"):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            with suppress(TelegramAPIError, OSError):
+                await chat.choose(
+                    bot,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                    message.message_id,
+                    data,
+                    message.text or "",
+                )
+            return
         if data == "/review" or re.fullmatch("knowledge(?::[0-9a-f]{32})?", data):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1080,7 +1259,7 @@ def create_dispatcher(
             await listen(bot, UUID(hex=data[6:]))
             return
         if re.fullmatch(
-            r"ctx:[0-9a-f]{32}:(?:yes|cancel|single|future|rule:[A-Za-z0-9]+|[1-9][0-9]{0,8})",
+            r"ctx:[0-9a-f]{32}:(?:yes|retry|cancel|single|future|rule:[A-Za-z0-9]+|[1-9][0-9]{0,8})",
             data,
         ):
             with suppress(TelegramAPIError, OSError):
@@ -1219,6 +1398,27 @@ def create_dispatcher(
                 back = await asyncio.to_thread(
                     prompt_route, TaskSession(database, vault, bot.id, owner_id), token
                 )
+            if isinstance(result, OpenedTask) and result.discussion:
+                links = result.task.properties.get("chat_turn_ids")
+                ai = AI(
+                    TaskSession(database, vault, bot.id, owner_id),
+                    provider,
+                    clock,
+                    zone,
+                )
+                turn = (
+                    await asyncio.to_thread(chat_archive.open_turn, ai, str(links[-1]))
+                    if isinstance(links, list) and links
+                    else None
+                )
+                if turn:
+                    await chat.reopen(bot, ai, turn)
+                else:
+                    await bot.send_message(
+                        owner_id,
+                        "Диалог недоступен. Проверьте режим приватности или откройте /chats. Задача сохранена.",
+                    )
+                return True
             if isinstance(result, EventNotice):
                 await display(
                     bot, owner_id, Entry(result.text, result.markup), target, back
@@ -1280,6 +1480,15 @@ def create_dispatcher(
     async def recover(bot: Bot, schedules_ready: asyncio.Event | None = None) -> None:
         if database is not None:
             try:
+                await asyncio.to_thread(
+                    chat_history.recover,
+                    AI(
+                        TaskSession(database, vault, bot.id, owner_id),
+                        provider,
+                        clock,
+                        zone,
+                    ),
+                )
                 if speech:
                     await asyncio.to_thread(
                         speech.clean, database, bot.id, owner_id, clock()
@@ -1775,14 +1984,14 @@ async def run_bot(
         await schedules_ready.wait()
         failed = False
         while True:
-            # A transient database outage must not cancel polling in the middle
+            # A transient database or I/O failure must not cancel polling in the middle
             # of registering an update or warning the owner.
             try:
                 if failed:
                     await asyncio.to_thread(interrupted, database, bot.id, owner_id)
                 await send_due(bot, owner_id, vault, database, clock())
                 failed = False
-            except psycopg.OperationalError:
+            except (psycopg.OperationalError, OSError):
                 failed = True
             await asyncio.sleep(1)
 
@@ -1892,7 +2101,15 @@ async def run_bot(
                         pending
                         and update.callback_query
                         and (update.callback_query.data or "").startswith(
-                            ("n:structure:", "n:develop:", "qc:accept:", "voice:")
+                            (
+                                "n:structure:",
+                                "n:develop:",
+                                "qc:accept:",
+                                "voice:",
+                                "chat:",
+                                "temp:pay:",
+                                "intent:",
+                            )
                         )
                     ):
                         # These buttons already identify a durable version or retry.
