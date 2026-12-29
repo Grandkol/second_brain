@@ -391,6 +391,19 @@ def test_task_survives_restart_and_redelivery_after_owner_edit(tmp_path: Path) -
 
 
 @pytest.mark.usefixtures("database")
+def test_scheduler_io_error_does_not_cancel_registration(
+    tmp_path: Path,
+) -> None:
+    telegram = Telegram(tmp_path, 200015)
+    with patch("second_brain.bot.send_due", side_effect=OSError("disk")) as due:
+        telegram.run(incoming())
+    due.assert_awaited()
+    assert telegram.offsets == [None, 2]
+    (note,) = tmp_path.rglob("*.md")
+    assert_saved_note(note, TEXT)
+
+
+@pytest.mark.usefixtures("database")
 def test_voice_registration_io_error_stops_before_download(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

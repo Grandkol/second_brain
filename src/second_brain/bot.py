@@ -1984,14 +1984,14 @@ async def run_bot(
         await schedules_ready.wait()
         failed = False
         while True:
-            # A transient database outage must not cancel polling in the middle
+            # A transient database or I/O failure must not cancel polling in the middle
             # of registering an update or warning the owner.
             try:
                 if failed:
                     await asyncio.to_thread(interrupted, database, bot.id, owner_id)
                 await send_due(bot, owner_id, vault, database, clock())
                 failed = False
-            except psycopg.OperationalError:
+            except (psycopg.OperationalError, OSError):
                 failed = True
             await asyncio.sleep(1)
 
