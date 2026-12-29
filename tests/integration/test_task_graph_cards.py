@@ -479,3 +479,25 @@ def test_restored_unlinked_card_also_requires_owner_verification(
     panel = settings(restored)
     assert "История сверена" in visible(panel)
     assert "Отменить создание" not in visible(review_cards(restored))
+
+
+def test_short_lists_never_trigger_a_card(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    enable(app)
+    props = "sb_technologies: [pgvector]\n"
+    for i, body in enumerate(
+        (
+            "pgvector, PostGIS",
+            "Redis и pgvector",
+            "pgvector, SQLite",
+            "pgvector или DuckDB",
+        )
+    ):
+        record(tmp_path / f"Список{i}.md", body, props)
+    for i, verb in enumerate(("ускоряет", "улучшает")):
+        record(tmp_path / f"Опыт{i}.md", f"pgvector {verb} поиск", props)
+    app.restart()
+    assert not cards(tmp_path)
+    record(tmp_path / "Выбор.md", "Используем pgvector", props)
+    app.restart()
+    assert len(cards(tmp_path)) == 1

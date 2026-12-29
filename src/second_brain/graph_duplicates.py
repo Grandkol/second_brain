@@ -28,8 +28,8 @@ class Facts(NamedTuple):
     text: str
     sources: set[str]
     words: set[str]
-    fingerprint: str
-    digest: str
+    decision_fingerprint: str
+    source_digest: str
 
 
 def facts(doc: Document) -> Facts:
@@ -42,7 +42,7 @@ def facts(doc: Document) -> Facts:
             address(u.rstrip(".,!")) for u in re.findall(r"https?://[^\s<>()]+", text)
         )
     words = set(re.findall(r"\w{3,}", text.casefold()))
-    digest = sha256(
+    decision_fingerprint = sha256(
         str(
             (
                 text,
@@ -56,7 +56,7 @@ def facts(doc: Document) -> Facts:
         text,
         sources,
         words,
-        digest,
+        decision_fingerprint,
         str(doc.fields.get("source_digest", "")) if graph_merge.material(doc) else "",
     )
 
@@ -65,7 +65,7 @@ def reasons(a: Facts, b: Facts) -> list[str]:
     result = []
     if a.text and a.text == b.text:
         result.append(GROUPS[0] + " · совпадает текст")
-    elif a.digest and a.digest == b.digest:
+    elif a.source_digest and a.source_digest == b.source_digest:
         result.append(GROUPS[0] + " · совпадает исходный текст, сравните дополнения")
     if shared := a.sources & b.sources:
         result.append(GROUPS[1] + " · " + min(shared))
@@ -92,6 +92,17 @@ def options(snapshot: Snapshot, private: bool) -> list[Document]:
     )
 
 
+def conflicts(snapshot: Snapshot, private: bool) -> str:
+    lines = []
+    for group in snapshot.conflicts:
+        paths = [str(path) for path, locked in group if locked == private]
+        if paths:
+            lines.extend(["Конфликт UUID · сверьте файлы в Obsidian", *paths])
+            if len(paths) < len(group):
+                lines.append("Проверьте также копии в другом режиме приватности.")
+    return "\n".join(lines)
+
+
 def listing(
     db: Connection, session: TaskSession, snapshot: Snapshot, private: bool, start: int
 ) -> View:
@@ -110,7 +121,7 @@ def listing(
     for i, doc in enumerate(items):
         b = facts(doc)
         candidates: set[int] = set()
-        for key in {b.text, b.digest, *b.sources, *b.words} - {""}:
+        for key in {b.text, b.source_digest, *b.sources, *b.words} - {""}:
             bucket = lookup.setdefault(key, [])
             candidates.update(bucket)
             bucket.append(i)
@@ -122,6 +133,18 @@ def listing(
         seen.append(b)
     pairs = [p for group in groups.values() for p in group]
     view = View("Дубликаты" if pairs else "Дубликаты · нет предложений.")
+    if report := conflicts(snapshot, private):
+        if len(report) < 800:
+            view.text += "\n\n" + report
+        else:
+            view.button(
+                db,
+                session,
+                "Конфликты UUID",
+                "duplicates",
+                duplicate="conflicts",
+                **graph_review.context(db, session),
+            )
     labels: set[str] = set()
     for a, d, why in pairs[start : start + 5]:
         label = f"{a.title[:24]} + {d.title[:24]}"
@@ -166,7 +189,7 @@ def listing(
 
 
 def pair_key(a: Document, b: Document) -> str:
-    return "|".join(sorted(str(d.id) + facts(d).fingerprint for d in (a, b)))
+    return "|".join(sorted(str(d.id) + facts(d).decision_fingerprint for d in (a, b)))
 
 
 def history(
@@ -317,6 +340,15 @@ def action(
     private = payload["mode"]
     if not step:
         return listing(db, session, snapshot, private, payload.get("start", 0))
+    if step == "conflicts":
+        return pages(
+            db,
+            session,
+            conflicts(snapshot, private) or "Конфликтов UUID нет.",
+            payload.get("page", 0),
+            duplicate="conflicts",
+            **graph_review.context(db, session),
+        )
     if step == "select":
         available = [d for d in options(snapshot, private) if d not in docs]
         view = View("Выберите вторую запись." if docs else "Выберите первую запись.")

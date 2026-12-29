@@ -59,22 +59,28 @@ def resolve(names: Names, link: str, identifier: object = None) -> UUID | None:
     return next(iter(candidates)) if len(candidates) == 1 else None
 
 
+def project_pairs(doc: Document) -> list[tuple[object, str]] | None:
+    ids = doc.fields.get("project_ids", [])
+    links = doc.fields.get("projects", [])
+    if (
+        not isinstance(ids, list)
+        or not isinstance(links, list)
+        or any(not isinstance(link, str) for link in links)
+        or (ids and links and len(ids) != len(links))
+    ):
+        return None
+    return list(zip(ids or [None] * len(links), links or [""] * len(ids), strict=True))
+
+
 def evidence(
     doc: Document, names: Names, previous: dict[str, str], bindings: dict[str, str]
 ) -> Iterator[Evidence]:
     fields = doc.fields
-    ids, links = fields.get("project_ids", []), fields.get("projects", [])
-    if (
-        isinstance(ids, list)
-        and isinstance(links, list)
-        and (not ids or not links or len(links) == len(ids))
-    ):
-        for i in range(max(len(ids), len(links))):
-            link = str(links[i]) if links else ""
-            if target := resolve(names, link, ids[i] if ids else None):
-                yield Evidence(
-                    doc.id, target, "project", link, "владелец · выбранный проект"
-                )
+    for key, link in project_pairs(doc) or ():
+        if target := resolve(names, link, key):
+            yield Evidence(
+                doc.id, target, "project", link, "владелец · выбранный проект"
+            )
     if target := resolve(
         names, str(fields.get("source_link", "")), fields.get("source_id")
     ):

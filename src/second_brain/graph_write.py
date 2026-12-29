@@ -293,7 +293,7 @@ def apply(
     manual: bool = False,
     undo: Change | None = None,
     repair: Change | None = None,
-) -> None:
+) -> str:
     config = mode(db, session)
     source, target = choice.source, choice.target
     host = choice.host
@@ -417,6 +417,7 @@ def apply(
         raise OSError("Unverified write")
     finish(db, entry.identifier, prior)
     db.commit()
+    return sha256(bytes(host.path) + b"\0" + updated).hexdigest()
 
 
 def process(session: TaskSession) -> None:

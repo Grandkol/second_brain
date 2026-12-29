@@ -230,6 +230,7 @@ class Snapshot:
     documents: dict[UUID, Document]
     incomplete: bool
     unavailable: set[Path]
+    conflicts: tuple[tuple[tuple[Path, bool], ...], ...] = ()
 
 
 def indexed_words(db: Connection, session: TaskSession) -> dict[UUID, str]:
@@ -258,7 +259,7 @@ def scan(
         raise OSError("Unsafe vault")
     documents: dict[UUID, Document] = {}
     paths: set[Path] = set()
-    seen: set[UUID] = set()
+    seen: dict[UUID, list[tuple[Path, bool]]] = {}
     incomplete = False
     verified: dict[UUID, str] = (
         dict(
@@ -296,8 +297,14 @@ def scan(
                 else:
                     fields, body = frontmatter(raw)
                 identifier = UUID(str(fields["id"]))
-                duplicate = identifier in seen
-                seen.add(identifier)
+                hidden = fields.get("private", False) is not False or not open_folder(
+                    vault, path.parent
+                )
+                copies = seen.setdefault(identifier, [])
+                copies.append(
+                    (path, hidden or "source_id" in fields or "source_link" in fields)
+                )
+                duplicate = len(copies) > 1
                 if (
                     duplicate
                     or ".sync-conflict-" in name.casefold()
@@ -362,8 +369,7 @@ def scan(
                     path,
                     fields,
                     body,
-                    bool(fields.get("private"))
-                    or not open_folder(vault, path.parent)
+                    hidden
                     or (
                         chat
                         and identifier in verified
@@ -454,4 +460,15 @@ def scan(
         visible,
         incomplete or len(documents) != len(visible),
         paths - {doc.path for doc in visible.values()},
+        tuple(
+            tuple(
+                sorted(
+                    (path, locked or bool(private or parents))
+                    for path, locked in copies
+                )
+            )
+            for key, copies in seen.items()
+            if len(copies) > 1
+            for private, parents in [captures.get(key, (False, []))]
+        ),
     )

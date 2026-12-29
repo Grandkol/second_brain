@@ -97,6 +97,8 @@ def test_preview_confirmation_and_history(tmp_path: Path) -> None:
     assert not b.exists() and "Рецензия" in a.read_text() and "Вопрос" in a.read_text()
     assert c.read_text().endswith("Ссылка [[А|опыт]] и `[[Б]]`")
     app.restart()
+    found = app.message("/search Вопрос", 12)
+    assert "Найдена заметка" in found.text and "А · 01.02.2026" in found.text
     assert "Объединено" in press(app, plan, "Подтвердить объединение").text
     undo = press(app, duplicates(app), "История")
     assert "А.md" in undo.text
@@ -555,13 +557,18 @@ def test_forgotten_origin_survives_nested_merges(tmp_path: Path) -> None:
     app = Scenario(vault, provider=wire.provider())
     app.message("/ai чат вкл", 1)
     press(app, app.message("Забудь всё про мастерскую", 2), "Исключить выбранные")
+    question = "/ask Посоветуй решение для мастерской"
+    app.message(question, 3)
+    baseline = wire.payload()
+    app.message("/new", 4)
     assert "Объединено" in press(app, preview(app), "Подтвердить объединение").text
     record(vault / "В.md", "Описание https://example.org/shared")
     assert "Объединено" in press(app, preview(app, "В"), "Подтвердить объединение").text
     app.restart()
-    assert "PostgreSQL" in app.message("/search мастерской", 3).text
-    app.message("/ask Посоветуй решение для мастерской", 4)
-    assert "PostgreSQL" not in str(wire.payload())
+    assert "PostgreSQL" in app.message("/search мастерской", 5).text
+    app.message(question, 6)
+    assert len(wire.bodies) == 2 and wire.payload() == baseline
+    assert "PostgreSQL" not in str(wire.bodies)
 
 
 def test_merge_keeps_article_authorship(tmp_path: Path) -> None:
@@ -612,3 +619,68 @@ def test_restart_after_task_sync_adopts_installed_file(tmp_path: Path) -> None:
     assert "Объединено" in result.text
     assert "восстановлены" in press(app, result, "Отменить").text
     assert task.read_bytes() == original
+
+
+def test_merge_redirects_embeds_and_markdown_paths(tmp_path: Path) -> None:
+    vault = tmp_path / "server"
+    _, _, c = notes(vault)
+    incoming = record(
+        vault / "Папка/Обзор.md", "[пример](../Б.md#Детали) ![[Б#Схема]] `![[Б]]`"
+    )
+    before = incoming.read_bytes()
+    app = Scenario(vault)
+    plan = preview(app)
+    assert "Обзор.md" in plan.text
+    result = press(app, plan, "Подтвердить объединение")
+    assert "Объединено" in result.text
+    assert incoming.read_text().endswith(
+        "[пример](../А.md#Детали) ![[А#Схема]] `![[Б]]`"
+    )
+    assert "[[А|опыт]]" in c.read_text()
+    extra = record(vault / "Ещё.md", "[другое](А.md)")
+    assert "зависим" in press(app, result, "Отменить").text
+    extra.unlink()
+    assert "восстановлены" in press(app, result, "Отменить").text
+    assert incoming.read_bytes() == before
+
+
+def test_merge_honors_previous_binding(tmp_path: Path) -> None:
+    vault = tmp_path / "server"
+    a, b, c = notes(vault)
+    app = Scenario(vault)
+    original = c.read_bytes()
+    moved = b.rename(vault / "Новое.md")
+    record(b, "Подмена")
+    app.restart()
+    assert "Проверьте ссылку" in preview(app).text
+    assert a.exists() and moved.exists() and b.exists() and c.read_bytes() == original
+    b.unlink()
+    app.restart()
+    assert "Проверьте ссылку" in preview(app).text
+    c.write_text(c.read_text().replace("[[Б|", "[[Новое|"))
+    corrected = c.read_bytes()
+    result = press(app, preview(app), "Подтвердить объединение")
+    assert "Объединено" in result.text
+    assert c.read_text().endswith("Ссылка [[А|опыт]] и `[[Б]]`")
+    assert (
+        "восстановлены" in press(app, result, "Отменить").text
+        and c.read_bytes() == corrected
+    )
+
+
+def test_identity_conflicts_have_separate_paths(tmp_path: Path) -> None:
+    a = record(tmp_path / "Проекты/Один.md", "Схема")
+    b = record(tmp_path / "Архивы/Другой.md", "Иной")
+    b.write_bytes(a.read_bytes())
+    app = Scenario(tmp_path)
+    page = duplicates(app)
+    assert "Конфликт UUID" in page.text and "Сравнить" not in visible(page)
+    assert all(str(p.relative_to(tmp_path)) in page.text for p in (a, b))
+    assert "Конфликт UUID" in app.message("/search Схема", 14).text
+    marker = b.parent / ".private"
+    marker.touch()
+    assert "Другой.md" not in duplicates(app).text
+    app.message("/private_on", 15)
+    assert "Другой.md" in duplicates(app).text
+    b.unlink()
+    assert "Конфликт UUID" not in duplicates(app).text

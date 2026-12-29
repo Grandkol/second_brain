@@ -204,7 +204,7 @@ def decide(
 ) -> View:
     done = 0
     pairs = payload["pairs"]
-    for pair in pairs:
+    for index, pair in enumerate(pairs):
         snapshot = scan(db, session)
         choice = next(
             (c for c in graph_write.pending(db, session, snapshot) if stamp(c) == pair),
@@ -227,7 +227,13 @@ def decide(
         if command == "reject":
             graph_write.block(db, session, choice, "rejected")
         else:
-            graph_write.apply(db, session, choice, manual=True)
+            installed = graph_write.apply(db, session, choice, manual=True)
+            # Advance only the exact revision installed by this group action.
+            # Independent edits still fail the next snapshot comparison.
+            for remaining in pairs[index + 1 :]:
+                for item in remaining["docs"]:
+                    if item == pair["docs"][2]:
+                        item[1] = installed
         done += 1
     if not done:
         return View(STALE)

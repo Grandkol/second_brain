@@ -69,10 +69,12 @@ def display(entity: Entity, doc: Document) -> str:
 def substantive(doc: Document, name: str) -> bool:
     subject = normalized(name.split(" (")[0])
     for _, line in prose_lines(knowledge.matching_text(knowledge.material_lines(doc))):
-        for phrase in re.split(r"[!?;]|\.\s", normalized(line)):
+        # Require context in the same clause as the mention. A neighbouring
+        # item in an enumeration is not a description of its role.
+        for phrase in re.split(
+            r"[!?;,:]|\.\s|\s+(?:и|или|либо|and|or)\s+", normalized(line)
+        ):
             if not matches(phrase, subject):
-                continue
-            if re.search(r"[:,].*[,]", phrase):
                 continue
             if re.search(r"\b\w{3,}\b", phrase.replace(subject, " ")):
                 return True

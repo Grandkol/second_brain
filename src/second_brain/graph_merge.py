@@ -1,10 +1,12 @@
 """Plan a two-document merge against one verified Vault snapshot."""
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import unquote
 from uuid import UUID
 
 from second_brain import (
@@ -62,23 +64,53 @@ class Plan:
         return "\n".join(lines)
 
 
+# Merges must protect incoming embeds too, although embeds are not graph edges.
+REFERENCE = re.compile(
+    r"(?<![\\!])!?(?:\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]|\[[^\]\n]*\]\(<?([^#>\n)]+)(?:#[^>\n)]*)?>?\))"
+)
+
+
+def incoming_address(match: re.Match[str], path: Path) -> str:
+    if match[1]:
+        return graph.canonical(match[1]).removesuffix(".md")
+    raw = unquote(match[2])
+    if re.match(r"[a-zA-Z]+:|//", raw):
+        return ""
+    target = os.path.normpath(path.parent / raw) if not raw.startswith("/") else raw[1:]
+    return graph.canonical(target).removesuffix(".md")
+
+
 def redirect(
     text: str,
     names: graph.Names,
     primary: Document,
     other: Document,
     *,
+    path: Path = Path(),
     own: bool = False,
 ) -> str:
     def replace(m: re.Match[str]) -> str:
-        hits = names.get(graph.canonical(m[1]).removesuffix(".md"), set())
+        hits = names.get(incoming_address(m, path), set())
         if other.id not in hits and not (own and primary.id in hits):
             return m[0]
         if len(hits) != 1:
             raise Blocked("Входящая ссылка неоднозначна. Уточните путь в Obsidian.")
         if own:
             return m[0][2:-2].split("|")[-1]
-        return "[[" + str(primary.path.with_suffix("")) + m[0][2 + len(m[1]) :]
+        if m[1]:
+            replacement = str(primary.path.with_suffix(""))
+            index = 1
+        else:
+            replacement = os.path.relpath(primary.path, path.parent)
+            replacement = re.sub(
+                r"[ %()#<>]", lambda m: f"%{ord(m[0]):02X}", replacement
+            )
+            index = 2
+        return (
+            m[0][: m.start(index) - m.start()]
+            + replacement
+            + m[0][m.end(index) - m.start() :]
+        )
 
     # Keep offsets and newlines intact, including indented or fenced examples.
     parts = []
@@ -90,7 +122,7 @@ def redirect(
         chunks = re.split(r"((?P<ticks>`+).*?(?P=ticks))", line)
         parts.append(
             "".join(
-                graph.LINK.sub(replace, c) if i % 3 == 0 else c if i % 3 == 1 else ""
+                REFERENCE.sub(replace, c) if i % 3 == 0 else c if i % 3 == 1 else ""
                 for i, c in enumerate(chunks)
             )
         )
@@ -133,22 +165,14 @@ def incoming(
             and "sb_original_source" not in doc.fields
         ):
             changes["sb_original_source"] = str(other.id)
-    ids, links = doc.fields.get("project_ids", []), doc.fields.get("projects", [])
-    if (
-        not isinstance(ids, list)
-        or not isinstance(links, list)
-        or ids
-        and links
-        and len(ids) != len(links)
-    ):
+    pairs = graph.project_pairs(doc)
+    if pairs is None:
         raise Blocked("Проверьте список проектов и UUID.")
     new_ids = []
     new_links = []
     moved_project = False
     has_primary = False
-    for i in range(max(len(ids), len(links))):
-        ref = links[i] if links else ""
-        key = ids[i] if ids else None
+    for key, ref in pairs:
         if moved(ref, key):
             moved_project = True
             ref, key = link, str(primary.id)
@@ -159,9 +183,9 @@ def incoming(
         new_ids.append(key)
         new_links.append(ref)
     if moved_project:
-        if ids:
+        if doc.fields.get("project_ids"):
             changes["project_ids"] = new_ids
-        if links:
+        if doc.fields.get("projects"):
             changes["projects"] = new_links
     return changes
 
@@ -181,7 +205,7 @@ def rewrite_body(
         and "<!-- sb:1 " not in body
         and not (own and other.relations)
     ):
-        return redirect(body, names, primary, other, own=own)
+        return redirect(body, names, primary, other, path=doc.path, own=own)
     newline = "\r\n" if "\r\n" in body else "\n"
     first, marker, rest = body.partition(graph_block.START)
     block, end, last = rest.partition(graph_block.END)
@@ -219,10 +243,10 @@ def rewrite_body(
         + graph_block.END
     )
     return (
-        redirect(first, names, primary, other, own=own)
+        redirect(first, names, primary, other, path=doc.path, own=own)
         + ("" if marker else newline * 2)
         + header.replace("\n", newline)
-        + redirect(last, names, primary, other, own=own)
+        + redirect(last, names, primary, other, path=doc.path, own=own)
     )
 
 
@@ -244,16 +268,11 @@ def membership(
     changes: dict[str, object] = {}
     projects: dict[UUID, str] = {}
     for doc in (primary, other):
-        ids, links = doc.fields.get("project_ids", []), doc.fields.get("projects", [])
-        if (
-            not isinstance(ids, list)
-            or not isinstance(links, list)
-            or (ids and links and len(ids) != len(links))
-        ):
+        pairs = graph.project_pairs(doc)
+        if pairs is None:
             raise Blocked("Проверьте ссылки на проекты.")
-        for i in range(max(len(ids), len(links))):
-            link = str(links[i]) if links else ""
-            target = graph.resolve(names, link, ids[i] if ids else None)
+        for key, link in pairs:
+            target = graph.resolve(names, link, key)
             if (
                 not target
                 or target not in snapshot.documents
@@ -384,19 +403,41 @@ def check_hidden(vault: Path, snapshot: Snapshot, plan: Plan) -> None:
                 if key in plan.paths or UUID(plan.other).hex.encode() in compact:
                     raise Blocked("Проверьте UUID и ссылки в файлах вне поиска.")
             if any(
-                graph.canonical(m[1]).removesuffix(".md") in addresses
-                for m in graph.LINK.finditer(raw.decode())
+                incoming_address(m, relative) in addresses
+                for m in REFERENCE.finditer(raw.decode())
             ):
                 raise Blocked("Проверьте входящие ссылки в файлах вне поиска.")
 
 
-def dependencies(snapshot: Snapshot, plan: Plan) -> list[str]:
+def dependencies(
+    db: Connection, session: TaskSession, snapshot: Snapshot, plan: Plan
+) -> list[str]:
     names = graph.addresses(snapshot)
     targets = {UUID(plan.primary), UUID(plan.other)}
     for target in targets:
         path = Path(plan.paths[str(target)])
         for address in (path.stem, str(path.with_suffix(""))):
             names.setdefault(graph.canonical(address), set()).add(target)
+    bindings: dict[UUID, dict[str, str]] = dict(
+        db.execute(
+            """SELECT node, bindings FROM graph_nodes
+        WHERE bot_id=%s AND owner_id=%s AND vault=%s AND bindings <> '{}'::jsonb""",
+            (*session[2:], str(session.vault)),
+        )
+    )
+    for key, previous in bindings.items():
+        doc = snapshot.documents.get(key)
+        if not doc:
+            continue
+        for link, identifier in previous.items():
+            if link not in doc.body:
+                continue
+            bound = UUID(identifier)
+            current = graph.resolve(names, link)
+            if bound != current and (bound in targets or current in targets):
+                raise Blocked(
+                    "Проверьте ссылку и прежний UUID после переименования в Obsidian."
+                )
     return sorted(
         str(d.id)
         for d in snapshot.documents.values()
@@ -404,8 +445,12 @@ def dependencies(snapshot: Snapshot, plan: Plan) -> list[str]:
         and (
             targets.intersection(d.sources)
             or any(
+                targets.intersection(names.get(incoming_address(m, d.path), set()))
+                for m in REFERENCE.finditer(d.body)
+            )
+            or any(
                 edge.source in targets or edge.target in targets
-                for edge in graph.evidence(d, names, {}, {})
+                for edge in graph.evidence(d, names, bindings.get(d.id, {}), {})
             )
         )
     )
@@ -484,8 +529,8 @@ def build(
             and not incoming(doc, names, primary, other)
             and not any(q in row for row in doc.relations)
             and not any(
-                graph.canonical(other.path.stem) in graph.canonical(m[1])
-                for m in graph.LINK.finditer(doc.body)
+                other.id in names.get(incoming_address(m, doc.path), set())
+                for m in REFERENCE.finditer(doc.body)
             )
         ):
             continue
@@ -539,7 +584,7 @@ def build(
                     raise Blocked("Проверьте ссылки и режим приватности.")
                 plan.references[str(target)] = linked.version
     check_hidden(session.vault, snapshot, plan)
-    plan.dependencies = dependencies(snapshot, plan)
+    plan.dependencies = dependencies(db, session, snapshot, plan)
     guard(db, session, plan)
     check_tasks(db, session, plan, plan.before)
     return plan

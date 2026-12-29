@@ -115,7 +115,10 @@ def verify(
         )
     check_hidden(session.vault, snapshot, plan)
     graph_attachments.verify(session.vault, plan.files, private, allow_missing=True)
-    if snapshot.incomplete or dependencies(snapshot, plan) != plan.dependencies:
+    if (
+        snapshot.incomplete
+        or dependencies(db, session, snapshot, plan) != plan.dependencies
+    ):
         return False
     for ref, version in plan.references.items():
         doc = snapshot.documents.get(UUID(ref))
@@ -192,7 +195,7 @@ def recovery(
     snapshot = scan(db, session, merging=True)
     if snapshot.incomplete or not present and UUID(plan.other) in snapshot.documents:
         raise Blocked("Проверьте конфликт UUID, версии и приватность.")
-    if dependencies(snapshot, plan) != plan.dependencies:
+    if dependencies(db, session, snapshot, plan) != plan.dependencies:
         raise Blocked(
             "Изменились зависимые записи. Сверьте новые ссылки в Obsidian, затем повторите отмену."
         )
