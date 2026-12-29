@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from typing import NamedTuple
 from uuid import UUID, uuid4
 
 import psycopg
@@ -21,6 +22,7 @@ from aiogram.utils.formatting import Text, TextLink, as_list
 
 from second_brain import (
     chat_archive,
+    chat_bulk,
     chat_memory,
     chat_model,
     chat_policy,
@@ -83,6 +85,7 @@ def render(
     start: int = 0,
     *,
     reopen: bool = False,
+    full: bool = False,
     connection: Connection | None = None,
 ) -> tuple[Text, InlineKeyboardMarkup | None]:
     with (
@@ -113,7 +116,7 @@ def render(
         if turn.status == "approval":
             lines.append(
                 Text(
-                    f"Продолжить? Максимум {dollars(Decimal(content['approval'][0]), exact=True)} · Остаток {dollars(Decimal(content['remaining']), exact=True)}"
+                    f"Продолжить? Максимум {dollars(Decimal(content['approval']['maximum']), exact=True)} · Остаток {dollars(Decimal(content['remaining']), exact=True)}"
                 )
             )
             rows.append(
@@ -162,28 +165,28 @@ def render(
             facts = chat_memory.entries(db, ai, turn.private)
             values = [facts[UUID(k)]["value"] for k in preferences]
             lines.append(Text("Учтено локально · ", fit(", ".join(values), 320)))
+        brief = not full and (content.get("brief") or "короткие ответы" in values)
+        clipped = False
         if not start and (answer := content.get("answer")):
             label = "Совет AI" if content["intent"] == "advice" else "Объяснение AI"
             if content.get("pages"):
                 label = "Цитата из выдачи"
-            lines.append(
-                Text(
-                    label,
-                    " · ",
-                    fit(answer, 350 if "короткие ответы" in values else 1400),
-                )
-            )
+            shown = answer if full else fit(answer, 350 if brief else 1400)
+            clipped = shown != answer
+            lines.append(Text(label, " · ", shown))
             if content["intent"] == "advice" and not content.get("pages"):
                 lines.append(
                     Text(
                         "Неизвестно · ",
-                        fit(
+                        content.get("unknown", "какие ограничения ещё важны.")
+                        if full
+                        else fit(
                             content.get("unknown", "какие ограничения ещё важны."), 350
                         ),
                     )
                 )
         if not start and (quote := content.get("quote")):
-            lines.append(Text("Ваши слова · ", fit(quote, 550)))
+            lines.append(Text("Ваши слова · ", quote if full else fit(quote, 550)))
         elif (
             not start
             and decision
@@ -202,7 +205,8 @@ def render(
         events = content.get("timeline")
         if events is None:
             events = [{"ref": i} for i in range(len(refs))]
-        for n, event in enumerate(events[start : start + 5], start + 1):
+        count = len(events) if full else (1 if brief and not start else 5)
+        for n, event in enumerate(events[start : start + count], start + 1):
             label = ""
             if "label" in event:
                 stamp = (
@@ -283,9 +287,20 @@ def render(
                     rows.append(
                         [button(db, ai, turn, turn.progress, title, f"source:{i}")]
                     )
-        if start + 5 < len(events):
+        if clipped:
+            rows.append([button(db, ai, turn, turn.progress, "Подробнее", "detail:0")])
+        if start + count < len(events):
             rows.append(
-                [button(db, ai, turn, turn.progress, "Подробнее", f"more:{start + 5}")]
+                [
+                    button(
+                        db,
+                        ai,
+                        turn,
+                        turn.progress,
+                        "Ещё источники" if clipped else "Подробнее",
+                        f"more:{start + count}",
+                    )
+                ]
             )
         if (
             not start
@@ -596,6 +611,9 @@ async def message(
     ):
         await chat_save.correction(bot, ai, reply.message_id, text)
         return True
+    if trash := re.fullmatch(r"/trash(?:\s+([1-9]\d{0,6}))?", text):
+        await chat_bulk.handle(bot, ai, action="list", message=int(trash[1] or "1"))
+        return True
     if text == "/save_chat":
         await chat_save.handle(bot, ai)
         return True
@@ -665,35 +683,39 @@ async def message(
     return False
 
 
-def action(ai: AI, message_id: int, token: UUID) -> tuple[Turn, str] | None:
+class Action(NamedTuple):
+    turn: Turn
+    command: str
+    argument: str = ""
+
+
+def action(ai: AI, message_id: int, token: UUID) -> Action | None:
     with psycopg.connect(ai.session.database) as db:
         row = db.execute(
             """SELECT turn_id,action FROM chat_buttons WHERE token=%s AND message_id=%s AND expires>%s""",
             (token, message_id, ai.clock()),
         ).fetchone()
         if row and (turn := history.load(db, ai, row[0])):
-            command = row[1]
-            if command.startswith(("origin:", "resume:")):
+            command, _, argument = row[1].partition(":")
+            if command in ("origin", "resume") and argument:
                 if resolve(db, ai, turn) is None:
                     return None
-                original = history.load(db, ai, UUID(command.split(":")[1]))
+                original = history.load(db, ai, UUID(argument))
                 if (
                     not original
                     or resolve(db, ai, original) is None
                     or original.private != privacy_mode(db, *ai.owner[:2])[0]
                 ):
                     return None
-                if command.startswith("resume:"):
+                if command == "resume":
                     if not db.execute(
                         "DELETE FROM chat_buttons WHERE token=%s", (token,)
                     ).rowcount:
                         return None
                     chat_archive.resume(db, ai, original)
-                    return original, "resume"
-                return original, "origin"
-            if command in ("resume", "unpin") or command.startswith(
-                ("pin:", "project:")
-            ):
+                    return Action(original, "resume")
+                return Action(original, "origin")
+            if command in ("resume", "unpin", "pin", "project"):
                 if (
                     turn.status != "done"
                     or (docs := resolve(db, ai, turn)) is None
@@ -713,27 +735,23 @@ def action(ai: AI, message_id: int, token: UUID) -> tuple[Turn, str] | None:
                         "DELETE FROM chat_focus WHERE conversation=%s",
                         (turn.conversation,),
                     )
-                elif command.startswith("pin:"):
-                    chat_topics.pin(db, ai, turn, int(command.split(":")[1]))
+                elif command == "pin":
+                    chat_topics.pin(db, ai, turn, int(argument))
                 elif turn.content["intent"] == "choice":
-                    turn = chat_topics.choose(
-                        db, ai, turn, int(command.split(":")[1]), docs
-                    )
+                    turn = chat_topics.choose(db, ai, turn, int(argument), docs)
                 else:
                     return None
-            if command.startswith("save:"):
+            if command == "save":
                 if not db.execute(
                     "DELETE FROM chat_buttons WHERE token=%s", (token,)
                 ).rowcount:
                     return None
-                if command.startswith(
-                    ("save:confirm:", "save:edit:", "save:cancel", "save:exclude:")
-                ):
+                if argument.startswith(("confirm:", "edit:", "cancel", "exclude:")):
                     db.execute(
                         "DELETE FROM chat_buttons WHERE turn_id=%s AND message_id=%s AND action LIKE 'save:%%'",
                         (turn.id, message_id),
                     )
-            if row[1] == "web" or row[1].startswith("bookmark:"):
+            if command in ("web", "bookmark"):
                 if turn.status != "done" or resolve(db, ai, turn) is None:
                     return None
                 if not db.execute(
@@ -741,30 +759,62 @@ def action(ai: AI, message_id: int, token: UUID) -> tuple[Turn, str] | None:
                     (turn.id, row[1]),
                 ).rowcount:
                     return None
-            if row[1] in ("approve", "cancel"):
+            if command in ("approve", "cancel"):
                 ai.lock(db)
                 if (
                     turn.status not in ("pending", "approval")
-                    or (row[1] == "approve" and turn.status != "approval")
+                    or (command == "approve" and turn.status != "approval")
                     or turn.mode != privacy_mode(db, *ai.owner[:2])[0]
                 ):
                     return None
                 if not db.execute(
                     "UPDATE chat_turns SET status=%s WHERE id=%s AND status=%s",
                     (
-                        "pending" if row[1] == "approve" else "cancelled",
+                        "pending" if command == "approve" else "cancelled",
                         turn.id,
                         turn.status,
                     ),
                 ).rowcount:
                     return None
-                if row[1] == "cancel":
+                if command == "cancel":
                     ai.release_answer(db, turn.id)
                 db.execute("DELETE FROM chat_buttons WHERE turn_id=%s", (turn.id,))
                 turn = history.load(db, ai, row[0])
                 assert turn
-            return turn, row[1]
+            return Action(turn, command, argument)
     return None
+
+
+def detail(
+    ai: AI, turn: Turn, message_id: int, offset: int
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    with psycopg.connect(ai.session.database) as db:
+        if resolve(db, ai, turn) is None:
+            return STALE, None
+        body = str(turn.content["answer"])[offset:]
+        page = fit(body, 6800)
+        rows = [
+            [
+                button(db, ai, turn, message_id, "Сохранить ответ", "save:answer"),
+                button(db, ai, turn, message_id, "К ответу", "more:0"),
+            ]
+        ]
+        if page != body:
+            rows.insert(
+                0,
+                [
+                    button(
+                        db,
+                        ai,
+                        turn,
+                        message_id,
+                        "Подробнее",
+                        f"detail:{offset + len(page) - 1}",
+                    )
+                ],
+            )
+        label = "Цитата из выдачи" if turn.content.get("pages") else "Ответ AI"
+        return label + " · " + page, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def source(ai: AI, turn: Turn, index: int) -> str:
@@ -785,20 +835,20 @@ async def choose(bot: Bot, ai: AI, message_id: int, data: str, preview: str) -> 
         selected = await asyncio.to_thread(action, ai, message_id, UUID(found[1]))
         text = STALE
         if selected:
-            turn, command = selected
-            if command.startswith("save:"):
-                await chat_save.handle(bot, ai, turn, command[5:], preview)
+            turn, command, argument = selected
+            if command == "save":
+                await chat_save.handle(bot, ai, turn, argument, preview)
                 return
             if command == "origin":
                 await reopen(bot, ai, turn)
                 return
-            if command.startswith("project:"):
+            if command == "project":
                 await edit(bot, ai, turn, message_id)
                 return
             if command == "unpin":
                 await bot.send_message(ai.session.owner_id, "Тема откреплена.")
                 return
-            if command.startswith("pin:"):
+            if command == "pin":
                 with psycopg.connect(ai.session.database) as db:
                     options = [
                         button(db, ai, turn, message_id, label, f"pin:{minutes}")
@@ -812,7 +862,7 @@ async def choose(bot: Bot, ai: AI, message_id: int, data: str, preview: str) -> 
                     "📌 "
                     + fit(turn.question, 150)
                     + " · "
-                    + chat_topics.DURATIONS[int(command.split(":")[1])],
+                    + chat_topics.DURATIONS[int(argument)],
                     reply_markup=InlineKeyboardMarkup(
                         inline_keyboard=[options[:3], options[3:]]
                     ),
@@ -868,20 +918,22 @@ async def choose(bot: Bot, ai: AI, message_id: int, data: str, preview: str) -> 
             if command == "cancel":
                 await edit(bot, ai, turn, message_id)
                 return
-            kind, index = command.split(":")
-            if kind == "turn":
-                other = await asyncio.to_thread(history.neighbor, ai, turn, int(index))
+            if command not in ("turn", "bookmark", "detail", "more", "source"):
+                return
+            index = int(argument)
+            if command == "turn":
+                other = await asyncio.to_thread(history.neighbor, ai, turn, index)
                 if other:
                     await reopen(bot, ai, other)
                 return
-            if kind == "bookmark":
-                url = turn.content["pages"][int(index)]["url"]
+            if command == "bookmark":
+                url = turn.content["pages"][index]["url"]
                 now = ai.clock()
                 article = await asyncio.to_thread(
                     register_article,
                     ai.session.database,
                     ai.session.vault,
-                    MessageKey(*ai.owner[:2], -(turn.message_id * 10 + int(index) + 1)),
+                    MessageKey(*ai.owner[:2], -(turn.message_id * 10 + index + 1)),
                     Capture(now, url, "note", ai.zone),
                     url,
                     now,
@@ -891,10 +943,23 @@ async def choose(bot: Bot, ai: AI, message_id: int, data: str, preview: str) -> 
                         bot, ai.session.owner_id, ai.session.database, *article
                     )
                 return
-            if kind == "more":
-                await edit(bot, ai, turn, message_id, int(index))
+            if command == "detail":
+                body, markup = await asyncio.to_thread(
+                    detail, ai, turn, message_id, index
+                )
+                await bot.edit_message_text(
+                    body,
+                    chat_id=ai.session.owner_id,
+                    message_id=message_id,
+                    reply_markup=markup,
+                    parse_mode=None,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
                 return
-            text = await asyncio.to_thread(source, ai, turn, int(index))
+            if command == "more":
+                await edit(bot, ai, turn, message_id, index)
+                return
+            text = await asyncio.to_thread(source, ai, turn, index)
         await bot.send_message(
             ai.session.owner_id,
             text,

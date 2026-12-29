@@ -4,8 +4,6 @@ import re
 from dataclasses import asdict
 from uuid import UUID, uuid4
 
-from psycopg.types.json import Jsonb
-
 from second_brain import task_batches
 from second_brain.ai import AI
 from second_brain.chat_history import Turn
@@ -59,16 +57,25 @@ def publish(
     rows: list[task_batches.Entry],
     version: str,
     operation: UUID | None = None,
+    *,
+    recovered: bool = False,
 ) -> tuple[Entry, Turn | None]:
     from second_brain import chat, chat_save
 
     identifier = operation or uuid4()
     if not operation:
-        chat_save.register(db, ai, identifier, private)
         progress = task_batches.Progress([str(uuid4()) for _ in rows])
-        db.execute(
-            "UPDATE telegram_captures SET batch='true',plan=%s WHERE note_id=%s",
-            (Jsonb(asdict(progress)), identifier),
+        chat_save.register(
+            ai,
+            identifier,
+            private,
+            turn.mode,
+            {
+                "turns": [str(turn.id)],
+                "rows": [asdict(row) for row in rows],
+                "version": version,
+            },
+            progress,
         )
     saved = db.execute(
         """SELECT created,plan FROM telegram_captures WHERE note_id=%s AND bot_id=%s
@@ -98,7 +105,10 @@ def publish(
     if not result:
         return Entry("Задачи не сохранены. Сверьте /tasks."), None
     if not result.partial:
+        chat_save.finish(db, identifier, recovered)
         return chat_save.saved(identifier, result.text), None
+    if recovered:
+        return Entry(result.text), None
     text = (
         ("🔒 " if private else "")
         + f"Сохранено частично · первые {progress.saved} из {len(rows)}. Сверьте оставшиеся строки.\n\n"

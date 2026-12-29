@@ -89,6 +89,7 @@ def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
         from second_brain import chat_bulk, chat_history, knowledge
 
+        chat_history.lock_startup(db)
         knowledge.initialize(db)
         initialize_queue(db)
         initialize_actions(db)
@@ -237,6 +238,8 @@ def initialize(database: str) -> None:
             ADD COLUMN IF NOT EXISTS chat_dialogue uuid,
             ADD COLUMN IF NOT EXISTS chat_private boolean,
             ADD COLUMN IF NOT EXISTS chat_derived boolean NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS chat_plan jsonb,
+            ADD COLUMN IF NOT EXISTS chat_recovered boolean NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS progress_id bigint,
             ADD COLUMN IF NOT EXISTS registered_at timestamptz,
             ADD COLUMN IF NOT EXISTS day_options text[] NOT NULL DEFAULT '{}',
@@ -506,6 +509,25 @@ def choose_schedule(
     if not properties and (correction or (proposal and proposal.when)):
         raise Clarify()
     return properties
+
+
+def related_reminder(text: str, topic: str) -> bool:
+    if re.search(r"(?i)продолжить (?:этот )?(?:разговор|диалог|обсуждение)", text):
+        return True
+    if re.search(r"(?i)\bпроверить\b", text) and re.search(r"(?i)\bплан\b", topic):
+        return True
+    words = set(re.findall(r"\w{3,}", text.casefold())) - {
+        "завтра",
+        "сегодня",
+        "проверить",
+        "напомни",
+        "купить",
+        "через",
+        "часа",
+        "час",
+        "для",
+    }
+    return bool(words.intersection(re.findall(r"\w{3,}", topic.casefold())))
 
 
 def capture_message(
@@ -1232,12 +1254,26 @@ def capture_message(
                 ).fetchone()
             else:
                 origin = db.execute(
-                    """SELECT t.id FROM chat_turns t JOIN chat_dialogues d ON t.conversation=d.id
+                    """SELECT t.id,concat_ws(' ',t.question,t.content->>'answer',t.content->>'summary'),f.anchor IS NOT NULL
+                    FROM chat_turns t JOIN chat_dialogues d ON t.conversation=d.id
+                    LEFT JOIN chat_focus f ON f.conversation=d.id AND f.minutes=0
                     WHERE d.bot_id=%s AND d.owner_id=%s AND d.active AND d.private=%s
-                    AND t.message_id<%s AND t.status='done' AND NOT t.excluded
+                    AND t.message_id<%s AND t.status='done' AND NOT t.excluded AND t.created>%s
                     AND t.content->>'intent'<>'memory' ORDER BY t.message_id DESC LIMIT 1""",
-                    (key.bot_id, key.chat_id, private, key.message_id),
+                    (
+                        key.bot_id,
+                        key.chat_id,
+                        private,
+                        key.message_id,
+                        now - timedelta(hours=2),
+                    ),
                 ).fetchone()
+                if (
+                    origin
+                    and not origin[2]
+                    and not related_reminder(pending, origin[1])
+                ):
+                    origin = None
             if origin:
                 properties["chat_turn_ids"] = [str(origin[0])]
                 db.execute(

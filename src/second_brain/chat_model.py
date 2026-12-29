@@ -152,12 +152,12 @@ def generate(
         if total > remaining:
             return content | {"notice": STATES["budget"]}
         if total > Decimal("0.10"):
-            quote = [
-                str(total),
-                str(price),
-                day.strftime("%Y-%m"),
-                sha256(encoded).hexdigest(),
-            ]
+            quote = {
+                "maximum": str(total),
+                "generation": str(price),
+                "month": day.strftime("%Y-%m"),
+                "fingerprint": sha256(encoded).hexdigest(),
+            }
             if not approved or turn.content.get("approval") != quote:
                 return (
                     content
@@ -244,7 +244,16 @@ def generate(
         else cost(ai, model.level, turn.id)
     )
     if result.status != "ready" or result.value is None:
-        content.pop("pages", None)
+        if "pages" in content:
+            with psycopg.connect(ai.session.database) as db:
+                current = ai.lock(db)
+                if allowed(db) and ai.current_locked(db, current, search_id):
+                    return content | {
+                        "notice": "Ответ не получен. " + STATES[result.status],
+                        "epoch": [state.access_epoch, state.chat_epoch],
+                        "search_only": True,
+                    }
+            content.pop("pages")
         return content | {"notice": STATES[result.status]}
     check = chat_web.checked if query is not None else chat_sources.checked
     checked = check(result.value, payload)

@@ -474,3 +474,20 @@ def test_closing_a_parent_note_blocks_reply_preferences(tmp_path: Path) -> None:
     app.message("Посоветуй язык программирования", 7)
     assert "Python" not in str(wire.payload())
     assert "Python" not in app.message("/memory", 8).text
+
+
+def test_brief_request_changes_only_the_next_answer(tmp_path: Path) -> None:
+    from tests.integration.test_task_chat import ChatWire
+
+    wire = ChatWire()
+    wire.reply = {"answer": "Ароматная трава. " * 20 + "Последняя фраза."}
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    app.message("В этом ответе будь краток", 2)
+    app.message("/search розмарин", 3)
+    brief = app.message("Объясни базилик", 4)
+    assert "Ароматная трава" in brief.text and "Последняя фраза." not in brief.text
+    app.click(brief, "Подробнее")
+    assert "Последняя фраза." in app.messages[-1].text
+    assert "Последняя фраза." in app.message("Объясни укроп", 5).text
+    assert "короткие ответы" not in app.message("/memory", 6).text

@@ -111,12 +111,16 @@ def excluded(db: Connection, key: UUID) -> bool:
 
 
 def documents(
-    db: Connection, ai: AI, docs: dict[UUID, Document]
+    db: Connection, ai: AI, docs: dict[UUID, Document], *, completions: bool = False
 ) -> dict[UUID, Document]:
     from second_brain.chat_sources import provenance
 
     blocked = roots(db, ai)
-    blocked.update(k for k, d in docs.items() if chat_copy(d.fields))
+    blocked.update(
+        k
+        for k, d in docs.items()
+        if chat_copy(d.fields) and not (completions and d.kind == "task")
+    )
     if not blocked:
         return docs
     return {
@@ -266,6 +270,10 @@ def erase(db: Connection, ai: AI, dialogs: list[UUID]) -> None:
         """UPDATE chat_dialogues SET title=NULL,revision=revision+1 WHERE id IN
         (SELECT conversation FROM chat_turns WHERE id=ANY(%s::uuid[]))""",
         (ids,),
+    )
+    db.execute(
+        "UPDATE telegram_captures SET chat_plan=NULL WHERE chat_plan->'turns' ?| %s::text[]",
+        ([str(k) for k in ids],),
     )
     db.execute("DELETE FROM chat_turns WHERE id=ANY(%s::uuid[])", (ids,))
     db.execute(

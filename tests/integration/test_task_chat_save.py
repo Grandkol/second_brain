@@ -432,3 +432,175 @@ def test_saving_a_discussion_does_not_export_unrelated_memory_or_use_its_title(
     app.click(app.message("/save_chat", 3), "Вся переписка")
     body = str(app.read()["body"])
     assert "Объясни базилик" in body and "Python" not in body
+
+
+def test_one_shot_correction_protects_the_whole_draft_once(tmp_path: Path) -> None:
+    from tests.integration.test_task_search import answer
+
+    wire = ChatWire()
+    wire.reply = {"answer": "Купить семена"}
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    app.click(app.message("Составь план посадки", 2), "Создать задачи")
+    app.click(app.messages[-1], "Исправить")
+    correction = answer(
+        app, app.messages[-1], "Купить грунт\nКупить лопату\nПосадить укроп", 4
+    )
+    app.message("/save_private", 3)
+    app.feed(correction)
+    draft = app.messages[-1]
+    app.feed(correction)
+    app.click(draft, "Исключить 2")
+    app.click(app.messages[-1], "Подтвердить")
+    files = list(tmp_path.rglob("*.md"))
+    assert len(files) == 2 and all("private: true" in p.read_text() for p in files)
+    assert "Объяснение AI" in app.message("Объясни мирт", 5).text
+
+
+@pytest.mark.parametrize("tasks", [False, True])
+def test_interrupted_export_recovers_identity_and_undo(
+    tmp_path: Path, tasks: bool
+) -> None:
+    import os
+    from typing import Any
+    from unittest.mock import patch
+
+    wire = ChatWire()
+    wire.reply = {"answer": "Купить семена\nПосадить укроп"}
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    target = app.message("Составь план посадки", 2)
+    if tasks:
+        app.click(target, "Создать задачи")
+        target = app.messages[-1]
+
+    link = os.link
+
+    class PowerLoss(BaseException):
+        pass
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        link(*args, **kwargs)
+        raise PowerLoss
+
+    with patch("os.link", side_effect=interrupt), pytest.raises(PowerLoss):
+        app.click(target, "Подтвердить" if tasks else "Сохранить ответ")
+    (first,) = tmp_path.rglob("*.md")
+    raw = first.read_bytes()
+    app.restart()
+    app.restart()
+    assert first.read_bytes() == raw
+    assert len(list(tmp_path.rglob("*.md"))) == (2 if tasks else 1)
+    receipt = app.message("/save_chat", 3)
+    app.click(receipt, "Отменить действие")
+    if tasks:
+        assert all(
+            'status: "cancelled"' in p.read_text() for p in tmp_path.rglob("*.md")
+        )
+    else:
+        assert not first.exists()
+
+
+def test_bulk_deletion_never_revives_skipped_items(tmp_path: Path) -> None:
+    from tests.integration.test_task_search import record
+
+    a, b, c = [record(tmp_path / f"{name}.md", "Полив") for name in "ABC"]
+    app = Scenario(tmp_path)
+    listing = app.message("Удали всё по проекту Полив", 1)
+    original = a.read_bytes()
+    a.unlink()
+    app.click(listing, "Исключить 2")
+    revised = app.messages[-1]
+    assert "пропуск" in revised.text
+    a.write_bytes(original)
+    app.click(revised, "Подтвердить удаление")
+    assert a.is_file() and b.is_file() and not c.exists()
+
+
+def test_restoration_detects_conflict_copies_hidden_from_search(tmp_path: Path) -> None:
+    from tests.integration.test_task_search import record
+
+    a = record(tmp_path / "A.md", "Базилик")
+    original = a.read_bytes()
+    app = Scenario(tmp_path)
+    app.click(app.message("Удали всё по проекту Базилик", 1), "Подтвердить удаление")
+    receipt = app.messages[-1]
+    conflict = tmp_path / "B.sync-conflict-20260101.md"
+    conflict.write_bytes(original + b"\nmanual")
+    app.click(receipt, "Восстановить 1")
+    assert not a.exists() and "верс" in app.messages[-1].text
+    conflict.unlink()
+    app.click(receipt, "Восстановить 1")
+    assert a.read_bytes() == original
+
+
+def test_lost_deletion_report_can_be_reissued_after_restart(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from aiogram import Bot
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SendMessage
+
+    from tests.integration.test_task_search import record
+
+    a = record(tmp_path / "План.md", "Базилик")
+    original = a.read_bytes()
+    app = Scenario(tmp_path)
+    preview = app.message("Удали всё по проекту Базилик", 1)
+    failure = TelegramBadRequest(method=SendMessage(chat_id=1, text=""), message="test")
+    with patch.object(Bot, "send_message", side_effect=failure):
+        app.click(preview, "Подтвердить удаление")
+    assert not a.exists()
+    app.restart()
+    listing = app.message("/trash", 2)
+    assert "План.md" in listing.text
+    app.click(listing, "Восстановить 1")
+    assert a.read_bytes() == original and "План.md" not in app.message("/trash", 3).text
+
+
+def test_week_counts_completed_chat_reminders_locally(tmp_path: Path) -> None:
+    wire = ChatWire()
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    app.message("Объясни базилик", 2)
+    receipt = app.message("Напомни завтра в 11 проверить базилик", 3)
+    assert app.read()["chat_turn_ids"]
+    app.click(receipt, "Выполнено")
+    assert app.read()["status"] == "completed"
+    app.restart()
+    assert "Выполнено · 1" in app.message("Что сделано за неделю?", 4).text
+    app.message("Посоветуй базилик", 5)
+    assert "проверить" not in str(wire.bodies)
+
+
+def test_reminders_bind_only_recent_context_or_explicit_reply(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from tests.integration.test_task_search import answer
+
+    app = Scenario(tmp_path)
+    question = app.message("Объясни Redis", 1)
+    app.now += timedelta(days=30)
+    app.sent = app.now
+    receipt = app.message("Напомни завтра в 11 купить хлеб", 2)
+    assert "К обсуждению" not in visible(receipt)
+    assert "chat_turn_ids" not in app.read()
+    app.feed(answer(app, question, "Напомни завтра в 12 проверить Redis", 3))
+    assert "К обсуждению" in visible(app.messages[-1])
+    app.message("Объясни Redis", 4)
+    assert "К обсуждению" not in visible(app.message("Напомни завтра купить цветы", 5))
+
+
+def test_long_answer_expands_and_exports_verbatim(tmp_path: Path) -> None:
+    wire = ChatWire()
+    complete = "Ароматная трава. " * 65 + "Заключительная фраза."
+    wire.reply = {"answer": complete}
+    app = Scenario(tmp_path, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    reply = app.message("Объясни базилик", 2)
+    assert "Заключительная" not in reply.text
+    app.click(reply, "Подробнее")
+    assert "Заключительная фраза." in app.messages[-1].text
+    app.click(app.messages[-1], "Сохранить ответ")
+    assert complete in str(app.read()["body"])
+    assert len(wire.bodies) == 1

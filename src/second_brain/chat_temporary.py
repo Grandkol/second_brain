@@ -329,7 +329,7 @@ class Temporary:
                 bot,
                 ai,
                 session,
-                f"{title} · Максимум ${result['approval'][0]} · Остаток ${result['remaining']}",
+                f"{title} · Максимум ${result['approval']['maximum']} · Остаток ${result['remaining']}",
                 turn.progress,
                 approval=True,
             )

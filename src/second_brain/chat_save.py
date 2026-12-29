@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from dataclasses import asdict
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -15,6 +17,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     LinkPreviewOptions,
 )
+from psycopg.types.json import Jsonb
 
 from second_brain import (
     chat_archive,
@@ -22,8 +25,10 @@ from second_brain import (
     chat_history,
     chat_tasks,
     dialogues,
+    task_batches,
 )
 from second_brain.ai import AI
+from second_brain.ai_provider import Object
 from second_brain.chat_history import Turn
 from second_brain.privacy import privacy_mode
 from second_brain.search_documents import Document, scan
@@ -47,18 +52,39 @@ REQUESTS = {
 EDIT = "Ответьте на это сообщение полным исправленным текстом."
 
 
-def register(db: Connection, ai: AI, identifier: UUID, private: bool) -> None:
+def register(
+    ai: AI,
+    identifier: UUID,
+    private: bool,
+    mode: bool,
+    draft: Object,
+    progress: task_batches.Progress | None = None,
+) -> datetime:
+    # Commit the approved payload and every identity before touching the Vault.
+    created = ai.clock()
+    with psycopg.connect(ai.session.database) as journal:
+        journal.execute(
+            """INSERT INTO telegram_captures
+            (bot_id,chat_id,message_id,note_id,created,answered,private,voice_mode,chat_derived,chat_plan,batch,plan)
+            VALUES (%s,%s,nextval('collection_messages'),%s,%s,true,%s,%s,true,%s,%s,%s)""",
+            (
+                *ai.owner[:2],
+                identifier,
+                created,
+                private,
+                mode,
+                Jsonb(draft),
+                Jsonb(True) if progress else None,
+                Jsonb(asdict(progress)) if progress else None,
+            ),
+        )
+    return created
+
+
+def finish(db: Connection, identifier: UUID, recovered: bool) -> None:
     db.execute(
-        """INSERT INTO telegram_captures
-        (bot_id,chat_id,message_id,note_id,created,answered,private,voice_mode,chat_derived)
-        VALUES (%s,%s,nextval('collection_messages'),%s,%s,true,%s,%s,true)""",
-        (
-            *ai.owner[:2],
-            identifier,
-            ai.clock(),
-            private,
-            privacy_mode(db, *ai.owner[:2])[0],
-        ),
+        "UPDATE telegram_captures SET chat_plan=NULL,chat_recovered=%s WHERE note_id=%s",
+        (recovered, identifier),
     )
 
 
@@ -70,13 +96,24 @@ def write(
     title: str,
     body: str,
     turn_ids: list[str],
+    *,
+    created: datetime | None = None,
 ) -> Path:
-    register(db, ai, identifier, private)
+    recovered = created is not None
+    if not created:
+        created = register(
+            ai,
+            identifier,
+            private,
+            privacy_mode(db, *ai.owner[:2])[0],
+            {"title": title, "body": body, "turns": turn_ids},
+        )
     name, raw = save_document(
         ai.session.vault,
-        ai.clock(),
+        created,
         f"# {title}\n\n{body}",
         identifier,
+        resume=recovered,
         properties={
             "source": "chat",
             "chat_turn_ids": turn_ids,
@@ -85,7 +122,57 @@ def write(
     )
     path = Path("Inbox") / name
     record_creation(db, identifier, identifier, "note", path, raw)
+    finish(db, identifier, recovered)
     return path
+
+
+def recover(db: Connection, ai: AI) -> None:
+    from second_brain import chat_policy
+
+    if not chat_policy.ready(db, ai):
+        return
+    mode, _ = privacy_mode(db, *ai.owner[:2])
+    pending = db.execute(
+        """SELECT note_id,created,private,chat_plan FROM telegram_captures
+        WHERE bot_id=%s AND chat_id=%s AND voice_mode=%s AND chat_plan IS NOT NULL
+        AND NOT coalesce(plan ? 'undo',false) FOR UPDATE""",
+        (*ai.owner[:2], mode),
+    ).fetchall()
+    for identifier, created, private, draft in pending:
+        turns = draft["turns"]
+        anchor = chat_history.load(db, ai, UUID(turns[0]))
+        if not anchor:
+            continue
+        docs = scan(db, ai.session, chat=True).documents
+        visible = chat_archive.visible(db, ai, anchor.private, docs)
+        if not all(key in visible for key in turns):
+            continue
+        if "rows" in draft:
+            rows = [task_batches.Entry(**row) for row in draft["rows"]]
+            chat_tasks.publish(
+                db,
+                ai,
+                anchor,
+                private,
+                rows,
+                draft["version"],
+                identifier,
+                recovered=True,
+            )
+        else:
+            try:
+                write(
+                    db,
+                    ai,
+                    identifier,
+                    private,
+                    draft["title"],
+                    draft["body"],
+                    turns,
+                    created=created,
+                )
+            except (WriteFailure, AmbiguousNote):
+                continue
 
 
 def saved(identifier: UUID, text: str) -> Entry:
@@ -206,6 +293,18 @@ def selection(
     with psycopg.connect(ai.session.database) as db:
         ai.lock(db)
         mode, _ = privacy_mode(db, *ai.owner[:2])
+        if turn is None and action == "menu":
+            receipt = db.execute(
+                """UPDATE telegram_captures SET chat_recovered=false WHERE note_id=(
+                SELECT note_id FROM telegram_captures WHERE bot_id=%s AND chat_id=%s AND voice_mode=%s AND chat_recovered ORDER BY created LIMIT 1
+            ) RETURNING note_id""",
+                (*ai.owner[:2], mode),
+            ).fetchone()
+            if receipt:
+                return saved(
+                    receipt[0],
+                    "Запись после прерывания завершена. Проверьте файлы в Obsidian. Для нового сохранения повторите /save_chat.",
+                ), None
         private = turn.private if turn else mode
         conversation = turn.conversation if turn else dialogues.current(db, ai, mode)
         row = db.execute(
@@ -215,7 +314,7 @@ def selection(
         if not row:
             return Entry("Откройте диалог через /chats."), None
         title, revision = row
-        docs = scan(db, ai.session).documents
+        docs = scan(db, ai.session, chat=True).documents
         visible = chat_archive.visible(db, ai, private, docs)
         if turn is None:
             turn = next(
@@ -245,6 +344,9 @@ def selection(
                 [revision, [(str(t.id), t.content) for t in turns]], sort_keys=True
             )
         )
+        if version.startswith("closed."):
+            private = True
+            snapshot = "closed." + snapshot
         if version and version != snapshot:
             return Entry(chat.STALE), None
         if kind in ("answer", "tasks"):
@@ -350,7 +452,7 @@ def selection(
                 body.append(f"## Владелец · {stamp(ai, t)}\n\n{t.question}")
             # Use the same text as Telegram without persisting unused button tokens.
             with db.transaction(force_rollback=True):
-                response = chat.render(ai, t, connection=db)[0].render()[0]
+                response = chat.render(ai, t, connection=db, full=True)[0].render()[0]
             if response == chat.STALE:
                 return Entry(chat.STALE), None
             body.append(f"## Ассистент · {stamp(ai, t)}\n\n{response}")
@@ -406,7 +508,16 @@ async def correction(bot: Bot, ai: AI, message_id: int, text: str) -> None:
                 (*ai.owner[:2], message_id, ai.clock()),
             ).fetchone()
             if row and (turn := chat_history.load(db, ai, row[0])):
-                return turn, "edited:" + row[1].removeprefix("correct:")
+                _, kind, version = row[1].split(":")
+                mode, once = privacy_mode(db, *ai.owner[:2])
+                if once:
+                    db.execute(
+                        "UPDATE capture_privacy SET once=false WHERE bot_id=%s AND owner_id=%s",
+                        ai.owner[:2],
+                    )
+                if mode or once:
+                    version = "closed." + version.removeprefix("closed.")
+                return turn, f"edited:{kind}:{version}"
         return None
 
     if result := await asyncio.to_thread(claim):

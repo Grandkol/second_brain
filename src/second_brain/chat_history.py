@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -14,6 +14,13 @@ from second_brain.ai_provider import Object
 from second_brain.privacy import privacy_mode
 from second_brain.search_documents import Document
 from second_brain.task_versions import Connection
+
+
+def lock_startup(db: Connection) -> None:
+    # Schema changes and recovery touch chat and AI tables in opposite orders.
+    db.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('second_brain.startup',0))"
+    )
 
 
 def initialize(db: Connection) -> None:
@@ -42,6 +49,9 @@ def initialize(db: Connection) -> None:
           minutes integer NOT NULL DEFAULT 0, expires timestamptz)
     """)
     dialogues.initialize(db)
+    db.execute(
+        "ALTER TABLE chat_dialogues ADD COLUMN IF NOT EXISTS brief boolean NOT NULL DEFAULT false"
+    )
     chat_policy.initialize(db)
 
 
@@ -220,6 +230,10 @@ def register(
             )
         if chat_policy.ready(db, ai) and (fact := chat_memory.describe(question)):
             chat_memory.record(db, ai, identifier, private, fact)
+            if fact.get("observed"):
+                db.execute(
+                    "UPDATE chat_dialogues SET brief=true WHERE id=%s", (conversation,)
+                )
         return load(db, ai, identifier)
 
 
@@ -238,10 +252,12 @@ def accessible(db: Connection, ai: AI, state: Account, turn: Turn) -> bool:
     epoch = turn.content.get("epoch")
     if not epoch:
         return True
+    job = uuid5(turn.id, "web") if turn.content.get("search_only") else turn.id
     return (
         state.chat
+        and (not turn.content.get("pages") or state.web)
         and state.chat_epoch == epoch[1]
-        and ai.current_locked(db, state._replace(access_epoch=epoch[0]), turn.id)
+        and ai.current_locked(db, state._replace(access_epoch=epoch[0]), job)
     )
 
 
@@ -260,6 +276,19 @@ def finish(ai: AI, turn: Turn, progress: int, content: Object) -> Turn | None:
                 (turn.id,),
             )
             return None
+        if (
+            "approval" not in content
+            and any(
+                content.get(k)
+                for k in ("answer", "quote", "refs", "summary", "timeline")
+            )
+            and db.execute(
+                """UPDATE chat_dialogues SET brief=false WHERE id=%s AND brief
+               AND EXISTS(SELECT FROM chat_turns WHERE id=%s AND status='pending')""",
+                (turn.conversation, turn.id),
+            ).rowcount
+        ):
+            content["brief"] = True
         if db.execute(
             """UPDATE chat_turns SET progress=%s, content=%s, status=%s
                WHERE bot_id=%s AND owner_id=%s AND id=%s AND status='pending'""",
@@ -279,8 +308,12 @@ def finish(ai: AI, turn: Turn, progress: int, content: Object) -> Turn | None:
 def recover(ai: AI) -> None:
     """Never replay interrupted provider calls or uncertain Telegram deliveries."""
     with psycopg.connect(ai.session.database) as db:
+        lock_startup(db)
         ai.lock(db)
         chat_policy.recover(db, ai)
+        from second_brain import chat_save
+
+        chat_save.recover(db, ai)
         db.execute(
             """UPDATE chat_turns SET status='interrupted' WHERE bot_id=%s AND owner_id=%s AND status='pending'""",
             ai.owner[:2],

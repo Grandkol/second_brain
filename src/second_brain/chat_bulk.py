@@ -9,8 +9,10 @@ from uuid import UUID, uuid4
 
 import psycopg
 from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from psycopg.types.json import Jsonb
+from ruamel.yaml.error import YAMLError
 
 from second_brain import chat_policy, dialogues
 from second_brain.ai import AI
@@ -20,9 +22,9 @@ from second_brain.search_documents import Document, scan
 from second_brain.summary_pages import Entry
 from second_brain.task_versions import Connection
 from second_brain.task_write import replace_document
-from second_brain.tasks import read_task
+from second_brain.tasks import fit, frontmatter, read_task
 from second_brain.undo import remove_note
-from second_brain.vault import publish_file, read_document
+from second_brain.vault import publish_file, read_document, walk_active
 
 REQUEST = re.compile(r"(?i)удали вс[её] по проекту(?:\s+([^?\n]+))?")
 CALLBACK = re.compile(r"bulkchat:([0-9a-f]{32}):(confirm|cancel|restore|[0-9]{1,2})")
@@ -73,6 +75,27 @@ def trash(db: Connection, ai: AI, doc: Document) -> UUID:
     return token
 
 
+def copies(vault: Path, identifier: UUID) -> set[Path]:
+    # The search index deliberately omits conflicts and duplicate UUIDs.
+    matches = set()
+    for root, _, names in walk_active(vault):
+        for name in names:
+            if not name.lower().endswith(".md"):
+                continue
+            path = (root / name).relative_to(vault)
+            raw = read_document(vault, path)
+            if not raw.removeprefix(b"\xef\xbb\xbf").startswith((b"---\n", b"---\r\n")):
+                continue
+            try:
+                fields, _ = frontmatter(raw)
+                if fields.get("id") and UUID(str(fields["id"])) == identifier:
+                    matches.add(path)
+            except (ValueError, TypeError, YAMLError, AttributeError, RecursionError):
+                if identifier.hex.encode() in raw.lower().replace(b"-", b""):
+                    raise OSError("Unverified identity") from None
+    return matches
+
+
 def process(
     ai: AI, topic: str, message: int, token: UUID | None, action: str
 ) -> tuple[Entry, list[UUID]]:
@@ -81,6 +104,24 @@ def process(
         mode, _ = privacy_mode(db, *ai.owner[:2])
         if not chat_policy.ready(db, ai):
             return Entry(chat_policy.PAUSED), []
+        if action == "list":
+            rows = db.execute(
+                """SELECT token,path FROM chat_deletions WHERE bot_id=%s AND owner_id=%s
+                AND private=%s AND contents IS NOT NULL AND expires>%s ORDER BY expires DESC,token LIMIT 11 OFFSET %s""",
+                (*ai.owner[:2], mode, ai.clock(), (message - 1) * 10),
+            ).fetchall()
+            if not rows:
+                return Entry("В корзине нет файлов на этой странице."), []
+            paths = ["Корзина · 90 дней с момента удаления"]
+            buttons = []
+            for n, (restore_id, path_name) in enumerate(rows[:10], 1):
+                paths.append(f"{n}. " + fit(path_name, 320))
+                buttons.append([button(f"Восстановить {n}", restore_id, "restore")])
+            if len(rows) > 10:
+                paths.append(f"Следующая страница · /trash {message + 1}")
+            return Entry(
+                "\n".join(paths), InlineKeyboardMarkup(inline_keyboard=buttons)
+            ), [r[0] for r in rows[:10]]
         docs = scan(db, ai.session).documents
         targets: list[list[str]] = []
         if token:
@@ -94,14 +135,27 @@ def process(
             if row[2]:
                 path = Path(row[1])
                 identifier = UUID(row[0][0])
-                if action != "restore" or identifier in docs:
+                db.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                    (str(identifier),),
+                )
+                if action != "restore" or copies(ai.session.vault, identifier):
                     return Entry("Файл уже существует. Проверьте версии."), []
                 if path.parent.parts:
                     publish_file(ai.session.vault, path, row[2])
                 else:
                     replace_document(ai.session.vault, path, None, row[2])
                 doc = scan(db, ai.session).documents.get(identifier)
-                if doc and doc.kind == "task":
+                if (
+                    not doc
+                    or doc.path != path
+                    or copies(ai.session.vault, identifier) != {path}
+                    or read_document(ai.session.vault, path) != row[2]
+                ):
+                    return Entry(
+                        "Не удалось подтвердить восстановление. Проверьте версии. Копия в корзине сохранена."
+                    ), []
+                if doc.kind == "task":
                     reconcile(
                         db, *ai.owner[:2], read_task(ai.session.vault, path), ai.clock()
                     )
@@ -161,6 +215,7 @@ def process(
         bindings = []
         new = uuid4()
         retry = []
+        selected = []
         for index, (item, expected) in enumerate(targets, 1):
             current, name = available.get(item, ("", "Объект недоступен"))
             label = f"{index}. {name}"
@@ -169,7 +224,8 @@ def process(
                 continue
             if not confirm:
                 lines.append(label)
-                options.append([button(f"Исключить {index}", new, str(index))])
+                selected.append([item, expected])
+                options.append([button(f"Исключить {index}", new, str(len(selected)))])
                 continue
             identifier = UUID(item)
             if expected.startswith("dialogue-"):
@@ -187,10 +243,12 @@ def process(
                         [button(f"Восстановить {index}", receipt, "restore")]
                     )
                     lines.append(label + " · в корзине")
+        if not confirm and not selected:
+            return Entry("\n".join(lines)), []
         if confirm:
             header = "Результат удаления. Файлы в корзине доступны 90 дней."
         else:
-            header = "Проверьте состав. Удалятся указанные диалоги целиком и файлы Markdown. Вложения, спорные версии и другой режим исключены. Файлы попадут в корзину на 90 дней. Сообщения Telegram, данные у провайдеров, резервные копии до ротации и расходы сохранятся."
+            header = "Проверьте состав. Удалятся указанные диалоги целиком и файлы Markdown. Вложения, спорные версии и другой режим исключены. Файлы попадут в корзину /trash на 90 дней. Сообщения Telegram, данные у провайдеров, резервные копии до ротации и расходы сохранятся."
             options.append(
                 [
                     button("Подтвердить удаление", new, "confirm"),
@@ -209,7 +267,7 @@ def process(
                     *ai.owner[:2],
                     mode,
                     ai.clock() + timedelta(minutes=15),
-                    Jsonb(retry or targets),
+                    Jsonb(retry or selected),
                 ),
             )
         text = header + "\n" + "\n".join(lines)
@@ -238,12 +296,16 @@ async def handle(
             "Не удалось проверить файлы. Сверьте версии в Obsidian.",
         )
         return
-    sent = await bot.send_message(
-        ai.session.owner_id,
-        entry.text,
-        reply_markup=entry.markup,
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
+    try:
+        sent = await bot.send_message(
+            ai.session.owner_id,
+            entry.text,
+            reply_markup=entry.markup,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except TelegramAPIError:
+        # A fresh /trash listing can bind restore buttons again.
+        return
 
     def bind() -> None:
         with psycopg.connect(ai.session.database) as db:

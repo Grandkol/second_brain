@@ -29,6 +29,7 @@ class Document:
     body: str
     private: bool = False
     sources: tuple[UUID, ...] = ()
+    unverified: bool = False
 
     @property
     def kind(self) -> str:
@@ -219,7 +220,7 @@ def scan(
     documents: dict[UUID, Document] = {}
     seen: set[UUID] = set()
     incomplete = False
-    verified = (
+    verified: dict[UUID, str] = (
         dict(
             db.execute(
                 "SELECT task_id,version FROM task_heads WHERE bot_id=%s AND owner_id=%s",
@@ -318,9 +319,12 @@ def scan(
                     or not open_folder(vault, path.parent)
                     or (
                         chat
-                        and (identifier in verified or fields.get("type") == "task")
+                        and identifier in verified
                         and verified.get(identifier) != sha256(raw).hexdigest()
                     ),
+                    unverified=chat
+                    and fields.get("type") == "task"
+                    and identifier not in verified,
                 )
             except (
                 OSError,

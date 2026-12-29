@@ -353,3 +353,34 @@ def test_web_no_verified_pages_stops_before_answer_and_settles_search(
     report = app.message("/budget", 4).text
     assert "Резерв $0,00" in report and "Потрачено $0,06" in report
     assert len(queries) == 1 and not wire.bodies
+
+
+def test_approved_search_keeps_verified_links_when_answer_fails(tmp_path: Path) -> None:
+    from typing import Any
+
+    url = "https://public.invalid/redis"
+    queries = []
+
+    def search(query: str, timeout: float) -> list[dict[str, str]]:
+        queries.append(query)
+        return [{"url": url, "snippet": "Новая версия Redis"}]
+
+    def unavailable(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+        return 503, {}
+
+    web = Web("lookup", Decimal("0.06"), search, addresses)
+    app = Scenario(
+        tmp_path,
+        provider=replace(ChatWire().provider("0.05"), transport=unavailable, web=web),
+    )
+    app.message("/ai чат вкл", 1)
+    app.message("/ai интернет вкл", 2)
+    quote = app.message(REQUEST, 3)
+    assert "$0,11" in quote.text and not queries
+    app.click(quote, "Продолжить")
+    result = app.messages[-1]
+    assert [e.url for e in result.entities or [] if e.url] == [url]
+    assert "2026-10-06" in result.text and "ответ" in result.text.lower()
+    app.restart()
+    assert url in app.message("/chats", 4).text
+    assert len(queries) == 1

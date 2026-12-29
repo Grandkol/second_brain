@@ -198,9 +198,12 @@ def select(ai: AI, turn: Turn, *, temporary: bool = False) -> Object:
         indexed = indexed_words(db, session)
         waiting = knowledge.waiting_sources(db, session)
         partial = snapshot.incomplete or bool(waiting)
+        completions = chat_web.direct(query) is None and bool(WEEK.search(query))
         available = {
             k: d
-            for k, d in chat_policy.documents(db, ai, snapshot.documents).items()
+            for k, d in chat_policy.documents(
+                db, ai, snapshot.documents, completions=completions
+            ).items()
             if not any(
                 UUID(parent) in waiting for parent in provenance(snapshot.documents, d)
             )
@@ -212,7 +215,7 @@ def select(ai: AI, turn: Turn, *, temporary: bool = False) -> Object:
                 content["intent"] = "continuation"
                 return content
         if chat_web.direct(query) is None:
-            if WEEK.search(query):
+            if completions:
                 return content | week(ai, db, available, partial)
             if not temporary:
                 chat_topics.select(db, ai, turn, available, content)
@@ -287,7 +290,12 @@ def current(db: Connection, ai: AI, content: Object) -> dict[UUID, Document] | N
         return None
     if not any(content.get(key) for key in ("refs", "origins", "bases")):
         return {}
-    docs = chat_policy.documents(db, ai, scan(db, ai.session, chat=True).documents)
+    docs = chat_policy.documents(
+        db,
+        ai,
+        scan(db, ai.session, chat=True).documents,
+        completions=content.get("intent") == "week",
+    )
     if not valid(docs, knowledge.waiting_sources(db, ai.session), content):
         return None
     if origins := content.get("origins"):
@@ -305,12 +313,17 @@ def current(db: Connection, ai: AI, content: Object) -> dict[UUID, Document] | N
 def payload(turn: Turn, content: Object, docs: dict[UUID, Document]) -> Object:
     sources: list[Object] = []
     for ref in content["refs"]:
-        if ref["private"] or ref["field"] not in (
-            "body",
-            "author",
-            "comment",
-            "meta.transcript",
-            "meta.comment",
+        if (
+            ref["private"]
+            or any(docs[UUID(k)].unverified for k in ref["versions"])
+            or ref["field"]
+            not in (
+                "body",
+                "author",
+                "comment",
+                "meta.transcript",
+                "meta.comment",
+            )
         ):
             continue
         text = fragment(docs[UUID(ref["id"])], ref)[:500]
