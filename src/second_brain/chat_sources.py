@@ -1,7 +1,9 @@
 """Scope the local index before ranking and resolve citations against current Markdown."""
 
 import re
+from datetime import datetime, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import psycopg
 
@@ -9,6 +11,7 @@ from second_brain import knowledge
 from second_brain.ai import AI, restricted
 from second_brain.ai_provider import Object
 from second_brain.chat_history import Turn
+from second_brain.preferences import read_preferences
 from second_brain.search import LABELS
 from second_brain.search_documents import (
     Document,
@@ -18,6 +21,7 @@ from second_brain.search_documents import (
     scan,
 )
 from second_brain.search_semantic import encode_query, matches
+from second_brain.series import exception_map
 from second_brain.task_versions import Connection
 
 SECRET = re.compile(
@@ -91,13 +95,65 @@ def fragment(doc: Document, ref: Object) -> str:
     )
 
 
+WEEK = re.compile(r"(?i)(?:сдела|выполн|заверш|прогресс).*?(?:недел|(?:семь|7) дней)")
+
+
+def week(ai: AI, db: Connection, docs: dict[UUID, Document], partial: bool) -> Object:
+    zone = ZoneInfo(read_preferences(db, *ai.owner[:2], ai.zone).zone)
+    today = ai.clock().astimezone(zone).date()
+    first = today - timedelta(days=6)
+    refs: list[Object] = []
+    missing = False
+    for doc in docs.values():
+        if doc.kind != "task":
+            continue
+        fields = doc.fields
+        # scan enforces unique task IDs, exception_map canonicalizes occurrence keys.
+        events = (
+            {
+                original: entry["completed"]
+                for original, entry in exception_map(fields).items()
+                if "completed" in entry
+            }
+            if fields.get("repeat")
+            else {}
+        )
+        if fields["status"] == "completed" and not fields.get("repeat"):
+            events[""] = str(fields.get("completed_at", ""))
+        for original, stamp in events.items():
+            try:
+                when = datetime.fromisoformat(stamp)
+                if when.tzinfo is None:
+                    raise ValueError
+                local = when.astimezone(zone)
+            except (ValueError, OverflowError):
+                missing = True
+                continue
+            if first <= local.date() <= today:
+                passage = Passage("body", "", 0, len(doc.body), doc.body)
+                ref = citation(docs, doc, passage, zone.key)
+                event = local.strftime("%d.%m %H:%M")
+                if original:
+                    event += " · экземпляр " + original
+                refs.append(ref | {"event": event})
+    summary = (
+        f"Выполнено · {len(refs)}\n{first:%d.%m.%Y} – {today:%d.%m.%Y} · {zone.key}"
+    )
+    if missing:
+        summary += "\nИтог неполный. Выполнения без даты не учтены."
+    return {
+        "intent": "week",
+        "summary": summary,
+        "refs": sorted(refs, key=lambda r: r["private"]),
+        "partial": partial,
+    }
+
+
 def select(ai: AI, turn: Turn) -> Object:
     session = ai.session
     query = turn.question
     purpose = intent(query)
     content: Object = {"intent": purpose, "refs": [], "partial": False}
-    if purpose == "explanation":
-        return content
     terms = [
         w
         for w in re.findall(r"[\w+-]{3,}", query.casefold())
@@ -131,23 +187,47 @@ def select(ai: AI, turn: Turn) -> Object:
             "стоит",
         }
     ][:12]
-    vector = encode_query(session, query)
-    with psycopg.connect(session.database, autocommit=True) as db:
+    from second_brain import chat_archive, chat_topics, chat_web
+
+    with psycopg.connect(session.database) as db:
         snapshot = scan(db, session)
         indexed = indexed_words(db, session)
         waiting = knowledge.waiting_sources(db, session)
         partial = snapshot.incomplete or bool(waiting)
+        available = {
+            k: d
+            for k, d in snapshot.documents.items()
+            if not any(
+                UUID(parent) in waiting for parent in provenance(snapshot.documents, d)
+            )
+        }
+        parent = turn.content.get("parent")
+        if parent:
+            content.update(origins=[parent], history_private=turn.private)
+            if parent not in chat_archive.visible(db, ai, turn.private, available):
+                content["intent"] = "continuation"
+                return content
+        if chat_web.direct(query) is None:
+            if WEEK.search(query):
+                return content | week(ai, db, available, partial)
+            chat_topics.select(db, ai, turn, available, content)
+            if content["intent"] in (
+                "choice",
+                "project",
+                "explanation",
+                "continuation",
+                "timeline",
+            ):
+                content["partial"] = partial
+                return content
+    vector = encode_query(session, query)
+    with psycopg.connect(session.database, autocommit=True) as db:
         refs = []
         for private in (False, True):
             scope = {
                 key: d
-                for key, d in snapshot.documents.items()
-                if (d.kind in LABELS or d.kind == "task")
-                and d.private == private
-                and not any(
-                    UUID(parent) in waiting
-                    for parent in provenance(snapshot.documents, d)
-                )
+                for key, d in available.items()
+                if (d.kind in LABELS or d.kind == "task") and d.private == private
             }
             hits, warning = matches(db, session, query, scope, vector, terms)
             partial = (
@@ -181,16 +261,28 @@ def guard(ai: AI, docs: dict[UUID, Document], content: Object) -> list[int]:
     return [(ai.session.vault / path).stat().st_ctime_ns for path in sorted(paths)]
 
 
-def current(db: Connection, ai: AI, content: Object) -> dict[UUID, Document] | None:
-    if not content.get("refs"):
-        return {}
-    docs = scan(db, ai.session).documents
-    waiting = knowledge.waiting_sources(db, ai.session)
+def valid(docs: dict[UUID, Document], waiting: set[UUID], content: Object) -> bool:
     for ref in content["refs"]:
         if any(UUID(parent) in waiting for parent in ref["versions"]):
-            return None
+            return False
         doc = docs.get(UUID(ref["id"]))
         if doc is None or provenance(docs, doc) != ref["versions"]:
+            return False
+    return True
+
+
+def current(db: Connection, ai: AI, content: Object) -> dict[UUID, Document] | None:
+    if not content.get("refs") and not content.get("origins"):
+        return {}
+    docs = scan(db, ai.session).documents
+    if not valid(docs, knowledge.waiting_sources(db, ai.session), content):
+        return None
+    if origins := content.get("origins"):
+        from second_brain import chat_archive
+
+        if not set(origins).issubset(
+            chat_archive.visible(db, ai, content["history_private"], docs)
+        ):
             return None
     if "guard" in content and guard(ai, docs, content) != content["guard"]:
         return None

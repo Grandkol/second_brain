@@ -199,7 +199,7 @@ def create_dispatcher(
     if speech:
         speech.validate(vault)
     dispatcher = Dispatcher(disable_fsm=True)
-    search = SearchChat(clock, zone)
+    search = SearchChat(clock, zone, provider)
     categories = tuple(
         name.strip()
         for name in os.getenv("MATERIAL_CATEGORIES", "").split(",")

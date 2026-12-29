@@ -3,7 +3,7 @@
 import asyncio
 import re
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -18,8 +18,15 @@ from aiogram.types import (
 )
 from aiogram.utils.formatting import Text, TextLink, as_list
 
+from second_brain import (
+    chat_archive,
+    chat_model,
+    chat_sources,
+    chat_topics,
+    chat_web,
+    dialogues,
+)
 from second_brain import chat_history as history
-from second_brain import chat_model, chat_sources, chat_web, dialogues
 from second_brain.ai import AI, dollars
 from second_brain.ai_provider import Object
 from second_brain.articles import accept, register_article
@@ -120,9 +127,12 @@ def render(
             lines.append(Text("Интернет · поиск ", content["checked_at"]))
             for index, page in enumerate(pages, 1):
                 address = page["url"]
-                date = " · публикация " + page["date"] if page["date"] else ""
+                publication = " · публикация " + page["date"] if page["date"] else ""
                 lines.append(
-                    Text(TextLink(f"{index}. " + fit(address, 160), url=address), date)
+                    Text(
+                        TextLink(f"{index}. " + fit(address, 160), url=address),
+                        publication,
+                    )
                 )
                 label = "Сохранить ссылку" + (f" {index}" if len(pages) > 1 else "")
                 rows.append(
@@ -148,27 +158,106 @@ def render(
                 )
         if not start and (quote := content.get("quote")):
             lines.append(Text("Ваши слова · ", fit(quote, 550)))
-        elif not start and decision:
+        elif (
+            not start
+            and decision
+            and content["intent"] not in ("timeline", "continuation", "choice")
+        ):
             lines.append(Text("В доступных материалах ответа нет."))
+        if not start and content.get("summary"):
+            lines.append(Text(content["summary"]))
         refs = content["refs"]
         if refs and content.get("pages"):
             lines.append(Text("Собственная база"))
+        choice = content["intent"] == "choice"
+        if choice:
+            lines.append(Text("Выберите проект."))
         locked = False
-        for i, ref in enumerate(refs[start : start + 5], start):
+        events = content.get("timeline")
+        if events is None:
+            events = [{"ref": i} for i in range(len(refs))]
+        for n, event in enumerate(events[start : start + 5], start + 1):
+            label = ""
+            if "label" in event:
+                stamp = (
+                    date.fromisoformat(event["date"]).strftime("%d.%m.%Y")
+                    if event["date"]
+                    else "дата неизвестна"
+                )
+                label = f"{event['label']} · {stamp} · "
+                if event["label"] == "Принято":
+                    label += "Ваши слова · "
+            if "turn" in event:
+                origin = history.load(db, ai, UUID(event["turn"]))
+                if origin:
+                    lines.append(Text(label, fit(origin.question, 410)))
+                    rows.append(
+                        [
+                            button(
+                                db,
+                                ai,
+                                turn,
+                                turn.progress,
+                                f"Реплика {n}",
+                                f"origin:{event['turn']}",
+                            )
+                        ]
+                    )
+                    if n == 1:
+                        rows.append(
+                            [
+                                button(
+                                    db,
+                                    ai,
+                                    turn,
+                                    turn.progress,
+                                    "Продолжить тему",
+                                    f"resume:{event['turn']}",
+                                )
+                            ]
+                        )
+                continue
+            i = event["ref"]
+            ref = refs[i]
             if ref["private"] and not locked:
                 lines.append(Text("🔒 Только локально"))
                 locked = True
             doc = docs[UUID(ref["id"])]
             title = fit(display_title(doc), 100 if content.get("pages") else 180)
+            if choice:
+                title = f"{i + 1}. " + title
+            if ref.get("event"):
+                title = fit(title, 100) + " · " + ref["event"]
             if doc.url:
                 lines.append(TextLink(title, url=doc.url))
             else:
                 quote = chat_sources.fragment(doc, ref)
                 lines.append(
-                    Text(title, " · ", fit(quote, 245 if content.get("pages") else 420))
+                    Text(
+                        label,
+                        title,
+                        " · ",
+                        fit(quote, 245 if content.get("pages") else 420),
+                    )
                 )
-                rows.append([button(db, ai, turn, turn.progress, title, f"source:{i}")])
-        if start + 5 < len(refs):
+                if choice:
+                    rows.append(
+                        [
+                            button(
+                                db,
+                                ai,
+                                turn,
+                                turn.progress,
+                                f"Проект {i + 1}",
+                                f"project:{i}",
+                            )
+                        ]
+                    )
+                else:
+                    rows.append(
+                        [button(db, ai, turn, turn.progress, title, f"source:{i}")]
+                    )
+        if start + 5 < len(events):
             rows.append(
                 [button(db, ai, turn, turn.progress, "Подробнее", f"more:{start + 5}")]
             )
@@ -184,6 +273,48 @@ def render(
             rows.append(
                 [button(db, ai, turn, turn.progress, "Искать в интернете", "web")]
             )
+        if (
+            not start
+            and turn.status == "done"
+            and not choice
+            and content["intent"] != "week"
+        ):
+            if chat_topics.pinned(db, ai, turn):
+                lines.append(Text("📌 Закреплённая тема"))
+                rows.append([button(db, ai, turn, turn.progress, "Открепить", "unpin")])
+            else:
+                rows.append(
+                    [button(db, ai, turn, turn.progress, "Закрепить тему", "pin:120")]
+                )
+            if reopen and not content.get("timeline"):
+                rows.append(
+                    [button(db, ai, turn, turn.progress, "Продолжить тему", "resume")]
+                )
+            if (
+                content["intent"] == "continuation"
+                and not refs
+                and not content.get("summary")
+            ):
+                lines.append(Text("В доступных материалах ответа нет."))
+            if content["intent"] != "timeline" and (origins := content.get("origins")):
+                prior = history.load(db, ai, UUID(origins[0]))
+                if prior:
+                    if prior.content.get("statement"):
+                        lines.insert(0, Text("Принято · ", fit(prior.question, 240)))
+                    elif not events:
+                        lines.append(Text("Тема · ", fit(prior.question, 180)))
+                    rows.append(
+                        [
+                            button(
+                                db,
+                                ai,
+                                turn,
+                                turn.progress,
+                                "К обсуждению",
+                                f"origin:{prior.id}",
+                            )
+                        ]
+                    )
         if not lines:
             lines.append(Text("В доступных материалах ответа нет."))
         if turn.content["partial"]:
@@ -463,6 +594,55 @@ def action(ai: AI, message_id: int, token: UUID) -> tuple[Turn, str] | None:
             (token, message_id, ai.clock()),
         ).fetchone()
         if row and (turn := history.load(db, ai, row[0])):
+            command = row[1]
+            if command.startswith(("origin:", "resume:")):
+                if resolve(db, ai, turn) is None:
+                    return None
+                original = history.load(db, ai, UUID(command.split(":")[1]))
+                if (
+                    not original
+                    or resolve(db, ai, original) is None
+                    or original.private != privacy_mode(db, *ai.owner[:2])[0]
+                ):
+                    return None
+                if command.startswith("resume:"):
+                    if not db.execute(
+                        "DELETE FROM chat_buttons WHERE token=%s", (token,)
+                    ).rowcount:
+                        return None
+                    chat_archive.resume(db, ai, original)
+                    return original, "resume"
+                return original, "origin"
+            if command in ("resume", "unpin") or command.startswith(
+                ("pin:", "project:")
+            ):
+                if (
+                    turn.status != "done"
+                    or (docs := resolve(db, ai, turn)) is None
+                    or privacy_mode(db, *ai.owner[:2])[0] != turn.private
+                ):
+                    return None
+                if not db.execute(
+                    "DELETE FROM chat_buttons WHERE token=%s", (token,)
+                ).rowcount:
+                    return None
+                if command == "resume":
+                    chat_archive.resume(db, ai, turn)
+                elif command == "unpin":
+                    if not chat_topics.pinned(db, ai, turn):
+                        return None
+                    db.execute(
+                        "DELETE FROM chat_focus WHERE conversation=%s",
+                        (turn.conversation,),
+                    )
+                elif command.startswith("pin:"):
+                    chat_topics.pin(db, ai, turn, int(command.split(":")[1]))
+                elif turn.content["intent"] == "choice":
+                    turn = chat_topics.choose(
+                        db, ai, turn, int(command.split(":")[1]), docs
+                    )
+                else:
+                    return None
             if row[1] == "web" or row[1].startswith("bookmark:"):
                 if turn.status != "done" or resolve(db, ai, turn) is None:
                     return None
@@ -516,6 +696,48 @@ async def choose(bot: Bot, ai: AI, message_id: int, data: str) -> None:
         text = STALE
         if selected:
             turn, command = selected
+            if command == "origin":
+                await reopen(bot, ai, turn)
+                return
+            if command.startswith("project:"):
+                await edit(bot, ai, turn, message_id)
+                return
+            if command == "unpin":
+                await bot.send_message(ai.session.owner_id, "Тема откреплена.")
+                return
+            if command.startswith("pin:"):
+                with psycopg.connect(ai.session.database) as db:
+                    options = [
+                        button(db, ai, turn, message_id, label, f"pin:{minutes}")
+                        for minutes, label in chat_topics.DURATIONS.items()
+                    ]
+                    options.append(
+                        button(db, ai, turn, message_id, "Открепить", "unpin")
+                    )
+                sent = await bot.send_message(
+                    ai.session.owner_id,
+                    "📌 "
+                    + fit(turn.question, 150)
+                    + " · "
+                    + chat_topics.DURATIONS[int(command.split(":")[1])],
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[options[:3], options[3:]]
+                    ),
+                )
+                await asyncio.to_thread(
+                    rebind,
+                    ai,
+                    turn,
+                    InlineKeyboardMarkup(inline_keyboard=[options]),
+                    sent.message_id,
+                )
+                return
+            if command == "resume":
+                await bot.send_message(
+                    ai.session.owner_id,
+                    "Продолжаем диалог · " + fit(turn.question, 180),
+                )
+                return
             if command == "web" and turn.progress:
                 # The original bot message is the stable delivery id of this one-off action.
                 query = turn.content.get("draft") or turn.question

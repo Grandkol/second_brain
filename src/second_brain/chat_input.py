@@ -10,7 +10,7 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from second_brain import chat, chat_web
+from second_brain import chat, chat_decisions, chat_web
 from second_brain.ai import AI
 from second_brain.delivery import Capture, MessageKey, register_capture
 from second_brain.intent import ACTION, local_intent
@@ -21,7 +21,7 @@ from second_brain.task_batches import mixed_parts
 
 QUESTION = re.compile(
     r"(?i)^(?:а\s+)?(?:(?:в|на|с|о|из|по|для|у)\s+)?"
-    r"(?:что|чем|чего|чему|кто|кого|кем|кому|как|како[йемюя]|какая|какие|каких|каким|какую|"
+    r"(?:что|ч[её]м|чего|чему|кто|кого|кем|кому|как|како[йемюя]|какая|какие|каких|каким|какую|"
     r"подробнее|где|куда|когда|сколько|зачем|почему|насч[её]т|помнишь|можно ли|стоит ли|есть ли|"
     r"объясни|сравни|сопоставь|проанализируй|разбери|посоветуй|порекомендуй|расскажи|составь план)\b"
 )
@@ -82,7 +82,12 @@ async def route(
         and local_intent(text) != "task"
         and not re.match(r"(?i)(?:заметка|идея|мысль|напомни)\b", text)
     )
-    if web or QUESTION.match(text) or followup or target == "prompt":
+    confirmation = (
+        chat_decisions.CONFIRM.match(text)
+        and local_intent(text) != "task"
+        and await asyncio.to_thread(chat_decisions.responding, ai)
+    )
+    if web or QUESTION.match(text) or followup or target == "prompt" or confirmation:
         await chat.ask(
             bot,
             ai,

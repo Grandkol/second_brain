@@ -33,7 +33,13 @@ def initialize(db: Connection) -> None:
         CREATE TABLE IF NOT EXISTS chat_buttons (
             token uuid PRIMARY KEY, turn_id uuid REFERENCES chat_turns(id) ON DELETE CASCADE,
             message_id bigint NOT NULL, action text NOT NULL, expires timestamptz NOT NULL
-        )
+        );
+        CREATE TABLE IF NOT EXISTS chat_vectors(
+          turn_id uuid REFERENCES chat_turns(id) ON DELETE CASCADE,
+          model text, embedding vector(384) NOT NULL, PRIMARY KEY(turn_id,model));
+        CREATE TABLE IF NOT EXISTS chat_focus(
+          conversation uuid PRIMARY KEY, anchor uuid REFERENCES chat_turns(id) ON DELETE CASCADE,
+          minutes integer NOT NULL DEFAULT 0, expires timestamptz)
     """)
     dialogues.initialize(db)
 
@@ -109,7 +115,8 @@ def register(
             and not prompt
             and reply_to is None
             and re.match(
-                r"(?i)^(?:а |подробнее\b|почему[?!.]*$|объясни подробнее)", question
+                r"(?i)^(?:а |подтверждаю |выбираю |теперь я |принимаю |подробнее\b|почему[?!.]*$|объясни подробнее)",
+                question,
             )
         ):
             previous = db.execute(
@@ -263,6 +270,7 @@ def invalidate(db: Connection, identifier: UUID) -> None:
         (identifier,),
     )
     db.execute("DELETE FROM chat_buttons WHERE turn_id=%s", (identifier,))
+    db.execute("DELETE FROM chat_vectors WHERE turn_id=%s", (identifier,))
 
 
 def invalidate_changed(
@@ -282,7 +290,8 @@ def invalidate_changed(
             SELECT FROM jsonb_array_elements(content->'refs') ref
             WHERE NOT (%s::jsonb @> (ref->'versions'))
         ) RETURNING id
-    ) DELETE FROM chat_buttons WHERE turn_id IN (SELECT id FROM invalid)""",
+    ), removed AS (DELETE FROM chat_vectors WHERE turn_id IN (SELECT id FROM invalid))
+    DELETE FROM chat_buttons WHERE turn_id IN (SELECT id FROM invalid)""",
         (*owner, Jsonb(versions)),
     )
 

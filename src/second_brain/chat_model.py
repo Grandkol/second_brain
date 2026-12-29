@@ -49,6 +49,8 @@ def cost(ai: AI, label: str, *jobs: UUID) -> str:
 def generate(ai: AI, turn: Turn, content: Object, *, approved: bool = False) -> Object:
     if turn.private or chat_sources.SECRET.search(turn.question):
         return content | {"notice": "🔒 Только локально."}
+    if content["intent"] in ("week", "choice", "project", "continuation", "timeline"):
+        return content
     query = chat_web.direct(turn.question)
     with psycopg.connect(ai.session.database) as db:
         state = ai.lock(db)

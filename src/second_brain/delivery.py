@@ -89,8 +89,6 @@ def initialize(database: str) -> None:
     with psycopg.connect(database) as db:
         from second_brain import chat_history, knowledge
 
-        chat_history.initialize(db)
-
         knowledge.initialize(db)
         initialize_queue(db)
         initialize_actions(db)
@@ -98,6 +96,7 @@ def initialize(database: str) -> None:
         initialize_preferences(db)
         initialize_privacy(db)
         initialize_search(db)
+        chat_history.initialize(db)
         initialize_ai(db)
         from second_brain.summaries import initialize_summaries
 

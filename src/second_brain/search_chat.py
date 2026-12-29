@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Literal, NamedTuple
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import psycopg
 from aiogram import Bot
@@ -18,7 +19,8 @@ from aiogram.types import (
 from aiogram.utils.formatting import Bold, Text, TextLink, as_list
 from ruamel.yaml.error import YAMLError
 
-from second_brain import chat, knowledge, knowledge_chat, mentions
+from second_brain import chat, chat_archive, knowledge, knowledge_chat, mentions
+from second_brain.ai import AI, Provider
 from second_brain.note_chat import navigate, propose
 from second_brain.note_reminders import remember_time
 from second_brain.search import (
@@ -56,6 +58,8 @@ class Action(NamedTuple):
         "page",
         "query",
         "ask",
+        "dialogues",
+        "turn",
         "filters",
         "period",
         "kind",
@@ -105,7 +109,10 @@ def result_block(item: Card, number: str) -> Text:
 
 
 class SearchChat:
-    def __init__(self, clock: Callable[[], datetime], zone: str) -> None:
+    def __init__(
+        self, clock: Callable[[], datetime], zone: str, provider: Provider | None = None
+    ) -> None:
+        self.provider = provider
         self.clock = clock
         self.zone = zone
         self.actions: dict[int, Buttons] = {}
@@ -217,6 +224,8 @@ class SearchChat:
         state = state._replace(previous=tuple(c.location for c in cards if c.location))
         if not state.previous:
             options = [("Изменить запрос", Action("query", state))]
+            if not state.private:
+                options.append(("Диалоги", Action("dialogues", state)))
             if state.filters != Filters():
                 options.append(
                     (
@@ -394,6 +403,8 @@ class SearchChat:
                     ("Сущность", Action("entity", state)),
                 ]
             )
+            if not state.private:
+                rows.append([("Диалоги", Action("dialogues", state))])
             rows.append([("Сбросить фильтры", Action("page", reset))])
         rows.append([back])
         await self.send(bot, session, ("🔒 " if state.private else "") + title, rows)
@@ -537,6 +548,42 @@ class SearchChat:
                 await self.open(bot, session, action)
             elif action.command == "page":
                 await self.page(bot, session, state)
+            elif action.command in ("dialogues", "turn"):
+                ai = AI(session, self.provider, self.clock, self.zone)
+                if action.command == "turn":
+                    turn = await asyncio.to_thread(
+                        chat_archive.open_turn, ai, action.field
+                    )
+                    if turn:
+                        await chat.reopen(bot, ai, turn)
+                    else:
+                        await bot.send_message(session.owner_id, EXPIRED)
+                    return
+                hits, private, partial = await asyncio.to_thread(
+                    chat_archive.search, ai, state.query
+                )
+                lines = [("🔒 " if private else "") + "Диалоги"]
+                rows: list[list[tuple[str, Action]]] = []
+                shown = None
+                start = action.offset
+                for n, hit in enumerate(hits[start : start + 5], start + 1):
+                    if shown != hit.conversation:
+                        lines.append(
+                            f"Обсуждение · {hit.created.astimezone(ZoneInfo(self.zone)):%d.%m.%Y}"
+                        )
+                        shown = hit.conversation
+                    lines.append(f"{n}. " + fit(chat_archive.text(hit), 350))
+                    rows.append(
+                        [(f"Реплика {n}", Action("turn", state, field=str(hit.id)))]
+                    )
+                if not hits:
+                    lines.append("Совпадений нет.")
+                if partial:
+                    lines.append("Результаты неполные. Доступен поиск по словам.")
+                if len(hits) > start + 5:
+                    rows.append([("Далее", action._replace(offset=start + 5))])
+                rows.append([("К материалам", Action("page", state))])
+                await self.send(bot, session, "\n\n".join(lines), rows)
             elif action.command == "ask":
                 del buttons.choices[data]
                 await chat.prompt(bot, session, self.clock(), state.private)
