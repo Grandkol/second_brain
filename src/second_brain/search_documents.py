@@ -192,6 +192,7 @@ EXCLUDED = {
 class Snapshot:
     documents: dict[UUID, Document]
     incomplete: bool
+    unavailable: set[Path]
 
 
 def indexed_words(db: Connection, session: TaskSession) -> dict[UUID, str]:
@@ -218,6 +219,7 @@ def scan(
     if vault.resolve() != vault:
         raise OSError("Unsafe vault")
     documents: dict[UUID, Document] = {}
+    paths: set[Path] = set()
     seen: set[UUID] = set()
     incomplete = False
     verified: dict[UUID, str] = (
@@ -246,6 +248,7 @@ def scan(
                 or (root / name).is_symlink()
             ):
                 continue
+            paths.add(path)
             try:
                 raw = read_document(vault, path)
                 version = sha256(bytes(path) + b"\0" + raw).hexdigest()
@@ -395,4 +398,8 @@ def scan(
             resolve(key)
         except (ValueError, TypeError, KeyError, RecursionError):
             continue
-    return Snapshot(visible, incomplete or len(documents) != len(visible))
+    return Snapshot(
+        visible,
+        incomplete or len(documents) != len(visible),
+        paths - {doc.path for doc in visible.values()},
+    )

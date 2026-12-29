@@ -8,7 +8,7 @@ from uuid import UUID
 
 import psycopg
 
-from second_brain import knowledge, mentions
+from second_brain import graph, knowledge, mentions
 from second_brain.notes import task_source_url
 from second_brain.preferences import read_preferences
 from second_brain.search_documents import (
@@ -16,7 +16,6 @@ from second_brain.search_documents import (
     Passage,
     Snapshot,
     indexed_words,
-    prose_lines,
     scan,
     sections,
 )
@@ -252,10 +251,10 @@ def results(
         terms = dictionary.variants(query)
         hits, limitation = matches(db, session, query, documents, vector, terms)
         start = page * PAGE_SIZE
-        links = relations(snapshot.documents, private)
+        links = graph.relations(db, session, snapshot, private)
         cards = []
         for doc, passage in hits[start : start + PAGE_SIZE]:
-            related = links.get(doc.id, set())
+            related = links.get(doc.id, {})
             tasks = [
                 snapshot.documents[k]
                 for k in related
@@ -292,51 +291,12 @@ class Details(NamedTuple):
     back: Location | None = None
 
 
-def relations(documents: dict[UUID, Document], private: bool) -> dict[UUID, set[UUID]]:
-    # Resolve short names across the whole Vault before applying the chat scope.
-    names: dict[str, set[UUID]] = {}
-    for item in documents.values():
-        for key in (item.path.stem, str(item.path.with_suffix(""))):
-            names.setdefault(key.casefold(), set()).add(item.id)
-
-    def targets(item: Document) -> set[UUID]:
-        ids = set(item.sources)
-        projects = item.fields.get("project_ids")
-        if isinstance(projects, list):
-            for value in projects:
-                try:
-                    ids.add(UUID(str(value)))
-                except ValueError:
-                    continue
-        prose = "\n".join(line for _, line in prose_lines(item.body))
-        prose = re.sub(r"(`+).*?\1", "", prose, flags=re.DOTALL)
-        for link in re.finditer(
-            r"(?<![!\\])\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]", prose
-        ):
-            candidates = names.get(
-                link[1].strip().casefold().removesuffix(".md"), set()
-            )
-            if len(candidates) == 1:
-                ids.update(candidates)
-        return ids
-
-    links: dict[UUID, set[UUID]] = {}
-    for item in documents.values():
-        if not visible(item, private, linked=True):
-            continue
-        for target in targets(item):
-            other = documents.get(target)
-            if other and item.id != target and visible(other, private, linked=True):
-                links.setdefault(item.id, set()).add(target)
-                links.setdefault(target, set()).add(item.id)
-    return links
-
-
 def opened(
     session: TaskSession, location: Location, private: bool, parent: Location | None
 ) -> Details | None:
     with psycopg.connect(session.database, autocommit=True) as db:
         snapshot = scan(db, session)
+        links = graph.relations(db, session, snapshot, private)
     documents = snapshot.documents
     doc = documents.get(location.id)
     if (
@@ -345,7 +305,7 @@ def opened(
         or locate(doc, location.offset) != location
     ):
         return None
-    ids = relations(documents, private).get(doc.id, set())
+    ids = links.get(doc.id, {})
     linked = sorted((documents[key] for key in ids), key=lambda d: d.path)
     if parent and not any(locate(other, parent.offset) == parent for other in linked):
         return None

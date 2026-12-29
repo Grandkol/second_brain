@@ -37,6 +37,7 @@ from second_brain import (
     chat_history,
     chat_input,
     chat_temporary,
+    graph_chat,
     knowledge,
     knowledge_ai,
     knowledge_chat,
@@ -695,7 +696,14 @@ def create_dispatcher(
             extra = await asyncio.to_thread(knowledge_chat.task_button, session, task)
             if extra:
                 page.markup.inline_keyboard.extend(extra.rows)
+        graph_button = await asyncio.to_thread(graph_chat.available, session, task.id)
+        if graph_button and page.markup:
+            page.markup.inline_keyboard.append([graph_button])
         sent = await display(bot, owner_id, page, message, back)
+        if graph_button and page.markup:
+            await asyncio.to_thread(
+                graph_chat.bind, session, graph_button, sent.message_id
+            )
         if extra:
             await asyncio.to_thread(extra.bind, session, sent.message_id)
 
@@ -917,6 +925,16 @@ def create_dispatcher(
         ):
             return
         data = query.data
+        if re.fullmatch("graph:[0-9a-f]{32}", data):
+            with suppress(TelegramAPIError, OSError):
+                await query.answer()
+            await graph_chat.choose(
+                bot,
+                TaskSession(database, vault, bot.id, owner_id),
+                message.message_id,
+                data,
+            )
+            return
         if data.startswith("temp:"):
             with suppress(TelegramAPIError, OSError):
                 await query.answer()
@@ -1888,17 +1906,7 @@ def create_dispatcher(
                 delivered = await bot.send_message(
                     owner_id, answer, entities=heading(answer), reply_markup=markup
                 )
-            if (
-                (
-                    kind == "note"
-                    or (
-                        kind == "task"
-                        and knowledge.study_task(task.properties, task.text)
-                    )
-                )
-                and markup
-                and (type(delivered) is int or isinstance(delivered, Message))
-            ):
+            if markup and (type(delivered) is int or isinstance(delivered, Message)):
                 receipt = (
                     delivered if isinstance(delivered, int) else delivered.message_id,
                     answer,

@@ -1,0 +1,211 @@
+"""Directed, locally verifiable relations in a Vault snapshot."""
+
+import re
+from collections.abc import Iterator
+from pathlib import Path
+from typing import NamedTuple
+from unicodedata import normalize
+from uuid import UUID
+
+from psycopg.types.json import Jsonb
+
+from second_brain.search_documents import Document, Snapshot, prose_lines
+from second_brain.task_versions import Connection, TaskSession
+
+LINK = re.compile(r"(?<![!\\])\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]")
+LABELS = {
+    "project": ("часть проекта", "материал проекта"),
+    "task": ("задача по материалу", "поручение по материалу"),
+    "source": ("имеет источник", "источник для записи"),
+    "link": ("ссылается на", "ссылка из записи"),
+}
+
+
+class Evidence(NamedTuple):
+    source: UUID
+    target: UUID
+    kind: str
+    fragment: str
+    origin: str
+
+    def label(self, current: UUID) -> str:
+        return LABELS[self.kind][self.source != current]
+
+
+type Graph = dict[UUID, dict[UUID, list[Evidence]]]
+type Names = dict[str, set[UUID | None]]
+
+
+def canonical(value: str) -> str:
+    return normalize("NFC", value.strip()).casefold()
+
+
+def resolve(names: Names, link: str, identifier: object = None) -> UUID | None:
+    candidates: set[UUID | None] = set()
+    if link:
+        match = LINK.fullmatch(link)
+        if not match:
+            return None
+        candidates = names.get(canonical(match[1]).removesuffix(".md"), set())
+    if identifier is not None:
+        try:
+            key = UUID(str(identifier))
+        except ValueError:
+            return None
+        # A renamed target can still be resolved by its stable identifier.
+        return key if not candidates or candidates == {key} else None
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def evidence(
+    doc: Document, names: Names, previous: dict[str, str], bindings: dict[str, str]
+) -> Iterator[Evidence]:
+    fields = doc.fields
+    ids, links = fields.get("project_ids", []), fields.get("projects", [])
+    if (
+        isinstance(ids, list)
+        and isinstance(links, list)
+        and (not ids or not links or len(links) == len(ids))
+    ):
+        for i in range(max(len(ids), len(links))):
+            link = str(links[i]) if links else ""
+            if target := resolve(names, link, ids[i] if ids else None):
+                yield Evidence(
+                    doc.id, target, "project", link, "владелец · выбранный проект"
+                )
+    if target := resolve(
+        names, str(fields.get("source_link", "")), fields.get("source_id")
+    ):
+        kind = "task" if doc.kind == "task" else "source"
+        yield Evidence(
+            doc.id,
+            target,
+            kind,
+            str(fields.get("source_link", "")),
+            "владелец · источник записи",
+        )
+
+    prose = "\n".join(line for _, line in prose_lines(doc.body))
+    prose = re.sub(r"(`+).*?\1", " ", prose, flags=re.DOTALL)
+    for match in LINK.finditer(prose):
+        # A binding is evidence only while the same reference is still present.
+        # Keep it through conflicts so a replacement cannot steal the address.
+        if match[0] in previous:
+            bindings[match[0]] = previous[match[0]]
+        if target := resolve(names, match[0], previous.get(match[0])):
+            bindings[match[0]] = str(target)
+            origin = (
+                "текст источника"
+                if doc.kind in {"article", "forward"}
+                else "владелец · ссылка в тексте"
+            )
+            yield Evidence(doc.id, target, "link", match[0], origin)
+
+
+def relations(
+    db: Connection,
+    session: TaskSession,
+    snapshot: Snapshot,
+    private: bool,
+    *,
+    publish: bool = False,
+    batch_size: int | None = None,
+) -> Graph:
+    scope = (*session[2:], str(session.vault))
+    indexed = {
+        key: (version, locked, bindings, edges)
+        for key, version, locked, bindings, edges in db.execute(
+            """SELECT node,version,private,bindings,edges FROM graph_nodes
+        WHERE bot_id=%s AND owner_id=%s AND vault=%s""",
+            scope,
+        )
+    }
+    names: Names = {}
+    documents = snapshot.documents
+    active = {
+        key: doc
+        for key, doc in documents.items()
+        if doc.kind != "summary" and (doc.private or not private)
+    }
+    paths: dict[Path, UUID | None] = {path: None for path in snapshot.unavailable}
+    paths.update({doc.path: doc.id for doc in documents.values()})
+    for path, identifier in paths.items():
+        for key in (path.stem, str(path.with_suffix(""))):
+            names.setdefault(canonical(key), set()).add(identifier)
+
+    graph: Graph = {}
+    changed = []
+    for doc in active.values():
+        stored = indexed.get(doc.id)
+        bindings: dict[str, str] = {}
+        edges = []
+        for edge in dict.fromkeys(
+            evidence(doc, names, stored[2] if stored else {}, bindings)
+        ):
+            target = active.get(edge.target)
+            if (
+                not target
+                or target.id == doc.id
+                or (edge.kind == "project" and target.kind not in {"project", "note"})
+            ):
+                continue
+            for a, b in ((doc.id, target.id), (target.id, doc.id)):
+                graph.setdefault(a, {}).setdefault(b, []).append(edge)
+            if publish:
+                edges.append(
+                    {
+                        "target": str(target.id),
+                        "version": target.version,
+                        "kind": edge.kind,
+                        "origin": edge.origin,
+                        "fragment": edge.fragment,
+                        "status": "confirmed",
+                    }
+                )
+        if publish and stored != (doc.version, doc.private, bindings, edges):
+            saved = doc.fields.get("saved_at") or doc.fields.get("created") or ""
+            changed.append(
+                (
+                    *scope,
+                    doc.id,
+                    doc.version,
+                    doc.private,
+                    doc.kind,
+                    doc.title,
+                    str(saved),
+                    Jsonb(bindings),
+                    Jsonb(edges),
+                )
+            )
+
+    if publish:
+        assert not private
+        missing = list(indexed.keys() - active.keys())
+        if missing:
+            db.execute(
+                """DELETE FROM graph_nodes WHERE bot_id=%s AND owner_id=%s AND vault=%s AND node=ANY(%s)""",
+                (*scope, missing),
+            )
+        if changed:
+            with db.cursor() as cursor:
+                cursor.executemany(
+                    """INSERT INTO graph_nodes(bot_id,owner_id,vault,node,version,private,kind,title,saved,bindings,edges)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT(bot_id,owner_id,vault,node) DO UPDATE SET version=excluded.version,private=excluded.private,kind=excluded.kind,
+                    title=excluded.title,saved=excluded.saved,bindings=excluded.bindings,edges=excluded.edges""",
+                    changed[:batch_size],
+                )
+    return graph
+
+
+def initialize(db: Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS graph_actions(
+        bot_id bigint, owner_id bigint, vault text, token uuid PRIMARY KEY,
+        message_id bigint, mode boolean, private boolean, command text, trail jsonb,
+        created timestamptz NOT NULL DEFAULT now())""")
+
+    db.execute("""CREATE INDEX IF NOT EXISTS graph_by_message ON graph_actions(bot_id,owner_id,vault,message_id);
+        CREATE TABLE IF NOT EXISTS graph_nodes(
+        bot_id bigint, owner_id bigint, vault text, node uuid, version text NOT NULL,
+        private boolean NOT NULL, kind text NOT NULL, title text NOT NULL, saved text NOT NULL,
+        bindings jsonb NOT NULL, edges jsonb NOT NULL, PRIMARY KEY(bot_id,owner_id,vault,node))""")
