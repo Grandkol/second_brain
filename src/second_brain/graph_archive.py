@@ -327,8 +327,11 @@ def execute(
             continue
         guard(db, session, plan)
         graph_attachments.verify(session.vault, plan.files, private)
-        check_tasks(db, session, plan, previous)
-        if not verify(db, session, plan, expected, private):
+        installed = verify(db, session, plan, expected, private)
+        check_tasks(
+            db, session, plan, previous, installed=expected if installed else None
+        )
+        if not installed:
             if not verify(db, session, plan, previous, private):
                 raise Blocked(
                     "Запись приостановлена. Проверьте версии и восстановите показанные файлы."

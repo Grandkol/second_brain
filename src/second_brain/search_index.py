@@ -9,6 +9,7 @@ from second_brain import chat_history, graph, search_vectors
 from second_brain.search_documents import (
     Document,
     Passage,
+    external_excerpt,
     indexed_words,
     passages,
     scan,
@@ -243,6 +244,11 @@ def lexical(
         if doc and doc.version == version:
             term = data.pop()
             passage = Passage(*data)
+            # Ignore continuations before they enter the lexical ranking.
+            if external and not external_excerpt(
+                doc, passage.field, passage.start, passage.text
+            ):
+                continue
             if passage.field not in ("url", "repository") or term != passage.text:
                 guards = [term] if terms and len(terms) > 1 else literal_terms(term)
                 if guards and not all(

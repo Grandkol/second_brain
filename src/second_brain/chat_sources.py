@@ -18,6 +18,7 @@ from second_brain.search_documents import (
     Document,
     Passage,
     Snapshot,
+    external_excerpt,
     indexed_words,
     passages,
     scan,
@@ -193,6 +194,7 @@ def graph_passages(doc: Document) -> list[Passage]:
         part
         for part in passages(doc)
         if part.field in EXCERPTS
+        and (not part.text or external_excerpt(doc, part.field, part.start, part.text))
         and (part.field != "author" or part.start >= start)
         and not re.fullmatch(r"#{1,6}[ \t]+.*", part.text.strip())
     ]
@@ -535,9 +537,9 @@ def payload(turn: Turn, content: Object, docs: dict[UUID, Document]) -> Object:
         text = fragment(docs[UUID(ref["id"])], ref)
         # Keep a contiguous, verifiable excerpt. A wiki link can disclose a
         # closed target or its alias even when the carrier is public.
-        text = text.partition("[[")[0].rstrip()[:500]
-        if "]]" in text:
-            continue
+        text = external_excerpt(
+            docs[UUID(ref["id"])], ref["field"], ref["offset"], text
+        )[:500]
         if not text or restricted(text) or SECRET.search(text):
             continue
         sources.append(

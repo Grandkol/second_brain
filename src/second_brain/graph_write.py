@@ -409,7 +409,7 @@ def apply(
         return manual or (
             config.enabled
             and choice in pending(db, session, current)
-            and source.id in eligible(db, session, current)
+            and {source.id, host.id} <= eligible(db, session, current)
         )
 
     replace_document(session.vault, host.path, raw, updated, authorize=authorized)
@@ -433,11 +433,12 @@ def process(session: TaskSession) -> None:
         try:
             if graph_cards.process(db, session, snapshot, allowed):
                 snapshot = scan(db, session, snapshot)
+                allowed = eligible(db, session, snapshot)
         except (ValueError, OSError):
             return
         for _ in range(5):
             for choice in pending(db, session, snapshot):
-                if choice.source.id in allowed:
+                if {choice.source.id, choice.host.id} <= allowed:
                     try:
                         apply(db, session, choice)
                     except (ValueError, OSError):

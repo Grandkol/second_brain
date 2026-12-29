@@ -68,6 +68,17 @@ class Passage:
     text: str
 
 
+def external_excerpt(doc: Document, field: str, offset: int, text: str) -> str:
+    """Keep contiguous prose only, checking links against the unsplit body."""
+    if field in {"body", "author", "comment", "summary"}:
+        # The opening brackets may be in an earlier chunk or straddle the cut.
+        opening = doc.body.rfind("[[", 0, offset + 1)
+        if opening > doc.body.rfind("]]", 0, offset):
+            return ""
+    prefix = text.partition("[[")[0].rstrip()
+    return "" if "]]" in prefix else prefix
+
+
 def passages(doc: Document) -> Iterator[Passage]:
     yield Passage("title", "", 0, len(doc.title), doc.title)
     for key in (
@@ -160,6 +171,7 @@ def sections(doc: Document) -> Iterator[tuple[int, int, str, str]]:
             boundary = doc.body.rindex(marker) + len(marker)
         elif isinstance(length := doc.fields.get("source_length"), int):
             boundary = length
+    originals = doc.fields.get("sb_merged")
     for offset, text in prose_lines(doc.body):
         if heading := re.match(r"^(#{1,6})[ \t]+(.+)", text):
             if offset > start:
@@ -168,6 +180,29 @@ def sections(doc: Document) -> Iterator[tuple[int, int, str, str]]:
             level = len(heading[1])
             headings = {n: s for n, s in headings.items() if n < level}
             headings[level] = heading[2].strip()
+            if (
+                headings[level] == "Объединение"
+                and isinstance(originals, list)
+                and doc.kind in {"article", "bookmark", "forward"}
+            ):
+                # A secondary article can itself contain a heading that looks
+                # like an owner comment. Trust only its own source boundary.
+                field = "author"
+                boundary = len(doc.body)
+                source = re.compile(
+                    r"## Объединение\n\n[^\n]*\n\n[^\n]* · ([0-9a-f-]{36}) · [^\n]*\n\n"
+                ).match(doc.body, start)
+                if source:
+                    for original in originals:
+                        if (
+                            isinstance(original, dict)
+                            and original.get("id") == source[1]
+                        ):
+                            if isinstance(size := original.get("source_length"), int):
+                                boundary = source.end() + size
+                            elif original.get("type") == "bookmark":
+                                boundary = source.end()
+                            break
             if headings[level] == "Мой комментарий" and start >= boundary:
                 field = "comment"
     yield start, len(doc.body), " › ".join(headings.values()), field

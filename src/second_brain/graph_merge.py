@@ -305,6 +305,8 @@ def combined(
     snapshot: Snapshot,
 ) -> str:
     changes = membership(primary, other, names, snapshot)
+    if other.fields.get("private"):
+        changes["private"] = True
     for key in ("tags", "categories", *graph_entities.GROUPS, "aliases"):
         if key in other.fields:
             values: list[object] = []
@@ -544,14 +546,23 @@ def build(
 
 
 def check_tasks(
-    db: Connection, session: TaskSession, plan: Plan, expected: dict[str, str]
+    db: Connection,
+    session: TaskSession,
+    plan: Plan,
+    expected: dict[str, str],
+    *,
+    installed: dict[str, str] | None = None,
 ) -> None:
     for key in plan.tasks:
+        versions = {sha256(expected[key].encode()).hexdigest()}
+        if installed is not None:
+            # Sync may have seen the exact installed bytes before the journal commit.
+            versions.add(sha256(installed[key].encode()).hexdigest())
         current = head(db, (*session[2:], UUID(key)))
         if (
             not current
             or current.conflict
             or current.path != plan.paths[key]
-            or current.version != sha256(expected[key].encode()).hexdigest()
+            or current.version not in versions
         ):
             raise Blocked("Сверьте версию задачи и дождитесь завершения синхронизации.")

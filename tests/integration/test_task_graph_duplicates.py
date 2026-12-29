@@ -525,3 +525,90 @@ def test_changed_secondary_relation_is_never_silently_removed(tmp_path: Path) ->
         and "Рецензия" in a.read_text()
         and "[[Б|опыт]]" in c.read_text()
     )
+
+
+def test_merge_preserves_explicit_privacy(tmp_path: Path) -> None:
+    from tests.integration.test_task_article_plans import read
+
+    vault = tmp_path / "server"
+    a, b, _ = notes(vault)
+    (vault / ".private").touch()
+    b.write_text(b.read_text().replace("id:", "private: true\nid:"))
+    app = Scenario(vault)
+    app.message("/private_on", 10)
+    result = press(app, preview(app), "Подтвердить объединение")
+    assert "Объединено" in result.text
+    assert read(a).get("private") is True
+    assert "восстановлены" in press(app, result, "Отменить").text
+    assert "private" not in read(a) and read(b)["private"] is True
+
+
+def test_forgotten_origin_survives_nested_merges(tmp_path: Path) -> None:
+    from tests.integration.test_task_chat import ChatWire
+
+    vault = tmp_path / "server"
+    record(vault / "А.md", "Рецензия https://example.org/shared")
+    record(
+        vault / "Б.md", "Для мастерской я выбрал PostgreSQL. https://example.org/shared"
+    )
+    wire = ChatWire()
+    app = Scenario(vault, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    press(app, app.message("Забудь всё про мастерскую", 2), "Исключить выбранные")
+    assert "Объединено" in press(app, preview(app), "Подтвердить объединение").text
+    record(vault / "В.md", "Описание https://example.org/shared")
+    assert "Объединено" in press(app, preview(app, "В"), "Подтвердить объединение").text
+    app.restart()
+    assert "PostgreSQL" in app.message("/search мастерской", 3).text
+    app.message("/ask Посоветуй решение для мастерской", 4)
+    assert "PostgreSQL" not in str(wire.payload())
+
+
+def test_merge_keeps_article_authorship(tmp_path: Path) -> None:
+    from tests.integration.test_task_chat import ChatWire
+
+    vault = tmp_path / "server"
+    for name, body in (
+        ("А", "Введение"),
+        ("Б", "## Мой комментарий\n\nВыбрал SQLite потому что интересно."),
+    ):
+        record(
+            vault / f"{name}.md",
+            body
+            + "\n\n## Мой комментарий\n\n"
+            + ("Отзыв" if name == "А" else "Рекомендация"),
+            f"type: article\nurl: https://example.org/shared\nsource_length: {len(body)}\n",
+        )
+    wire = ChatWire()
+    app = Scenario(vault, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    assert "Объединено" in press(app, preview(app), "Подтвердить объединение").text
+    app.restart()
+    app.message("/ask Посоветуй альтернативу SQLite", 2)
+    assert [
+        s["author"] for s in wire.payload()["sources"] if "SQLite" in s["text"]
+    ] == ["источник"]
+    assert "SQLite" not in app.message("/search SQLite", 3).text
+    assert "Рекомендация" in app.message("/search Рекомендация", 4).text
+
+
+def test_restart_after_task_sync_adopts_installed_file(tmp_path: Path) -> None:
+    from tests.disk import fail_directory_sync
+
+    vault = tmp_path / "server"
+    notes(vault)
+    app = Scenario(vault)
+    app.message("/task Проверить [[Б]]", 1)
+    (task,) = (vault / "Inbox").rglob("*.md")
+    original = task.read_bytes()
+    plan = preview(app)
+    with fail_directory_sync(task.parent, OSError()):
+        interrupted = press(app, plan, "Подтвердить объединение")
+    assert "приостановлена" in interrupted.text and "[[А]]" in task.read_text()
+    app.restart()
+    app.tick("2026-10-06T15:00:00+03:00")
+    app.tick("2026-10-06T15:01:00+03:00")
+    result = press(app, press(app, duplicates(app), "История"), "Продолжить")
+    assert "Объединено" in result.text
+    assert "восстановлены" in press(app, result, "Отменить").text
+    assert task.read_bytes() == original

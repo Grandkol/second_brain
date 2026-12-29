@@ -348,6 +348,10 @@ def test_other_person_keeps_original_name_and_explicit_selection(
         tmp_path / "Встреча.md", "Лёша подтвердил время", "sb_people: [Лёша]\n"
     )
     before = note.read_bytes()
+    prompt = press(app, review_cards(app), "Другой человек")
+    app.message("/save_private", 95)
+    protected = answer(app, "Алексей (закрыто)", 96, question=prompt)
+    assert "🔒" in protected.text and not cards(tmp_path)
     press(app, review_cards(app), "Другой человек")
     result = answer(app, "Алексей (тренер)")
     assert "связано" in result.text

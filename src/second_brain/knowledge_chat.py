@@ -243,6 +243,13 @@ def action(
                 return View(STALE)
             command, payload = row
         if "graph" in payload:
+            if (
+                isinstance(data, Message)
+                and payload.get("card_action") == "name"
+                and private_reply(db, session, data)
+                and not payload["entity"][0]
+            ):
+                return View("🔒 Нельзя внести закрытое имя в открытую карточку.")
             if not graph.enabled() and payload.get("duplicate") not in {
                 "history",
                 "resume",
