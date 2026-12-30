@@ -801,3 +801,68 @@ def test_cutover_requires_current_quality_decision_and_working_model(
     with monkeypatch.context() as m:
         m.delenv("SEARCH_MODEL", raising=False)
         assert not step(tmp_path, "check", blocked=True)["approval"]
+
+
+def test_interrupted_switch_resumes_only_after_rechecking_both_sides(
+    tmp_path: Path,
+    rehearsal: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = rehearsal
+    prepare(tmp_path, {"text": "Датчик"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    poll(app, DB, app.vault, message(8, "/note До перехода"))
+    token = step(tmp_path, "check")["approval"]
+    step(tmp_path, "confirm", "--approve", token)
+    commit = psycopg.Connection.commit
+
+    def interrupt(db: psycopg.Connection[tuple[object, ...]]) -> None:
+        commit(db)
+        if db.info.dbname == "recovery":
+            raise psycopg.OperationalError("Old database disconnected after commit")
+
+    with monkeypatch.context() as m:
+        m.setattr(psycopg.Connection, "commit", interrupt)
+        step(tmp_path, "switch", "--approve", token, blocked=True)
+    with pytest.raises(ValueError):
+        poll(app, DB, app.vault)
+    with pytest.raises(ValueError):
+        poll(app, ARCHIVE, server(tmp_path))
+    extra = server(tmp_path) / "Правка.md"
+    extra.write_text("Изменения")
+    step(tmp_path, "switch", "--approve", token, blocked=True)
+    extra.rename(tmp_path / "Правка.md")
+    step(tmp_path, "switch", "--approve", token)
+    assert poll(app, ARCHIVE, server(tmp_path)) == [9]
+    with pytest.raises(ValueError):
+        poll(app, DB, app.vault)
+
+
+def test_new_switch_after_clean_return_reconciles_the_updated_stand(
+    tmp_path: Path,
+    rehearsal: Scenario,
+) -> None:
+    from tests.integration.test_task_chat import ChatWire
+
+    app = rehearsal
+    wire = ChatWire()
+    app.provider = wire.provider()
+    app.restart()
+    app.message("/ai чат вкл", 1)
+    app.message("/ask Что посоветуешь про базилик?", 2)
+    assert "Потрачено $0,10" in app.message("/budget", 3).text
+    prepare(tmp_path, {"text": "Датчик"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    poll(app, DB, app.vault, message(8, "/note До перехода"))
+    token = connect(tmp_path)
+    step(tmp_path, "confirm", "--approve", token)
+    step(tmp_path, "rollback", "--approve", token)
+    poll(app, DB, app.vault, message(9, "/note После возврата"))
+    step(tmp_path, "switch", "--approve", token, blocked=True)
+    assert connect(tmp_path) != token
+    assert poll(app, ARCHIVE, server(tmp_path), message(10, "/budget")) == [10, 11]
+    assert "Потрачено $0,10" in app.messages[-1].text
+    with pytest.raises(ValueError):
+        poll(app, DB, app.vault)

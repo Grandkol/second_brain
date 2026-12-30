@@ -193,7 +193,7 @@ def run(
                 raise ValueError("Already active")
             db.execute("""CREATE TABLE IF NOT EXISTS archive_handoff(
                 singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
-                probe uuid NOT NULL,sources jsonb,approval text,confirmed timestamptz,baseline jsonb)""")
+                probe uuid NOT NULL,sources jsonb,approval text,confirmed timestamptz,baseline jsonb,phase text NOT NULL DEFAULT 'review',cycle bigint NOT NULL DEFAULT 0)""")
             db.execute(
                 "INSERT INTO archive_handoff(probe) VALUES(%s) ON CONFLICT DO NOTHING",
                 (uuid4(),),
@@ -212,7 +212,7 @@ def run(
                 replace_document(target, path, None, raw)
             print("Дождитесь контрольной заметки на компьютере и выполните proof.")
             return 0
-        row = db.execute("""SELECT sources,approval,confirmed>now()-interval '10 minutes',baseline
+        row = db.execute("""SELECT sources,approval,confirmed>now()-interval '10 minutes',baseline,phase,cycle
                           FROM archive_handoff FOR UPDATE""").fetchone()
         if not row or not row[0]:
             raise ValueError("No desktop verification")
@@ -224,17 +224,34 @@ def run(
         if old.vault.is_relative_to(target) or target.is_relative_to(old.vault):
             raise ValueError("Overlapping stores")
         with psycopg.connect(old.database) as previous:
-            if action != "check":
+            if action != "check" or row[4] == "prepared":
                 receiver.lock(previous, old.bot_id)
                 receiver.lock(db, session.bot_id)
-            if previous.execute("SELECT enabled FROM polling").fetchall() != [
-                (not bool(row[3]),)
-            ]:
+            enabled = previous.execute("SELECT enabled FROM polling").fetchall()
+            phase = row[4]
+            if enabled not in ([(True,)], [(False,)]) or (
+                phase not in {"prepared", "returning"}
+                and enabled[0][0] != (phase in {"review", "returned"})
+            ):
                 raise ValueError("Unexpected receiver state")
             if action != "check":
                 db.execute("SELECT 1 FROM archive_analysis FOR UPDATE")
             before = stand(previous, old, prefix="TEST_")
-            if row[3]:
+            if phase in {"prepared", "returned", "returning"}:
+                if (
+                    row[3]["archive"] != stand(db, session)
+                    or db.execute("SELECT enabled FROM polling").fetchall()
+                    != [(False,)]
+                    or archive_analysis.active(db, session)
+                ):
+                    raise ValueError("Verify the offline archive")
+                if phase == "prepared":
+                    if action == "check" and enabled[0][0]:
+                        phase = "returned"
+                        db.execute("UPDATE archive_handoff SET phase='returned'")
+                    elif action != "switch" or row[3]["stand"] != before:
+                        raise ValueError("Verify the interrupted switch")
+            if phase in {"active", "returning"}:
                 if action != "rollback" or approval != row[1]:
                     raise ValueError("Already switched")
                 latest = stand(db, session)
@@ -263,14 +280,19 @@ def run(
                         "Возврат остановлен. Сохраните обе версии, сверьте журнал приёма, платежи и доставки по switch.json."
                     )
                     return 2
-                if not archive_analysis.active(db, session):
-                    raise ValueError("Inactive receiver")
-                archive_analysis.set_active(db, session, False)
-                db.execute("UPDATE polling SET enabled=false")
-                db.execute("UPDATE archive_handoff SET confirmed=NULL")
-                db.commit()
-                previous.execute("UPDATE polling SET enabled=true")
-                previous.commit()
+                if phase == "active":
+                    if not archive_analysis.active(db, session):
+                        raise ValueError("Inactive receiver")
+                    archive_analysis.set_active(db, session, False)
+                    db.execute("UPDATE polling SET enabled=false")
+                    db.execute("UPDATE archive_handoff SET phase='returning'")
+                    db.commit()
+                if not enabled[0][0]:
+                    previous.execute("UPDATE polling SET enabled=true")
+                    previous.commit()
+                db.execute(
+                    "UPDATE archive_handoff SET phase='returned',confirmed=NULL,approval=NULL,cycle=cycle+1"
+                )
                 print("Возврат завершён. Запустите только прежнего получателя.")
                 return 0
             files, _ = archive_registry.current_files(db, session, manifest)
@@ -283,6 +305,7 @@ def run(
             index = archive_search.coverage(session)
             quality = verified_quality(db, session, report, index)
             result = {
+                "cycle": row[5],
                 "quality": quality,
                 **row[0],
                 "stand": before,
@@ -327,33 +350,46 @@ def run(
                 or approval != digest(result)
             ):
                 raise ValueError("Stale approval")
-            if action != "switch" or row[3] or archive_analysis.active(db, session):
+            if action != "switch" or archive_analysis.active(db, session):
                 raise ValueError("Unsupported action")
             if set(archive_ledger.stores(old, prefix="TEST_")) & set(
                 archive_ledger.stores(session)
             ):
                 raise ValueError("Shared auxiliary storage")
-            receiver.initialize(db)
-            archive_ledger.transfer(previous, old, db, session)
-            db.execute(
-                """INSERT INTO polling(bot_id,owner_id,vault,folder,journal,merges,next_update,last_message) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (
-                    *session[2:],
-                    *receiver.storage(session),
-                    before["offset"],
-                    before["last_message"],
-                ),
-            )
+            if phase != "prepared":
+                receiver.initialize(db)
+                archive_ledger.transfer(
+                    previous, old, db, session, refresh=phase == "returned"
+                )
+                db.execute(
+                    """INSERT INTO polling(bot_id,owner_id,vault,folder,journal,merges,next_update,last_message,enabled) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false)
+                    ON CONFLICT(bot_id,owner_id) DO UPDATE SET next_update=excluded.next_update,last_message=excluded.last_message""",
+                    (
+                        *session[2:],
+                        *receiver.storage(session),
+                        before["offset"],
+                        before["last_message"],
+                    ),
+                )
+                baseline = {"stand": before, "archive": stand(db, session)}
+                db.execute(
+                    "UPDATE archive_handoff SET baseline=%s,phase='prepared'",
+                    (Jsonb(baseline),),
+                )
+                # Persist the disabled destination before retiring the sender.
+                # Session locks protect both polling boundaries across commits.
+                db.commit()
+            if enabled[0][0]:
+                previous.execute("UPDATE polling SET enabled=false")
+                previous.commit()
+            if not db.execute(
+                """UPDATE archive_handoff SET phase='active',confirmed=NULL
+                WHERE phase='prepared' AND approval=%s AND confirmed>now()-interval '10 minutes'""",
+                (approval,),
+            ).rowcount:
+                raise ValueError("Expired decision")
             archive_analysis.set_active(db, session, True)
-            baseline = {"stand": before, "archive": stand(db, session)}
-            db.execute(
-                "UPDATE archive_handoff SET baseline=%s,confirmed=NULL",
-                (Jsonb(baseline),),
-            )
-            # Both session locks survive the commits. Disable the former
-            # receiver first so a crash can leave at most one side enabled.
-            previous.execute("UPDATE polling SET enabled=false")
-            previous.commit()
+            db.execute("UPDATE polling SET enabled=true")
             db.commit()
             print("Рабочая копия подключена. Запустите только нового получателя.")
             return 0

@@ -25,7 +25,7 @@ SETTINGS = (
     "knowledge_settings",
     "chat_limits",
 )
-LEDGER = (*SETTINGS, "ai_attempts", "chat_journal", "archive_tasks")
+LEDGER = (*SETTINGS, "ai_jobs", "ai_attempts", "chat_journal", "archive_tasks")
 
 
 def stores(session: TaskSession, *, prefix: str = "") -> tuple[Path, Path]:
@@ -85,11 +85,28 @@ def stamp(db: Connection, session: TaskSession, *, prefix: str = "") -> str:
 
 
 def transfer(
-    previous: Connection, old: TaskSession, db: Connection, session: TaskSession
+    previous: Connection,
+    old: TaskSession,
+    db: Connection,
+    session: TaskSession,
+    *,
+    refresh: bool = False,
 ) -> None:
-    if db.execute(
-        "SELECT 1 FROM ai_attempts UNION ALL SELECT 1 FROM ai_jobs UNION ALL SELECT 1 FROM telegram_captures LIMIT 1"
-    ).fetchone():
+    if refresh:
+        # A clean rollback leaves only the previous sender's accounting mirror.
+        # Never discard a charge missing from the current authoritative ledger.
+        attempts: dict[object, object] = dict(
+            previous.execute("SELECT attempt,actual FROM ai_attempts")
+        )
+        for key, cost in db.execute("SELECT attempt,actual FROM ai_attempts"):
+            if key not in attempts or (cost is not None and attempts[key] != cost):
+                raise ValueError("Missing or changed expense")
+    if (
+        not refresh
+        and db.execute(
+            "SELECT 1 FROM ai_attempts UNION ALL SELECT 1 FROM ai_jobs UNION ALL SELECT 1 FROM telegram_captures LIMIT 1"
+        ).fetchone()
+    ):
         raise ValueError("Target already has a history")
     if not previous.execute(
         "SELECT 1 FROM ai_accounts WHERE bot_id=%s AND owner_id=%s", old[2:]
@@ -99,7 +116,7 @@ def transfer(
     ai = AI(session, None, utc_now)
     if db.execute("SELECT 1 FROM chat_journal").fetchone():
         current = check_journal(db, session)
-        if current["blocked"] or current["erased"]:
+        if any(not set(current[k]) <= set(source[k]) for k in ("blocked", "erased")):
             raise ValueError("Conflicting journal")
     else:
         chat_policy.recover(db, ai)
@@ -129,6 +146,14 @@ def transfer(
             insert = sql.SQL(
                 "INSERT INTO {} SELECT * FROM jsonb_populate_record(NULL::{},%s)"
             ).format(table, table)
+        if refresh and name == "ai_jobs":
+            insert += sql.SQL(
+                " ON CONFLICT(bot_id,owner_id,test,job) DO UPDATE SET state=excluded.state,blocked=excluded.blocked"
+            )
+        if refresh and name == "ai_attempts":
+            insert += sql.SQL(
+                " ON CONFLICT(attempt) DO UPDATE SET actual=excluded.actual"
+            )
         with db.cursor() as cursor:
             cursor.executemany(insert, previous.execute(query, old[2:]).fetchall())
     db.execute(

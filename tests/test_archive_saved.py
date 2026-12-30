@@ -383,3 +383,24 @@ def test_reserved_or_temporary_attachment_names_cannot_break_verification(
     assert prepare(tmp_path) == 0
     assert report(tmp_path)["attachments"] == {"available": 0, "warnings": 2}
     assert len(list((tmp_path / "target").rglob("*.md"))) == 2
+
+
+def test_private_reply_chain_protects_media_and_excludes_mixed_duplicate_pairs(
+    tmp_path: Path,
+) -> None:
+    export = history(
+        tmp_path,
+        message(4, text="Схема", reply_to_message_id=3, file="copy.pdf"),
+        message(3, text="Ответ", reply_to_message_id=1),
+        message(2, photo="closed/p.jpg", album_id=7),
+        message(1, text="Альбом", album_id=7),
+        message(5, text="Схема"),
+    ).parent
+    (export / "closed").mkdir()
+    (export / "closed/.private").touch()
+    (export / "closed/p.jpg").write_bytes(b"synthetic")
+    (export / "copy.pdf").write_bytes(b"synthetic")
+    assert prepare(tmp_path) == 0
+    assert not report(tmp_path)["suggestions"]["duplicates"]
+    copy = next((tmp_path / "target").rglob("copy.pdf"))
+    assert (copy.parent.parent / ".private").is_file()

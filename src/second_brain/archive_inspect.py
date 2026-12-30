@@ -5,6 +5,7 @@ import os
 import stat
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
+from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -279,6 +280,29 @@ def messages(root: Path, chat: dict[str, Any], facts: Facts) -> list[Entry]:
     return entries
 
 
+def protect_replies(rows: list[Entry]) -> None:
+    ready = {r.path: r for r in rows if r.status == "ready"}
+    graph = TopologicalSorter({key: row.parents for key, row in ready.items()})
+    try:
+        graph.prepare()
+    except CycleError:
+        # Process independent chains, keeping cycles and dependents local.
+        pass
+    pending = set(ready)
+    while graph.is_active():
+        for key in graph.get_ready():
+            if key in ready:
+                row = ready[key]
+                row.private |= any(
+                    p not in ready or ready[p].private for p in row.parents
+                )
+                pending.remove(key)
+            graph.done(key)
+    for key in pending:
+        ready[key].private = True
+        ready[key].parents = []
+
+
 def inspect(
     layout: Layout,
     independent: tuple[str, ...] = (),
@@ -327,11 +351,8 @@ def inspect(
                 for item in row.attachments:
                     if item.get("target") == target:
                         item["private"] = private
-        ready = {r.path: r for r in saved if r.status == "ready"}
+        protect_replies(saved)
         for row in saved:
-            if any(parent not in ready for parent in row.parents):
-                row.private = True
-                row.parents = []
             for item in row.attachments:
                 if row.private and "target" in item and not item["private"]:
                     marker = Path(item["target"]).parent.parent / ".private"
@@ -339,6 +360,10 @@ def inspect(
                     if canonical(str(marker.parent)) in directories:
                         row.skip("collision")
             entries.append(row)
+        ready = {r.path for r in saved if r.status == "ready"}
+        for row in saved:
+            if any(parent not in ready for parent in row.parents):
+                row.parents = []
     report: dict[str, Any] = {
         "plan": {
             "telegram": telegram,
