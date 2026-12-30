@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -92,7 +92,14 @@ def markdown(entry: Entry, raw: bytes, facts: Facts) -> None:
     if body.startswith("---\n"):
         try:
             header, sep, body = body[3:].partition("\n---\n")
-            fields = YAML(typ="safe").load(header) if header.strip() else {}
+            if any(
+                line.strip() and not line.lstrip().startswith("#")
+                for line in header.splitlines()
+            ):
+                fields = YAML(typ="safe").load(header)
+            if isinstance(fields, dict) and "id" not in fields:
+                # Reject headers that cannot accept one additional top-level line.
+                YAML(typ="safe").load("id: check" + header)
             if not sep or not isinstance(fields, dict):
                 entry.skip("invalid_yaml")
                 return
@@ -128,7 +135,9 @@ def markdown(entry: Entry, raw: bytes, facts: Facts) -> None:
     )
 
 
-def inventory(root: Path, folders: list[str], facts: Facts) -> list[Entry]:
+def inventory(
+    root: Path, folders: list[str], facts: Facts, independent: tuple[str, ...] = ()
+) -> list[Entry]:
     entries: list[Entry] = []
 
     def walk(folder: Path, private: bool = False, problem: str = "") -> None:
@@ -204,9 +213,17 @@ def inventory(root: Path, folders: list[str], facts: Facts) -> list[Entry]:
 
     walk(Path())
     ids = Counter(row.id for row in entries if row.id)
+    remaining = set(independent)
     for row in entries:
         if ids[row.id] > 1:
-            row.skip("duplicate_id")
+            if row.path in remaining and row.status == "ready":
+                row.id = str(uuid5(UUID(row.id), row.path + row.version))
+                row.action = "new_id"
+                remaining.remove(row.path)
+            else:
+                row.skip("duplicate_id")
+    if remaining:
+        raise ValueError("Invalid independent copy")
     return entries
 
 
@@ -244,10 +261,14 @@ def messages(root: Path, chat: dict[str, Any]) -> list[Entry]:
     return entries
 
 
-def inspect(layout: Layout) -> dict[str, Any]:
+def inspect(
+    layout: Layout, independent: tuple[str, ...] = (), *, step: str = "inspect"
+) -> dict[str, Any]:
     folders: list[str] = []
     facts = Facts()
-    entries = inventory(layout.vault, folders, facts) if layout.vault else []
+    entries = (
+        inventory(layout.vault, folders, facts, independent) if layout.vault else []
+    )
     telegram: dict[str, Any] = {}
     if layout.telegram:
         selected = saved_messages(layout.telegram)
@@ -332,7 +353,9 @@ def inspect(layout: Layout) -> dict[str, Any]:
             [row.path for row in entries if row.status != "excluded"],
             {row.path for row in entries if row.status == "ready"},
         ),
-        space=estimate(layout, report["plan"]["entries"], telegram.get("size", 0)),
+        space=estimate(
+            layout, report["plan"]["entries"], telegram.get("size", 0), step
+        ),
         fingerprint=sha256(
             json.dumps(report["plan"], sort_keys=True).encode()
         ).hexdigest(),

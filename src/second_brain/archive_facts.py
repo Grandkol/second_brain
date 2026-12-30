@@ -65,7 +65,7 @@ class Facts:
 
 
 def estimate(
-    layout: Layout, entries: list[dict[str, Any]], selected_size: int
+    layout: Layout, entries: list[dict[str, Any]], selected_size: int, step: str
 ) -> dict[str, Any]:
     working = sum(r["size"] + 4096 for r in entries if r["status"] == "ready")
     backup = (
@@ -82,6 +82,12 @@ def estimate(
     attachments += sum(media)
     working += sum(media)
     backup += sum(media)
+    journal = 8192 * (1 + len(entries) + len(media))
+    required = {"report": journal}
+    if step in {"inspect", "backup"}:
+        required["backup"] = 2 * backup + temporary
+    if step != "verify":
+        required["target"] = working + temporary
     free = {}
     needed: Counter[int] = Counter()
     devices = {}
@@ -91,13 +97,14 @@ def estimate(
             device = devices[role] = os.fstat(fd).st_dev
             fs = os.fstatvfs(fd)
             free[role] = fs.f_frsize * fs.f_bavail
-            if role in {"backup", "target"}:
-                needed[device] += (working if role == "target" else backup) + temporary
+            needed[device] += required.get(role, 0)
     return {
         "free": free,
         "vps": None,
         "estimate": {
             "backup": backup,
+            "restore": backup,
+            "journal": journal,
             "working": working,
             "temporary": temporary,
             "attachments": attachments,
@@ -105,6 +112,6 @@ def estimate(
             "index": indexed * 3,
         },
         "insufficient": [
-            role for role in ("target", "backup") if free[role] < needed[devices[role]]
+            role for role in required if free[role] < needed[devices[role]]
         ],
     }

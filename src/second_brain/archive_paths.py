@@ -1,5 +1,6 @@
 """Path and file boundaries for the local import."""
 
+import json
 import ntpath
 import os
 import stat
@@ -8,7 +9,9 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path, PureWindowsPath
+from typing import Any
 from unicodedata import normalize
+from uuid import uuid4
 
 
 def canonical(name: str) -> str:
@@ -123,3 +126,18 @@ def read_file(root: Path, relative: Path) -> bytes:
                 ):
                     raise OSError("Unstable file")
             return raw
+
+
+def write_json(folder: int, name: str, report: dict[str, Any]) -> None:
+    temp = uuid4().hex
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(report, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(fd)
+        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+    except BaseException:
+        os.unlink(temp, dir_fd=folder)
+        raise
+    os.fsync(folder)

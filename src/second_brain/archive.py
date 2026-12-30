@@ -1,31 +1,18 @@
 """Owner's local archive command."""
 
 import argparse
+import fcntl
 import json
 import os
 import sys
 from pathlib import Path
 from typing import Any, Never
-from uuid import uuid4
 
+from second_brain.archive_backup import snapshot
+from second_brain.archive_copy import WorkingConflict, prepare
 from second_brain.archive_inspect import changes, inspect
-from second_brain.archive_paths import Layout, directory, read_file
+from second_brain.archive_paths import Layout, directory, read_file, write_json
 from second_brain.vault import private_directory
-
-
-def write_json(folder: int, name: str, report: dict[str, Any]) -> None:
-    temp = uuid4().hex
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump(report, file, ensure_ascii=False, indent=2)
-            file.flush()
-            os.fsync(fd)
-        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
-    except BaseException:
-        os.unlink(temp, dir_fd=folder)
-        raise
-    os.fsync(folder)
 
 
 class Parser(argparse.ArgumentParser):
@@ -35,21 +22,77 @@ class Parser(argparse.ArgumentParser):
 
 def run(argv: list[str] | None = None) -> int:
     parser = Parser(description="Локальный импорт архива", allow_abbrev=False)
-    parser.add_argument("action", choices=["inspect"], help="Осмотреть архив")
+    parser.add_argument(
+        "action",
+        choices=["inspect", "backup", "prepare", "resume", "verify", "stop"],
+        help="Осмотр, резервирование, подготовка, продолжение, проверка или остановка",
+    )
     for key in ("vault", "telegram", "report", "target", "backup"):
         parser.add_argument(
             "--" + key, type=Path, required=key not in {"vault", "telegram"}
         )
+    parser.add_argument("--approve", help="Отпечаток согласованного плана")
+    parser.add_argument(
+        "--independent", action="append", help="Независимая копия с общим UUID"
+    )
     args = parser.parse_args(argv)
     layout = Layout(args.vault, args.telegram, args.report, args.target, args.backup)
     layout.validate()
     with private_directory(args.report) as folder:
-        report = inspect(layout)
+        if args.action == "stop":
+            write_json(folder, "stop.json", {})
+            print("Запрошена остановка до следующей записи.")
+            return 0
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action == "resume" and "stop.json" in os.listdir(folder):
+            os.unlink("stop.json", dir_fd=folder)
+            os.fsync(folder)
+        previous: dict[str, Any] = {}
         if "report.json" in os.listdir(folder):
             previous = json.loads(read_file(layout.report, Path("report.json")))
+        independent = args.independent or []
+        if args.action != "inspect":
+            independent = [
+                r["path"]
+                for r in previous.get("plan", {}).get("entries", [])
+                if r["action"] == "new_id"
+            ]
+        report = inspect(layout, tuple(independent), step=args.action)
+        if previous.get("plan") == report["plan"] and previous.get("backup"):
+            report["backup"] = previous["backup"]
+        if previous:
             report["changes"] = changes(previous["plan"], report["plan"])
         else:
             report["changes"] = []
+        status = 0
+        if args.action != "inspect":
+            if previous.get("plan") != report["plan"]:
+                print("План изменился. Проверьте обновлённый отчёт.", file=sys.stderr)
+                status = 2
+            elif report["space"]["insufficient"]:
+                status = 2
+            elif args.action == "backup":
+                snapshot(layout, report, create=True)
+                print(
+                    f"Резервная копия проверена. Восстановлено файлов {report['backup']['restored']}."
+                )
+            else:
+                if args.action == "prepare" and (
+                    not previous.get("backup") or args.approve != report["fingerprint"]
+                ):
+                    print(
+                        "Нужны проверенная копия и согласие на этот план.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                snapshot(layout, report, create=False)
+                try:
+                    prepare(layout, folder, report, args.action)
+                except WorkingConflict:
+                    print(
+                        "Проверьте конфликты рабочей копии в отчёте.", file=sys.stderr
+                    )
+                    status = 2
         layout.validate()
         with directory(layout.report, output=True) as current:
             if not os.path.sameopenfile(folder, current):
@@ -63,9 +106,13 @@ def run(argv: list[str] | None = None) -> int:
     print(
         f"Изменений в плане {len(report['changes'])} · предупреждений о вложениях {report['attachments']['warnings']}"
     )
+    if "verified" in report.get("working", {}):
+        print(
+            f"Проверено файлов {report['working']['verified']} · изменившихся адресов {len(report['working']['links_changed'])}"
+        )
     if report["space"]["insufficient"]:
         print("Недостаточно места для копий.")
-    return 0
+    return status
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -73,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         return run(argv)
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         print(
-            "Осмотр остановлен. Проверьте разделение папок, доступ, прошлый отчёт и выбор «Избранного».",
+            "Импорт остановлен. Проверьте разделение папок, доступ, план, резервную копию и изменения в рабочей папке.",
             file=sys.stderr,
         )
         return 2
