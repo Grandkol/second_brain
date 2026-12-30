@@ -1,6 +1,6 @@
 from datetime import datetime
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -14,6 +14,71 @@ def monday(path: Path) -> Scenario:
     app = Scenario(path)
     app.now = app.sent = datetime.fromisoformat("2026-10-05T08:00+03:00")
     return app
+
+
+@pytest.mark.parametrize(
+    ("repeat", "days", "expected"),
+    [
+        ("daily", 7, "12.10.2026"),
+        ("weekly\nweekdays: [TH]", 10, "15.10.2026"),
+        ("monthly", 57, "01.12.2026"),
+    ],
+    ids=["daily", "weekly", "monthly"],
+)
+def test_distant_digest_occurrence(
+    tmp_path: Path, repeat: str, days: int, expected: str
+) -> None:
+    (tmp_path / "series.md").write_text(f"""---
+id: {uuid4()}
+type: task
+status: active
+series_id: {uuid4()}
+due: "2026-10-01"
+timezone: Europe/Moscow
+repeat: {repeat}
+missed_policy: skip
+reminders: ["days_before {days}"]
+---
+Сверить список
+""")
+    app = monday(tmp_path)
+    app.restart()
+    (digest,) = app.tick("2026-10-05T07:00Z")
+    assert digest.text.count(f"Срок через {days} дн.") == 1
+    assert expected in digest.text
+    assert not app.tick("2026-10-05T07:00:10Z")
+    assert expected not in app.message("/week", 3).text
+    assert expected not in app.message("/tasks", 4).text
+    card = app.open_task(digest, 2 if repeat == "daily" else 1)
+    assert expected in card.text
+    app.click(card, "Выполнено")
+    assert expected not in app.message("/today", 5).text
+
+
+def test_distant_digest_uses_effective_date_in_owner_zone(tmp_path: Path) -> None:
+    (tmp_path / "series.md").write_text(f"""---
+id: {uuid4()}
+type: task
+status: active
+series_id: {uuid4()}
+due: "2026-10-01T00:30"
+timezone: Asia/Tokyo
+repeat: weekly
+weekdays: [TH]
+missed_policy: skip
+reminders: ["days_before 9", "days_before 16", "days_before 24"]
+exceptions:
+  - "2026-10-22T00:30 cancelled 2026-10-03T08:00Z"
+  - "2026-11-12T00:30 moved 2026-10-30T00:30"
+---
+Сверить список
+""")
+    app = monday(tmp_path)
+    app.restart()
+    (digest,) = app.tick("2026-10-05T07:00Z")
+    assert digest.text.count("Срок через") == 2
+    assert "Срок через 9 дн." in digest.text and "14.10.2026 18:30" in digest.text
+    assert "Срок через 24 дн." in digest.text and "29.10.2026 18:30" in digest.text
 
 
 def test_pending_policy_keeps_first_deadline(tmp_path: Path) -> None:

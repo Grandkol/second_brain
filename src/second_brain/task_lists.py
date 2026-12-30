@@ -1,6 +1,6 @@
 import re
 from base64 import b32encode
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -75,13 +75,31 @@ def overdue(task: Task, now: datetime) -> bool:
     return due is not None and due < now.date()
 
 
+def reminder_days(task: Task, now: datetime) -> frozenset[date]:
+    days: set[date] = set()
+    for rule in task.schedule.reminders:
+        if not rule.startswith("days_before "):
+            continue
+        day = now.date() + timedelta(days=int(rule.split()[1]))
+        days.add(day)
+        # A timed occurrence may fall on another date in the series zone.
+        if isinstance(task.schedule.due, datetime):
+            zone = ZoneInfo(task.schedule.zone)
+            for boundary in (time.min, time.max):
+                days.add(
+                    datetime.combine(day, boundary, now.tzinfo).astimezone(zone).date()
+                )
+    return frozenset(days)
+
+
 def views(tasks: list[Task], now: datetime) -> dict[str, list[Task]]:
     today = now.date()
     result: dict[str, list[Task]] = {key: [] for key in VIEWS}
+    result["advance"] = []
     items = []
     suspended: dict[UUID, Task] = {}
     for series in tasks:
-        for item in occurrences(series, now):
+        for item in occurrences(series, now, extra_days=reminder_days(series, now)):
             if item.status == "active":
                 items.append(item)
             elif item.status == "paused" and paused(
@@ -91,6 +109,8 @@ def views(tasks: list[Task], now: datetime) -> dict[str, list[Task]]:
     upcoming: set[UUID] = set()
     for task in sorted(items, key=lambda t: str(local_due(t, now) or "9999")):
         day = due_day(task, now)
+        if day and f"days_before {(day - today).days}" in task.schedule.reminders:
+            result["advance"].append(task)
         if (
             task.occurrence
             and day

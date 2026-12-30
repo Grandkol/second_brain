@@ -741,7 +741,15 @@ def create_dispatcher(
                 morning,
             )
         else:
-            task = next((t for t in lists["/tasks"] if open_command(t) == text), None)
+            task = next(
+                (
+                    t
+                    for key in ("/tasks", "advance")
+                    for t in lists[key]
+                    if open_command(t) == text
+                ),
+                None,
+            )
             if task:
                 markup = await asyncio.to_thread(
                     card_buttons, database, bot.id, owner_id, task
@@ -2109,12 +2117,13 @@ async def serve(
         while True:
             try:
                 updates = await bot.get_updates(
-                    offset=receiver.offset,
+                    offset=receiver.poll_offset(clock()),
                     timeout=30,
                     allowed_updates=["message", "callback_query"],
                 )
+                received_at = clock()
                 for update in updates:
-                    if not receiver.accept(update):
+                    if not receiver.accept(update, received_at):
                         continue
                     if pending and update.message:
                         await register_update(pending, update)

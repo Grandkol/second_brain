@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -25,6 +26,7 @@ class Receiver:
     offset: int | None
     archive: bool
     floor: int
+    received_at: datetime | None = None
     incoming: int = 0
     pending_pair: tuple[str, str | None, str, str] | None = None
 
@@ -43,25 +45,37 @@ class Receiver:
         )
         self.pending_pair = None
 
+    def poll_offset(self, now: datetime) -> int | None:
+        # Telegram retains updates for at most 24 hours and may renumber after
+        # a week. Stop sending the old offset well inside that gap, including
+        # for pre-migration rows whose age is unknown. Keep the durable boundary
+        # until we have actually processed an update in the new sequence.
+        if self.received_at is None or now - self.received_at >= timedelta(days=2):
+            self.offset = None
+        return self.offset
+
     def acknowledge(self, number: int) -> None:
         if self.offset is None or number >= self.offset:
             self.db.execute(
-                """UPDATE polling SET next_update=%s,receiving=false,last_message=greatest(last_message,%s)
+                """UPDATE polling SET next_update=%s,received_at=%s,receiving=false,last_message=greatest(last_message,%s)
                    WHERE bot_id=%s AND owner_id=%s""",
-                (number + 1, self.incoming, *self.session[2:]),
+                (number + 1, self.received_at, self.incoming, *self.session[2:]),
             )
             self.offset = number + 1
             self.floor = max(self.floor, self.incoming)
 
-    def accept(self, update: Update) -> bool:
+    def accept(self, update: Update, received_at: datetime) -> bool:
         if self.offset is None or update.update_id >= self.offset:
+            self.received_at = received_at
             message = update.message
             self.incoming = (
                 message.message_id
                 if message and message.chat.id == self.session.owner_id
                 else 0
             )
-            if self.archive and self.incoming and self.incoming <= self.floor:
+            if (
+                self.archive or self.offset is None
+            ) and 0 < self.incoming <= self.floor:
                 self.acknowledge(update.update_id)
                 return False
             self.db.execute(
@@ -70,7 +84,7 @@ class Receiver:
             )
         if not self.archive:
             return True
-        if not self.offset or update.update_id < self.offset:
+        if self.offset is not None and update.update_id < self.offset:
             return False
         if update.callback_query:
             origin = update.callback_query.message
@@ -120,6 +134,7 @@ def initialize(db: Connection) -> None:
         bot_id bigint,owner_id bigint,vault text,folder text,next_update bigint,
         last_message bigint NOT NULL DEFAULT 0, journal text,merges text,attempted boolean NOT NULL DEFAULT false,
         receiving boolean NOT NULL DEFAULT false, enabled boolean NOT NULL DEFAULT true, PRIMARY KEY(bot_id,owner_id));
+        ALTER TABLE polling ADD COLUMN IF NOT EXISTS received_at timestamptz;
         CREATE TABLE IF NOT EXISTS receiver_buttons(message_id bigint PRIMARY KEY)""")
 
 
@@ -143,7 +158,7 @@ def lease(session: TaskSession, bot: Bot) -> Iterator[Receiver]:
         lock(db, session.bot_id)
         initialize(db)
         row = db.execute(
-            "SELECT vault,folder,journal,merges,next_update,last_message FROM polling WHERE bot_id=%s AND owner_id=%s",
+            "SELECT vault,folder,journal,merges,next_update,last_message,received_at FROM polling WHERE bot_id=%s AND owner_id=%s",
             session[2:],
         ).fetchone()
         if db.execute("SELECT 1 FROM polling WHERE NOT enabled").fetchone():
@@ -179,7 +194,12 @@ def lease(session: TaskSession, bot: Bot) -> Iterator[Receiver]:
             with db.transaction():
                 check_journal(db, session, recover=True)
         receiver = Receiver(
-            db, session, row[4] if row else None, archive, row[5] if row else 0
+            db,
+            session,
+            row[4] if row else None,
+            archive,
+            row[5] if row else 0,
+            received_at=row[6] if row else None,
         )
         if not row or not row[1]:
             receiver.pending_pair = pair

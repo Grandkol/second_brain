@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Iterator
+from datetime import timedelta
 from hashlib import sha256, shake_256
 from pathlib import Path
 from shutil import copy2, copytree
@@ -78,7 +79,7 @@ reminders: [due]
 
 
 def poll(
-    app: Scenario, database: str, vault: Path, *updates: Update
+    app: Scenario, database: str, vault: Path, *updates: Update, idle: bool = False
 ) -> list[int | None]:
     offsets: list[int | None] = []
 
@@ -87,7 +88,10 @@ def poll(
             return User(id=bot.id, is_bot=True, first_name="Demo")
         if isinstance(method, GetUpdates):
             offsets.append(method.offset)
-            if len(offsets) == 1 and updates:
+            if idle and len(offsets) == 1:
+                app.now += timedelta(days=7)
+                return []
+            if len(offsets) == 1 + int(idle) and updates:
                 return list(updates)
             if app.provider:
                 await asyncio.sleep(0.2)
@@ -138,6 +142,44 @@ def test_restart_requires_same_pair_and_resumes_at_acknowledged_boundary(
 ARCHIVE = DATABASE + " dbname=archive_rehearsal"
 
 
+@pytest.mark.parametrize("restart", [True, False])
+def test_poll_after_silence(tmp_path: Path, restart: bool) -> None:
+    app = Scenario(tmp_path)
+    assert poll(app, DB, tmp_path, message(9100, "/note Первая")) == [None, 9101]
+    if restart:
+        app.now += timedelta(days=7)
+    fresh = message(9101, "/note Вторая").model_copy(update={"update_id": 800})
+    offsets = poll(app, DB, tmp_path, fresh, idle=not restart)
+    assert offsets == ([None, 801] if restart else [9101, None, 801])
+    assert poll(app, DB, tmp_path, fresh) == [801, 801]
+    assert len(list((tmp_path / "Inbox").rglob("*.md"))) == 2
+
+
+def test_empty_polls_do_not_extend_offset_lifetime(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    poll(app, DB, tmp_path, message(9100, "/note Первая"))
+    app.now += timedelta(hours=47)
+    assert poll(app, DB, tmp_path) == [9101]
+    app.now += timedelta(hours=1)
+    assert poll(app, DB, tmp_path) == [None]
+    with psycopg.connect(DB) as db:
+        assert db.execute(
+            "SELECT next_update,last_message FROM polling"
+        ).fetchone() == (9101, 9100)
+
+
+def test_upgrade_without_poll_time_preserves_message_boundary(tmp_path: Path) -> None:
+    app = Scenario(tmp_path)
+    old = message(9100, "/note Первая")
+    poll(app, DB, tmp_path, old)
+    with psycopg.connect(DB) as db:
+        db.execute("ALTER TABLE polling DROP COLUMN received_at")
+    replies = len(app.messages)
+    assert poll(app, DB, tmp_path, old) == [None, 9101]
+    assert len(app.messages) == replies
+    assert poll(app, DB, tmp_path) == [9101]
+
+
 @pytest.fixture(autouse=True)
 def simulate_local_encoder(monkeypatch: pytest.MonkeyPatch) -> None:
     from second_brain.local_model import LocalModel
@@ -178,6 +220,26 @@ def rehearsal(
 
 def server(root: Path) -> Path:
     return root / "server"
+
+
+def test_silent_archive_keeps_message_boundary(
+    tmp_path: Path, rehearsal: Scenario
+) -> None:
+    app = rehearsal
+    prepare(tmp_path, {"text": "Архив"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    old = message(9100, "/note До перехода")
+    poll(app, DB, app.vault, old)
+    connect(tmp_path)
+    app.now += timedelta(days=8)
+    replay = old.model_copy(update={"update_id": 801})
+    fresh = message(9101, "/note После перехода").model_copy(update={"update_id": 800})
+    target = server(tmp_path)
+    assert poll(app, ARCHIVE, target, fresh, replay) == [None, 802]
+    (saved,) = (target / "Inbox").rglob("*.md")
+    assert "После перехода" in saved.read_text()
+    assert poll(app, ARCHIVE, target) == [802]
 
 
 def score(

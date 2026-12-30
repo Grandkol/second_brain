@@ -71,16 +71,18 @@ def daily_lines(
             item
             for item in lists["/week"]
             if due_day(item, local) == tomorrow
-            and "prior_digest" in item.schedule.reminders
+            and (
+                "prior_digest" in item.schedule.reminders
+                or "days_before 1" in item.schedule.reminders
+            )
             and timely(item)
         ],
     }
-    for item in lists["/tasks"]:
+    for item in lists["advance"]:
         day = due_day(item, local)
         if day and day > tomorrow and timely(item):
             distance = (day - local.date()).days
-            if f"days_before {distance}" in item.schedule.reminders:
-                groups.setdefault(f"⚠ Срок через {distance} дн.", []).append(item)
+            groups.setdefault(f"⚠ Срок через {distance} дн.", []).append(item)
     for title, items in groups.items():
         for task in items:
             flag = (

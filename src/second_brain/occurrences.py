@@ -56,7 +56,11 @@ def occurrence_key(task: Task) -> str:
 
 
 def occurrences(
-    task: Task, now: datetime, unclear: list[date] | None = None
+    task: Task,
+    now: datetime,
+    unclear: list[date] | None = None,
+    *,
+    extra_days: frozenset[date] = frozenset(),
 ) -> list[Task]:
     props = task.properties
     start = task.schedule.due
@@ -107,11 +111,26 @@ def occurrences(
         if through >= end:
             break
         since = max(first, through + timedelta(days=1))
-    originals.update(
-        key
-        for key, entry in exceptions.items()
-        if date.fromisoformat(entry.get("moved", key)[:10]) <= end
-    )
+    # Resolve distant reminders without materializing every intervening day.
+    # Hourly intervals and completion chains are already enumerated in full.
+    for day in extra_days:
+        if day <= end:
+            continue
+        _, repeat = rule(day)
+        if repeat in CALENDAR:
+            matches = next(calendar_dates(repeat, first, day, props), None) == day
+        else:
+            matches = repeat == "daily" or DAYS[day.weekday()] in repeat.split()
+        if matches:
+            originals.add(day.isoformat() + suffix)
+    for key, entry in exceptions.items():
+        effective = date.fromisoformat(entry.get("moved", key)[:10])
+        if (
+            effective <= end
+            or effective in extra_days
+            or date.fromisoformat(key[:10]) in extra_days
+        ):
+            originals.add(key)
     for original in sorted(originals):
         day = date.fromisoformat(original[:10])
         policy, _ = rule(day)
@@ -199,8 +218,10 @@ def occurrences(
 def selected(task: Task, key: str, now: datetime) -> Task:
     if not key:
         return task
+    original = date.fromisoformat(OccurrenceKey.parse(key).original[:10])
+    items = occurrences(task, now, extra_days=frozenset({original}))
     return next(
-        (item for item in occurrences(task, now) if item.occurrence == key),
+        (item for item in items if item.occurrence == key),
         replace(task, status="skipped"),
     )
 

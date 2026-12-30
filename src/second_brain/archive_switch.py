@@ -96,7 +96,8 @@ def desktop(
 
 def stand(db: Connection, session: TaskSession, *, prefix: str = "") -> dict[str, Any]:
     row = db.execute(
-        """SELECT vault,folder,journal,merges,next_update,attempted,last_message FROM polling
+        """SELECT vault,folder,journal,merges,next_update,attempted,last_message,
+                      to_jsonb(polling)->>'received_at' FROM polling
                       WHERE bot_id=%s AND owner_id=%s""",
         session[2:],
     ).fetchone()
@@ -124,6 +125,8 @@ def stand(db: Connection, session: TaskSession, *, prefix: str = "") -> dict[str
     assert pending
     return {
         "offset": row[4],
+        # Preserve pre-upgrade handoff snapshots until the next real update.
+        **({"received_at": row[7]} if row[7] is not None else {}),
         "last_message": row[6],
         "attempted": row[5],
         "pair": digest(row[:4]),
@@ -362,13 +365,14 @@ def run(
                     previous, old, db, session, refresh=phase == "returned"
                 )
                 db.execute(
-                    """INSERT INTO polling(bot_id,owner_id,vault,folder,journal,merges,next_update,last_message,enabled) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false)
-                    ON CONFLICT(bot_id,owner_id) DO UPDATE SET next_update=excluded.next_update,last_message=excluded.last_message""",
+                    """INSERT INTO polling(bot_id,owner_id,vault,folder,journal,merges,next_update,last_message,received_at,enabled) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,false)
+                    ON CONFLICT(bot_id,owner_id) DO UPDATE SET next_update=excluded.next_update,last_message=excluded.last_message,received_at=excluded.received_at""",
                     (
                         *session[2:],
                         *receiver.storage(session),
                         before["offset"],
                         before["last_message"],
+                        before.get("received_at"),
                     ),
                 )
                 baseline = {"stand": before, "archive": stand(db, session)}
