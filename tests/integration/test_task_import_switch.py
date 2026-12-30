@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Iterator
+from hashlib import sha256, shake_256
 from pathlib import Path
 from shutil import copy2, copytree
 from typing import Any
@@ -137,6 +138,22 @@ def test_restart_requires_same_pair_and_resumes_at_acknowledged_boundary(
 ARCHIVE = DATABASE + " dbname=archive_rehearsal"
 
 
+@pytest.fixture(autouse=True)
+def simulate_local_encoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    from second_brain.local_model import LocalModel
+
+    # Exercise the production model selection and decision path offline.
+    # These synthetic vectors measure no personal search quality.
+    def encode(self: LocalModel, texts: list[str], *, query: bool) -> list[list[float]]:
+        return [
+            [float(v) - 127.5 for v in shake_256(text.encode()).digest(384)]
+            for text in texts
+        ]
+
+    monkeypatch.setattr(LocalModel, "encode", encode)
+    monkeypatch.setenv("SEARCH_MODEL", "minilm")
+
+
 @pytest.fixture
 def rehearsal(
     tmp_path: Path,
@@ -163,7 +180,33 @@ def server(root: Path) -> Path:
     return root / "server"
 
 
-def transfer(root: Path) -> list[str]:
+def score(
+    root: Path, args: list[str], *, approved: bool = True, success: bool = True
+) -> dict[str, Any]:
+    sample = root / "remote/queries.json"
+    manifest = json.loads((root / "remote/search-manifest.json").read_bytes())
+    first = next(e["id"] for e in manifest["files"] if e["target"].endswith("/12-1.md"))
+    sample.write_text(
+        json.dumps(
+            [
+                {
+                    "query": "12-1",
+                    "private": False,
+                    "id": first if success else str(uuid4()),
+                },
+                {"query": "абракадабра", "private": False},
+            ]
+        )
+    )
+    sample.chmod(0o600)
+    key = sha256(sample.read_bytes()).hexdigest()
+    extra = ["--approve-reduced", key] if approved else []
+    assert archive_search.main(["quality", *args, "--sample-sha256", key, *extra]) == 0
+    result: dict[str, Any] = json.loads((root / "remote/quality.json").read_bytes())
+    return result
+
+
+def transfer(root: Path, *, qualify: bool = True) -> list[str]:
     report = root / "report"
     assert archive_search.main(["manifest", "--report", str(report)]) == 0
     copy2(report / "search-manifest.json", root / "remote")
@@ -174,6 +217,8 @@ def transfer(root: Path) -> list[str]:
         (path / ".stfolder" / "syncthing-archive.txt").write_text("paired")
     args = ["--report", str(root / "remote"), "--target", str(server(root))]
     assert archive_search.main(["index", *args]) == 0
+    if qualify:
+        assert score(root, args)["reduced_passed"]
     return args
 
 
@@ -400,7 +445,6 @@ def test_archive_rehearsal_from_interrupted_copy_to_reconciliation(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     import os
-    from hashlib import sha256
 
     from second_brain import archive
     from tests.integration.test_task_graph_duplicates import duplicates, preview
@@ -733,3 +777,27 @@ def test_digest_already_delivered_before_cutover_is_not_sent_a_second_time(
         app.restart()
         assert not app.tick("2026-10-06T10:00:45+03:00")
         assert len(app.tick("2026-10-07T10:00+03:00")) == 1
+
+
+def test_cutover_requires_current_quality_decision_and_working_model(
+    tmp_path: Path,
+    rehearsal: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepare(tmp_path, {"text": "Датчик"})
+    args = transfer(tmp_path, qualify=False)
+    paired(tmp_path)
+    poll(rehearsal, DB, rehearsal.vault, message(8, "/budget"))
+    assert not step(tmp_path, "check", blocked=True)["approval"]
+    assert not score(tmp_path, args, approved=False)["reduced_passed"]
+    assert not step(tmp_path, "check", blocked=True)["approval"]
+    assert score(tmp_path, args)["reduced_passed"]
+    approval = step(tmp_path, "check")["approval"]
+    step(tmp_path, "confirm", "--approve", approval)
+    assert not score(tmp_path, args, success=False)["reduced_passed"]
+    step(tmp_path, "switch", "--approve", approval, blocked=True)
+    assert not step(tmp_path, "check", blocked=True)["approval"]
+    assert score(tmp_path, args)["reduced_passed"]
+    with monkeypatch.context() as m:
+        m.delenv("SEARCH_MODEL", raising=False)
+        assert not step(tmp_path, "check", blocked=True)["approval"]

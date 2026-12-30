@@ -123,7 +123,7 @@ def bind(session: TaskSession, manifest: dict[str, Any]) -> None:
                 pass
             db.execute("""CREATE TABLE archive_binding(
                 singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
-                bot_id bigint, owner_id bigint, vault text, folder text NOT NULL, manifest jsonb NOT NULL, registration text)""")
+                bot_id bigint, owner_id bigint, vault text, folder text NOT NULL, manifest jsonb NOT NULL, registration text, quality jsonb)""")
             db.execute(
                 "INSERT INTO archive_binding(bot_id,owner_id,vault,folder,manifest) VALUES (%s,%s,%s,%s,%s)",
                 (*scope(session), folder, Jsonb(manifest)),

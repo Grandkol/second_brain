@@ -7,12 +7,14 @@ import re
 import resource
 import sys
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import Any
 from uuid import UUID
 
 import psycopg
+from psycopg.types.json import Jsonb
 
 from second_brain import (
     chat_policy,
@@ -119,6 +121,14 @@ def coverage(session: TaskSession) -> dict[str, Any]:
             )
     return {
         "fingerprint": manifest["fingerprint"],
+        "corpus": sha256(
+            json.dumps(
+                sorted(
+                    (str(k), d.version, d.private)
+                    for k, d in snapshot.documents.items()
+                )
+            ).encode()
+        ).hexdigest(),
         "model": model.key if model else None,
         "entries": entries,
         "merged": merged,
@@ -153,6 +163,7 @@ def run(argv: list[str] | None) -> int:
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--target", type=Path)
     parser.add_argument("--sample-sha256")
+    parser.add_argument("--approve-reduced")
     args = parser.parse_args(argv)
     report: Path = args.report
     target: Path | None = args.target
@@ -187,18 +198,26 @@ def run(argv: list[str] | None) -> int:
                 )
                 return 2 if result["violation"] else 0
             if args.action == "quality":
+                with psycopg.connect(session.database) as db:
+                    db.execute("UPDATE archive_binding SET quality=NULL")
                 stats = coverage(session)
                 summary = measure(
                     session,
                     read_file(report, Path("queries.json")),
                     args.sample_sha256,
                     stats,
+                    args.approve_reduced,
                 )
                 write_json(folder, "quality.json", summary)
+                if summary["personal_passed"] or summary["reduced_passed"]:
+                    with psycopg.connect(session.database) as db:
+                        db.execute(
+                            "UPDATE archive_binding SET quality=%s", (Jsonb(summary),)
+                        )
                 print(
                     f"Попадания {summary['hits']} из {summary['positive']} · пустые выдачи {summary['empty']} из {summary['negative']}"
                 )
-                if not summary["personal_passed"]:
+                if not (summary["personal_passed"] or summary["reduced_passed"]):
                     print(
                         "Качество личного поиска не подтверждено. Оставьте действующий стенд и проверьте отчёт."
                     )

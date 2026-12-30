@@ -17,6 +17,7 @@ from second_brain import (
     archive_ledger,
     archive_registry,
     archive_search,
+    embeddings,
     receiver,
     task_files,
 )
@@ -138,6 +139,38 @@ def stand(db: Connection, session: TaskSession, *, prefix: str = "") -> dict[str
     }
 
 
+def verified_quality(
+    db: Connection, session: TaskSession, report: Path, index: dict[str, Any]
+) -> dict[str, Any] | None:
+    from second_brain.local_model import LocalModel
+
+    row = db.execute("SELECT quality FROM archive_binding FOR SHARE").fetchone()
+    if not row or not row[0]:
+        return None
+    quality: dict[str, Any] = row[0]
+    try:
+        if (
+            any(
+                quality[key] != index[key] for key in ("fingerprint", "model", "corpus")
+            )
+            or json.loads(read_file(report, Path("quality.json"))) != quality
+            or sha256(read_file(report, Path("queries.json"))).hexdigest()
+            != quality["sample"]
+        ):
+            return None
+        model = embeddings.configured(session)
+        if (
+            type(model) is not LocalModel
+            or model.name != "minilm"
+            or model.key != quality["model"]
+        ):
+            return None
+        embeddings.vectors(model, ["Проверка"], query=True)
+    except (OSError, ValueError, embeddings.Unavailable):
+        return None
+    return quality
+
+
 def run(
     action: str, report: Path, target: Path, folder: int, approval: str | None
 ) -> int:
@@ -248,7 +281,9 @@ def run(
                 complete=True,
             )
             index = archive_search.coverage(session)
+            quality = verified_quality(db, session, report, index)
             result = {
+                "quality": quality,
                 **row[0],
                 "stand": before,
                 "indexed": index["words"],
@@ -266,8 +301,10 @@ def run(
             print(
                 f"На стенде заметок {before['notes']} · активных задач {before['tasks']} · незавершённых доставок {before['pending']} · операций AI {before['operations']} · расходы ${before['spent']} · резерв ${before['reserved']}"
             )
-            blocked = any(before[k] for k in ("tasks", "pending", "operations")) or any(
-                index[k] for k in ("missing", "pending", "incomplete")
+            blocked = (
+                quality is None
+                or any(before[k] for k in ("tasks", "pending", "operations"))
+                or any(index[k] for k in ("missing", "pending", "incomplete"))
             )
             if action == "check":
                 result["approval"] = None if blocked else digest(result)

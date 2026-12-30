@@ -79,10 +79,16 @@ def background(session: TaskSession, done: Event) -> None:
 
 
 def measure(
-    session: TaskSession, raw: bytes, approved: str, stats: dict[str, Any]
+    session: TaskSession,
+    raw: bytes,
+    approved: str,
+    stats: dict[str, Any],
+    reduced: str | None = None,
 ) -> dict[str, Any]:
     if not approved or sha256(raw).hexdigest() != approved:
         raise ValueError("Unapproved sample")
+    if reduced is not None and reduced != approved:
+        raise ValueError("Unapproved reduced sample")
     cases = json.loads(raw)
     if not isinstance(cases, list) or not cases:
         raise ValueError("Missing cases")
@@ -149,8 +155,24 @@ def measure(
         and model.name == "minilm"
         and model.key == stats["model"]
     )
+    complete = positive >= 20 and negative >= 5
+    passed = (
+        real
+        and not warnings
+        and not violations
+        and not stats["missing"]
+        and not stats["pending"]
+        and not stats["incomplete"]
+        and positive > 0
+        and negative > 0
+        and hits * 10 >= positive * 9
+        and empty * 5 >= negative * 4
+        and p95 <= 2000
+    )
     return {
         "fingerprint": stats["fingerprint"],
+        "corpus": stats["corpus"],
+        "reduced_approval": reduced,
         "sample": approved,
         "model": stats["model"],
         "minilm": real,
@@ -162,13 +184,6 @@ def measure(
         "warnings": warnings,
         "missed": missed,
         "warm_p95_ms": p95,
-        "personal_passed": real
-        and not warnings
-        and not violations
-        and not stats["missing"]
-        and positive >= 20
-        and hits * 10 >= positive * 9
-        and negative >= 5
-        and empty * 5 >= negative * 4
-        and p95 <= 2000,
+        "personal_passed": passed and complete,
+        "reduced_passed": passed and not complete and reduced == approved,
     }
