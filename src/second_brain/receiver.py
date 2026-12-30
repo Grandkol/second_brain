@@ -26,6 +26,22 @@ class Receiver:
     archive: bool
     floor: int
     incoming: int = 0
+    pending_pair: tuple[str, str | None, str, str] | None = None
+
+    def connected(self) -> None:
+        if self.pending_pair is None:
+            return
+        if (
+            storage(self.session) != self.pending_pair
+            or guard(self.session.vault).is_dir()
+        ):
+            raise ValueError("Vault changed during startup")
+        self.db.execute(
+            """INSERT INTO polling(bot_id,owner_id,vault,folder,journal,merges) VALUES (%s,%s,%s,%s,%s,%s)
+               ON CONFLICT(bot_id,owner_id) DO UPDATE SET folder=excluded.folder""",
+            (*self.session[2:], *self.pending_pair),
+        )
+        self.pending_pair = None
 
     def acknowledge(self, number: int) -> None:
         if self.offset is None or number >= self.offset:
@@ -160,15 +176,11 @@ def lease(session: TaskSession, bot: Bot) -> Iterator[Receiver]:
             row[0] != pair[0] or row[1] and row[1] != pair[1] or row[2:4] != pair[2:]
         ):
             raise ValueError("Wrong Vault")
-        if not row or not row[1]:
-            db.execute(
-                """INSERT INTO polling(bot_id,owner_id,vault,folder,journal,merges) VALUES (%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT(bot_id,owner_id) DO UPDATE SET folder=excluded.folder""",
-                (*session[2:], *pair),
-            )
         receiver = Receiver(
             db, session, row[4] if row else None, archive, row[5] if row else 0
         )
+        if not row or not row[1]:
+            receiver.pending_pair = pair
         bot.session.middleware.register(receiver.sending)
         try:
             yield receiver

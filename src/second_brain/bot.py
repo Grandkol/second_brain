@@ -2149,6 +2149,7 @@ async def serve(
 
     async with bot:
         identity = await bot.me()
+        receiver.connected()
         if identity.username:
             with suppress(TelegramAPIError, OSError):
                 await register_commands(bot, owner_id)
