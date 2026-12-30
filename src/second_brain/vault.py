@@ -23,6 +23,16 @@ class AmbiguousNote(Exception):
         self.note_id = note_id
 
 
+def conflicts(names: list[str]) -> set[str]:
+    """Quarantine both names even when an editor changed or removed the UUID."""
+    blocked: set[str] = set()
+    for name in names:
+        key = name.casefold()
+        if ".sync-conflict-" in key and key.endswith(".md"):
+            blocked.update((key, key.split(".sync-conflict-", 1)[0] + ".md"))
+    return blocked
+
+
 def walk_active(vault: Path) -> Iterator[tuple[Path, list[str], list[str]]]:
     """Exclude source history and Syncthing copies from active records. Path.walk lists symlinks as files."""
 

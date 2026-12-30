@@ -56,6 +56,9 @@ def initialize_queue(db: psycopg.Connection[tuple[object, ...]]) -> None:
     )
     db.execute("ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS retry_token uuid")
     db.execute("ALTER TABLE task_signals ADD COLUMN IF NOT EXISTS retry_at timestamptz")
+    db.execute("""CREATE INDEX IF NOT EXISTS task_signals_due
+        ON task_signals(bot_id,owner_id,at,id)
+        WHERE state IN ('pending','requested','rejected')""")
     db.execute("""
         CREATE TABLE IF NOT EXISTS task_calendars (
             bot_id bigint NOT NULL, owner_id bigint NOT NULL, task_id uuid NOT NULL,

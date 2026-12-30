@@ -37,12 +37,14 @@ from second_brain import (
     chat_history,
     chat_input,
     chat_temporary,
+    diagnostics,
     graph_chat,
     knowledge,
     knowledge_ai,
     knowledge_chat,
     material_policy,
     progress,
+    versions,
 )
 from second_brain.ai import AI, BudgetWarning, Provider
 from second_brain.ai_menu import ai_menu
@@ -224,6 +226,24 @@ def create_dispatcher(
             or message.from_user.id != owner_id
             or message.sender_chat is not None
         ):
+            return
+        diagnostic = (message.text or "").strip()
+        if (
+            database
+            and diagnostic in diagnostics.COMMANDS
+            and not (message.forward_origin or message.forward_date)
+        ):
+            try:
+                report = await asyncio.to_thread(
+                    diagnostics.inspect,
+                    TaskSession(database, vault, bot.id, owner_id),
+                    clock(),
+                )
+                answer = report.render(diagnostic)
+            except (psycopg.Error, OSError):
+                answer = "Не удалось получить состояние. Проверьте подключение к базе."
+            with suppress(TelegramAPIError, OSError):
+                await message.answer(answer)
             return
         try:
             if (
@@ -1954,7 +1974,7 @@ def _safe_diagnostic(record: logging.LogRecord) -> bool:
         return False
     record.msg = '{"operation":"%s","level":"%s"}'
     record.args = (record.name, record.levelname)
-    record.exc_info = record.exc_text = None
+    record.exc_info = record.exc_text = record.stack_info = None
     return True
 
 
@@ -2075,6 +2095,8 @@ async def serve(
         await schedules_ready.wait()
         while True:
             await asyncio.sleep(60)
+            with suppress(ValueError, OSError):
+                await asyncio.to_thread(versions.expire, vault, clock())
             try:
                 await asyncio.to_thread(
                     expire_trash,

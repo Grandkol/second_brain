@@ -11,7 +11,8 @@ from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
 from second_brain.tasks import InvalidTask, Task, parse_task
-from second_brain.vault import document_directory, read_document
+from second_brain.vault import conflicts, document_directory, read_document
+from second_brain.versions import preserve
 
 
 def changed(task: Task, changes: dict[str, object]) -> Task:
@@ -154,6 +155,9 @@ def replace_document(
                         or read_document(vault, path) != expected
                     ):
                         raise OSError("Document changed")
+                if name.casefold() in conflicts(os.listdir(directory)):
+                    raise OSError("Unresolved sync conflict")
+                preserve(vault, path, expected)
                 atomic_rename(directory, temporary, name, exchange=True)
             except BaseException:
                 os.unlink(temporary, dir_fd=directory)

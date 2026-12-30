@@ -64,6 +64,10 @@ if [ "$status" = FAIL ]; then
 fi
 check "PostgreSQL + pgvector" "Check the pinned pgvector image and the required ranking test." compose run --rm --no-deps -T client
 
+check "Backup + restore" "Check the isolated Restic and PostgreSQL recovery drill." \
+    compose run --rm --no-deps -T --user postgres client .venv/bin/python -B -m pytest \
+    -p no:cacheprovider -v --tb=no -rN tests/integration/test_backup.py --required-tests=tests/required/backup.txt
+
 check "PostgreSQL + capture" "Check required delivery and restart tests." \
     compose run --rm --no-deps -T client .venv/bin/python -m pytest -v --tb=no -rN \
     tests/integration/test_delivery.py tests/integration/test_recovery.py \

@@ -11,6 +11,7 @@ from second_brain.task_versions import head
 from second_brain.tasks import frontmatter
 from second_brain.vault import (
     WriteFailure,
+    conflicts,
     document_directory,
     read_document,
     walk_active,
@@ -120,7 +121,9 @@ def open_sources(
     versions: list[tuple[str, bool]] | None = None,
 ) -> bool:
     documents: dict[UUID, tuple[Path, dict[str, object], str]] = {}
+    conflicted: set[UUID] = set()
     for root, dirs, files in walk_active(vault):
+        blocked_names = conflicts(files)
         if any((root / name).is_symlink() for name in dirs + files):
             return False
         for name in files:
@@ -134,6 +137,8 @@ def open_sources(
             if not isinstance(fields, dict) or "id" not in fields:
                 continue
             identifier = UUID(str(fields["id"]))
+            if name.casefold() in blocked_names:
+                conflicted.add(identifier)
             if identifier in documents:
                 return False
             documents[identifier] = path, fields, sha256(raw).hexdigest()
@@ -154,7 +159,8 @@ def open_sources(
             path, fields, version = documents[source]
             current = head(db, (*owner, source))
             if (
-                source in pending
+                source in conflicted
+                or source in pending
                 or source in derived
                 or chat_copy(fields)
                 or fields.get("type") == "digest"

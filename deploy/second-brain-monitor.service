@@ -1,0 +1,17 @@
+[Unit]
+Description=Second Brain test installation health check
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/second-brain-backup/paths.env
+EnvironmentFile=/etc/second-brain/telegram.env
+EnvironmentFile=-/etc/second-brain-backup/monitor.env
+StateDirectory=second-brain-monitor
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I -B /opt/second-brain/scripts/watchdog.py
+TimeoutStartSec=90
+UMask=0077
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes

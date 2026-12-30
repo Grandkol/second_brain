@@ -54,6 +54,8 @@ src/second_brain/vault/*/**
 **/*.sqlite*
 **/*.dump
 **/*.pgdump
+**/*.sbv
+**/.version-error
 **/*.pgsql
 **/*dump*.sql
 **/*backup*.sql

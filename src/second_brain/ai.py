@@ -107,6 +107,7 @@ def initialize_ai(db: Connection) -> None:
         ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS archive_stage text;
+        ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS enqueued_at timestamptz NOT NULL DEFAULT now();
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS output_limit int NOT NULL DEFAULT 1024;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS blocked text;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS answer_hold numeric NOT NULL DEFAULT 0,
@@ -415,10 +416,13 @@ class AI:
         self, db: Connection, day: date, *, knowledge: bool = False
     ) -> tuple[Decimal, Decimal]:
         row = db.execute(
-            """SELECT coalesce(sum(actual),0),coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0) + coalesce(sum(answer_hold),0)
-            FROM ai_attempts JOIN ai_jobs USING(bot_id,owner_id,test,job)
-            WHERE bot_id=%s AND owner_id=%s AND test=%s AND date_trunc('month',day)=%s
-            AND (NOT %s OR kind='knowledge')""",
+            """SELECT coalesce(sum(paid),0),coalesce(sum(reserved),0) FROM (
+                SELECT job,sum(actual) AS paid,
+                    coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0)+max(answer_hold) AS reserved
+                FROM ai_attempts JOIN ai_jobs USING(bot_id,owner_id,test,job)
+                WHERE bot_id=%s AND owner_id=%s AND test=%s AND date_trunc('month',day)=%s
+                AND (NOT %s OR kind='knowledge') GROUP BY job
+            ) AS per_job""",
             (*self.owner, day.replace(day=1), knowledge),
         ).fetchone()
         assert row
@@ -525,14 +529,17 @@ class AI:
                 (*self.owner, period),
             ).fetchall()
             conversations = db.execute(
-                """SELECT conversation,coalesce(sum(actual),0),
-                          coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0) + coalesce(sum(answer_hold),0)
-                   FROM ai_attempts JOIN ai_jobs USING(bot_id,owner_id,test,job)
-                   JOIN chat_turns ON (ai_attempts.bot_id,ai_attempts.owner_id,
-                       CASE WHEN kind='web' THEN subject ELSE job END)=
-                       (chat_turns.bot_id,chat_turns.owner_id,id)
-                   WHERE ai_attempts.bot_id=%s AND ai_attempts.owner_id=%s AND ai_attempts.test=%s
-                     AND date_trunc('month',day)=%s GROUP BY conversation ORDER BY conversation""",
+                """SELECT conversation,coalesce(sum(paid),0),sum(reserved) FROM (
+                    SELECT conversation,job,sum(actual) AS paid,
+                        coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0)+max(answer_hold) AS reserved
+                    FROM ai_attempts JOIN ai_jobs USING(bot_id,owner_id,test,job)
+                    JOIN chat_turns ON (ai_attempts.bot_id,ai_attempts.owner_id,
+                        CASE WHEN kind='web' THEN subject ELSE job END)=
+                        (chat_turns.bot_id,chat_turns.owner_id,id)
+                    WHERE ai_attempts.bot_id=%s AND ai_attempts.owner_id=%s AND ai_attempts.test=%s
+                        AND date_trunc('month',day)=%s
+                    GROUP BY conversation,job
+                ) AS per_job GROUP BY conversation ORDER BY conversation""",
                 (*self.owner, period),
             ).fetchall()
         if state.failure:
