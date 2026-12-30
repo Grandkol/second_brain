@@ -152,6 +152,19 @@ def storage(
     return str(session.vault), folder, str(journal), str(merges)
 
 
+def verify_archive(db: Connection, session: TaskSession) -> None:
+    from second_brain.archive_registry import bound
+
+    manifest = bound(db, session)
+    for entry in manifest["files"]:
+        if (
+            entry["kind"] == "marker"
+            and sha256(read_file(session.vault, Path(entry["target"]))).hexdigest()
+            != entry["result"]
+        ):
+            raise ValueError("Check privacy markers")
+
+
 @contextmanager
 def lease(session: TaskSession, bot: Bot) -> Iterator[Receiver]:
     with psycopg.connect(session.database, autocommit=True) as db:
@@ -171,20 +184,10 @@ def lease(session: TaskSession, bot: Bot) -> Iterator[Receiver]:
         if archive:
             from second_brain.archive_analysis import active
             from second_brain.archive_ledger import check_journal
-            from second_brain.archive_registry import bound
 
             if not row or not row[4] or not active(db, session):
                 raise ValueError("Inactive archive")
-            manifest = bound(db, session)
-            for entry in manifest["files"]:
-                if (
-                    entry["kind"] == "marker"
-                    and sha256(
-                        read_file(session.vault, Path(entry["target"]))
-                    ).hexdigest()
-                    != entry["result"]
-                ):
-                    raise ValueError("Check privacy markers")
+            verify_archive(db, session)
         pair = storage(session)
         if row and (
             row[0] != pair[0] or row[1] and row[1] != pair[1] or row[2:4] != pair[2:]

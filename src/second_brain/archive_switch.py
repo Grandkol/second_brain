@@ -94,15 +94,19 @@ def desktop(
         )
 
 
-def stand(db: Connection, session: TaskSession, *, prefix: str = "") -> dict[str, Any]:
+def stand(
+    db: Connection, session: TaskSession, *, prefix: str = "", publishing: bool = False
+) -> dict[str, Any]:
     row = db.execute(
         """SELECT vault,folder,journal,merges,next_update,attempted,last_message,
-                      to_jsonb(polling)->>'received_at' FROM polling
+                      to_jsonb(polling)->>'received_at',to_jsonb(polling)->>'handoff_pair' FROM polling
                       WHERE bot_id=%s AND owner_id=%s""",
         session[2:],
     ).fetchone()
     if not row or row[:4] != receiver.storage(session, prefix=prefix) or not row[4]:
         raise ValueError("Missing or stale polling boundary")
+    if not publishing:
+        archive_ledger.check_journal(db, session, prefix=prefix)
     files = inventory(session.vault, [], Facts())
     tasks = task_files.documents(session.vault)
     pending = db.execute("""SELECT
@@ -129,8 +133,8 @@ def stand(db: Connection, session: TaskSession, *, prefix: str = "") -> dict[str
         **({"received_at": row[7]} if row[7] is not None else {}),
         "last_message": row[6],
         "attempted": row[5],
-        "pair": digest(row[:4]),
-        "ledger": archive_ledger.stamp(db, session, prefix=prefix),
+        "pair": row[8] or digest(row[:4]),
+        "ledger": archive_ledger.stamp(db, session),
         "files": digest(sorted((e.path, e.version, e.reason) for e in files)),
         "notes": sum(e.kind == "note" for e in files) - len(tasks),
         "tasks": sum(not d.task or d.task.status == "active" for d in tasks),
@@ -140,6 +144,22 @@ def stand(db: Connection, session: TaskSession, *, prefix: str = "") -> dict[str
         "reserved": str(pending[3]),
         "last_digest": pending[4],
     }
+
+
+def publish_journal(
+    db: Connection, session: TaskSession, baseline: dict[str, Any]
+) -> None:
+    if (
+        db.execute("SELECT enabled FROM polling").fetchall() != [(False,)]
+        or archive_analysis.active(db, session)
+        or stand(db, session, publishing=True) != baseline["archive"]
+    ):
+        raise ValueError("Destination changed during journal publication")
+    archive_ledger.publish(db, session, baseline["prior"])
+    if not db.execute(
+        "UPDATE archive_handoff SET phase='prepared' WHERE phase='publishing'"
+    ).rowcount:
+        raise ValueError("Unexpected handoff phase")
 
 
 def verified_quality(
@@ -227,19 +247,29 @@ def run(
         if old.vault.is_relative_to(target) or target.is_relative_to(old.vault):
             raise ValueError("Overlapping stores")
         with psycopg.connect(old.database) as previous:
-            if action != "check" or row[4] == "prepared":
+            if action != "check" or row[4] in {"publishing", "prepared"}:
                 receiver.lock(previous, old.bot_id)
                 receiver.lock(db, session.bot_id)
             enabled = previous.execute("SELECT enabled FROM polling").fetchall()
             phase = row[4]
             if enabled not in ([(True,)], [(False,)]) or (
                 phase not in {"prepared", "returning"}
-                and enabled[0][0] != (phase in {"review", "returned"})
+                and enabled[0][0] != (phase in {"review", "returned", "publishing"})
             ):
                 raise ValueError("Unexpected receiver state")
             if action != "check":
                 db.execute("SELECT 1 FROM archive_analysis FOR UPDATE")
             before = stand(previous, old, prefix="TEST_")
+            if phase == "publishing":
+                if action != "check" and (
+                    action != "switch"
+                    or approval != row[1]
+                    or not row[2]
+                    or before != row[3]["stand"]
+                ):
+                    raise ValueError("Recheck interrupted handoff")
+                publish_journal(db, session, row[3])
+                phase = "prepared"
             if phase in {"prepared", "returned", "returning"}:
                 if (
                     row[3]["archive"] != stand(db, session)
@@ -361,7 +391,7 @@ def run(
                 raise ValueError("Shared auxiliary storage")
             if phase != "prepared":
                 receiver.initialize(db)
-                archive_ledger.transfer(
+                prior = archive_ledger.transfer(
                     previous, old, db, session, refresh=phase == "returned"
                 )
                 db.execute(
@@ -375,14 +405,21 @@ def run(
                         before.get("received_at"),
                     ),
                 )
-                baseline = {"stand": before, "archive": stand(db, session)}
+                baseline = {
+                    "stand": before,
+                    "archive": stand(db, session, publishing=True),
+                    "prior": prior,
+                }
                 db.execute(
-                    "UPDATE archive_handoff SET baseline=%s,phase='prepared'",
+                    "UPDATE archive_handoff SET baseline=%s,phase='publishing'",
                     (Jsonb(baseline),),
                 )
-                # Persist the disabled destination before retiring the sender.
-                # Session locks protect both polling boundaries across commits.
+                # Persist the disabled destination and exact journal intent first.
                 db.commit()
+                db.execute("SELECT 1 FROM archive_handoff FOR UPDATE")
+                publish_journal(db, session, baseline)
+            # Session locks protect both polling boundaries across commits.
+            db.commit()
             if enabled[0][0]:
                 previous.execute("UPDATE polling SET enabled=false")
                 previous.commit()

@@ -180,6 +180,8 @@
 
 ## Проверки и эксплуатация
 
+[Аварийное восстановление на новом VPS](docs/operations/disaster-recovery.md) · [Продолжение прерванного переключения](docs/operations/import-switch.md#если-переход-прервался)
+
 - [Локальный осмотр архива и план импорта](docs/operations/import.md).
 - [Приёмка окружения](docs/operations/acceptance.md) и автоматические проверки [заметок](docs/operations/capture-acceptance.md) и [задач](docs/operations/tasks-acceptance.md) в WSL и GitHub Actions.
 - [Синхронизация Windows и VPS через Syncthing и Tailscale](docs/operations/vault-sync.md).
