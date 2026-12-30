@@ -1,0 +1,4 @@
+tests/integration/test_backup.py::test_restic_round_trip_without_source
+tests/integration/test_backup.py::test_changed_source_and_live_receiver_block_capture
+tests/integration/test_backup.py::test_failed_drill_never_promotes_or_rotates
+tests/integration/test_backup.py::test_registered_archive_stops_before_dump

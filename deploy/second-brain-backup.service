@@ -1,0 +1,13 @@
+[Unit]
+Description=Second Brain encrypted backup and recovery drill
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/second-brain
+EnvironmentFile=/etc/second-brain-backup/paths.env
+ExecStart=/bin/bash /opt/second-brain/scripts/backup.sh
+UMask=0077
+TimeoutStartSec=2h
+TimeoutStopSec=3min

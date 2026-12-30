@@ -1,5 +1,7 @@
 # Дорожная карта
 
+**Этап 9. Стабилизация.** После исправлений приёма сообщений и напоминаний в 9.1 и [восстановления на новом VPS](operations/disaster-recovery.md) в 9.2 реализовано [автоматическое резервирование тестовой установки](specs/09-3-backup.md). Включение [расписания и внешнего хранилища](operations/backup.md) требует отдельного решения. Личный архив пока не подключён.
+
 **[Этап 8 «Импорт»](specs/08-import.md) прошёл [локальную автоматическую приёмку AC-01–AC-24](operations/import-acceptance.md) 30 декабря 2026 года на `b76e8c4`.** В `integration/stage-8` реализованы [шесть задач](specs/08-import.md#7-задачи-и-зависимости) и внесены [исправления по ревью](operations/import-review.md). По [ADR 0012](adr/0012-archive-import.md) переход проверили на изолированной копии с синтетическими данными. Развёртывание, [личная проверка и подключение](operations/import-switch.md) требуют отдельных решений владельца.
 
 **[Этап 7. Граф знаний](specs/07-knowledge-graph.md) вошёл в `main` в [PR №17](https://github.com/Grandkol/second_brain/pull/17).** После [локальной приёмки AC-01–AC-23](operations/knowledge-graph-acceptance.md) и [ревью](operations/knowledge-graph-review.md) 29 декабря на тестовый VPS установлена версия `7b4dbf3`. По содержимому она совпадает с [проверенной основной веткой](https://github.com/Grandkol/second_brain/actions/runs/52591211742) на `0629446`. [Автоматическая запись связей и карточек](operations/knowledge-graph.md#как-закрепить-связь) требует [отдельного разрешения](adr/0011-graph-write-scope.md).

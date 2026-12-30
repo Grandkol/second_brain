@@ -180,6 +180,8 @@
 
 ## Проверки и эксплуатация
 
+[Автоматические копии и проверка восстановления](docs/operations/backup.md) · [Критерии этапа 9.3](docs/specs/09-3-backup.md)
+
 [Аварийное восстановление на новом VPS](docs/operations/disaster-recovery.md) · [Продолжение прерванного переключения](docs/operations/import-switch.md#если-переход-прервался)
 
 - [Локальный осмотр архива и план импорта](docs/operations/import.md).

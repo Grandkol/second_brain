@@ -17,13 +17,22 @@ from second_brain.archive_switch import digest
 from second_brain.task_versions import Connection, TaskSession
 
 
-def tree(root: Path) -> str:
-    """Hash names, empty directories and file bytes without following links."""
+def require_private_directory(folder: int) -> None:
+    info = os.fstat(folder)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("Private directory required")
+
+
+def tree(root: Path, *, copy_to: Path | None = None) -> str:
+    """Hash or stage the same bytes from open descriptors, never following links."""
     result = sha256()
 
-    def visit(folder: int) -> None:
+    def visit(folder: int, target: Path | None) -> None:
+        if target is not None:
+            target.mkdir(mode=0o700)
         before = os.fstat(folder)
         for name in sorted(os.listdir(folder)):
+            destination = target / name if target is not None else None
             info = os.stat(name, dir_fd=folder, follow_symlinks=False)
             result.update(os.fsencode(name) + b"\0")
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -31,14 +40,22 @@ def tree(root: Path) -> str:
                 child = os.open(name, flags | os.O_DIRECTORY, dir_fd=folder)
                 try:
                     result.update(b"D")
-                    visit(child)
+                    visit(child, destination)
                 finally:
                     os.close(child)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 with os.fdopen(os.open(name, flags, dir_fd=folder), "rb") as stream:
                     if not os.path.samestat(info, os.fstat(stream.fileno())):
                         raise ValueError("File replaced")
-                    result.update(b"F" + file_digest(stream, "sha256").digest())
+                    if destination is None:
+                        content = file_digest(stream, "sha256")
+                    else:
+                        content = sha256()
+                        with destination.open("xb") as output:
+                            while chunk := stream.read(1024 * 1024):
+                                content.update(chunk)
+                                output.write(chunk)
+                    result.update(b"F" + content.digest())
             else:
                 raise ValueError("Unsafe backup entry")
             after = os.stat(name, dir_fd=folder, follow_symlinks=False)
@@ -52,7 +69,7 @@ def tree(root: Path) -> str:
             raise ValueError("Unstable directory")
 
     with directory(root) as folder:
-        visit(folder)
+        visit(folder, copy_to)
     return result.hexdigest()
 
 
@@ -174,7 +191,12 @@ def original_storage(
 
 
 def recover(
-    db: Connection, session: TaskSession, seal: str | None, approval: str | None
+    db: Connection,
+    session: TaskSession,
+    seal: str | None,
+    approval: str | None,
+    *,
+    stage: Path | None = None,
 ) -> str:
     receiver.lock(db, session.bot_id)
     db.execute("SET LOCAL lock_timeout = '2s'")
@@ -198,15 +220,17 @@ def recover(
             pass
     if os.path.lexists(merges):
         with directory(merges, output=True) as folder:
-            info = os.fstat(folder)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                raise ValueError("Unsafe merge store")
+            require_private_directory(folder)
     elif db.execute(
         "SELECT 1 FROM graph_merges WHERE expires>now() LIMIT 1"
     ).fetchone():
         raise ValueError("Missing merge store")
-    files = tree(session.vault)
-    undo = tree(merges) if os.path.lexists(merges) else None
+    files = tree(session.vault, copy_to=stage / "vault" if stage else None)
+    undo = (
+        tree(merges, copy_to=stage / "merges" if stage else None)
+        if os.path.lexists(merges)
+        else None
+    )
     fingerprint = digest(("recovery-v1", session[2:], database_digest(db), files, undo))
     if seal is None:
         if original != pair[: len(original)]:
