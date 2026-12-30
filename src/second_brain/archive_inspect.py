@@ -217,7 +217,7 @@ def inventory(
     return entries
 
 
-def messages(root: Path, chat: dict[str, Any]) -> list[Entry]:
+def messages(root: Path, chat: dict[str, Any], facts: Facts) -> list[Entry]:
     entries = []
     seen: Counter[int] = Counter()
     groups: dict[str, list[Entry]] = defaultdict(list)
@@ -255,6 +255,7 @@ def messages(root: Path, chat: dict[str, Any]) -> list[Entry]:
         if issue := message_issue(record):
             row.skip(issue, "excluded" if issue == "service" else "review")
         else:
+            facts.compare(key, record)
             row.attachments = media(root, record, key)
         if isinstance(identifier, int) and positive(identifier):
             seen[identifier] += 1
@@ -302,7 +303,7 @@ def inspect(
         }
         by_path = {canonical(r.target): r for r in entries}
         directories = {canonical(name) for name in folders}
-        saved = messages(layout.telegram, selected | {"id": telegram["id"]})
+        saved = messages(layout.telegram, selected | {"id": telegram["id"]}, facts)
         for row in saved:
             row.private |= bool(telegram["markers"]) or any(
                 item.get("markers") for item in row.attachments
@@ -384,15 +385,21 @@ def inspect(
             item.get("size", 0) for item in attachments
         )
     duplicates: dict[tuple[str, bool], list[str]] = defaultdict(list)
+    sources: dict[tuple[str, bool], list[str]] = defaultdict(list)
     for row in entries:
-        if row.kind == "note" and row.status == "ready":
-            duplicates[(row.version, row.private)].append(row.path)
+        if row.kind in ("note", "message") and row.status == "ready":
+            text, urls = facts.comparisons[row.path]
+            if text:
+                duplicates[(text, row.private)].append(row.path)
+            for url in urls:
+                sources[(url, row.private)].append(row.path)
     report.update(
         tags=facts.tags,
         categories=facts.categories,
         headings=facts.headings,
         suggestions={
             "topics": dict(facts.words.most_common(30)),
+            "same_url": [paths for paths in sources.values() if len(paths) > 1],
             "duplicates": [paths for paths in duplicates.values() if len(paths) > 1],
         },
         links=facts.links(

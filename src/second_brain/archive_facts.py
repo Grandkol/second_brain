@@ -4,10 +4,12 @@ import os
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from second_brain.archive_paths import Layout, canonical, directory
+from second_brain.archive_telegram import content
 from second_brain.search_documents import prose_lines
 
 
@@ -19,7 +21,18 @@ class Facts:
     words: Counter[str] = field(default_factory=Counter)
     addresses: list[tuple[str, str]] = field(default_factory=list)
 
+    comparisons: dict[str, tuple[str, list[str]]] = field(default_factory=dict)
+
+    def compare(self, path: str, record: dict[str, Any]) -> None:
+        body, urls = content(record)
+        text = " ".join(body.split())
+        self.comparisons[path] = (
+            sha256(text.encode()).hexdigest() if text else "",
+            urls,
+        )
+
     def note(self, path: str, fields: dict[str, Any], body: str) -> None:
+        self.compare(path, {"text": body, "url": fields.get("url")})
         for key, counter in (("tags", self.tags), ("categories", self.categories)):
             values = fields.get(key, [])
             if isinstance(values, str):

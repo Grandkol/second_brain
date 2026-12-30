@@ -348,3 +348,27 @@ def test_selected_export_changes_are_explained_and_space_includes_json(
     after = inspect(tmp_path, "telegram")
     assert after["fingerprint"] != first["fingerprint"]
     assert "telegram/result.json" in after["changes"]
+
+
+def test_inspection_compares_text_and_urls_across_sources_in_same_scope(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    url = "https://example.invalid/sensor"
+    for i, folder in enumerate(("А", "Б", "В")):
+        (vault / f"{folder}.md").write_text(
+            f"---\nid: 019b34d1-38e2-7d61-b812-896fe59a1b0{i}\nurl: {url}\nprivate: {'true' if i == 2 else 'false'}\n---\nДатчик\n"
+        )
+    telegram = tmp_path / "telegram"
+    telegram.mkdir()
+    records = [
+        {"id": n, "type": "message", "date": "2025-01-01", "text": message}
+        for n, message in enumerate(("Датчик", [{"text": "Схема", "href": url}]), 1)
+    ]
+    (telegram / "result.json").write_text(
+        json.dumps({"id": 12, "type": "saved_messages", "messages": records})
+    )
+    result = inspect(tmp_path, "vault", "telegram")["suggestions"]
+    assert result["duplicates"] == [["А.md", "Б.md", "12-1"]]
+    assert result["same_url"] == [["А.md", "Б.md", "12-2"]]
