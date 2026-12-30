@@ -1,8 +1,10 @@
 import subprocess
 import sys
+from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 from shutil import copyfile
+from unittest.mock import patch
 
 import psycopg
 import pytest
@@ -28,6 +30,62 @@ def proof(path: Path) -> str:
     return subprocess.check_output(
         [sys.executable, "-m", "second_brain.sync_proof", str(path)], text=True
     ).strip()
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_scan_rechecks_stale_read_after_telegram_edit(
+    tmp_path: Path, confirmed: bool
+) -> None:
+    from second_brain import task_sync
+    from second_brain.task_files import documents
+
+    app, server, peer = copies(tmp_path)
+    if confirmed:
+        app.message(proof(peer), 3)
+    args = DB, app.vault, app.bot.id, OWNER
+    task_sync.scan(*args, app.now, False)
+    stale = documents(app.vault)
+    # The scan read the file before the writer committed and acquired the lock after it.
+    app.reschedule(app.messages[0], "На завтра")
+    saved = server.read_bytes()
+    assert saved != peer.read_bytes()
+    now = app.now + timedelta(seconds=3)
+    with patch.object(task_sync, "scheduled", return_value=stale):
+        allowed, settling, warnings = task_sync.scan(*args, now, False)
+    assert not warnings
+    assert settling and not allowed
+    assert server.read_bytes() == saved
+    app.restart()
+    with psycopg.connect(DB) as db:
+        assert db.execute(
+            "SELECT conflict,version,local_edit FROM task_heads"
+        ).fetchall() == [(None, sha256(saved).hexdigest(), True)]
+    assert not app.tick("2026-10-06T12:00Z")
+    assert len(app.tick("2026-10-07T12:00Z")) == 1
+    assert not app.tick("2026-10-07T12:01Z")
+
+
+def test_rename_during_scan_keeps_other_reminder_on_time(tmp_path: Path) -> None:
+    from second_brain import task_sync
+    from second_brain.task_files import documents
+
+    app, server, _ = copies(tmp_path)
+    app.message("/task Завтра в 15:00 проверить почту", 3)
+    assert not app.tick("2026-10-06T11:59Z")
+    stale = documents(app.vault)
+    app.reschedule(app.messages[0], "На завтра")
+    moved = server.rename(server.with_name("Перенесено.md"))
+    saved = moved.read_bytes()
+    with patch.object(task_sync, "scheduled", return_value=stale):
+        (signal,) = app.tick("2026-10-06T12:00Z")
+    assert "почту" in signal.text
+    assert not app.tick("2026-10-06T12:00:01Z")
+    assert not app.tick("2026-10-06T12:00:04Z")
+    assert not server.exists() and moved.read_bytes() == saved
+    with psycopg.connect(DB) as db:
+        assert db.execute(
+            "SELECT path,conflict FROM task_heads WHERE local_edit"
+        ).fetchall() == [(str(moved.relative_to(app.vault)), None)]
 
 
 def test_two_copies_must_match_before_confirming_common_snapshot(
