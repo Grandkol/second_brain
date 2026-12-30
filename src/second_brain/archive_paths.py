@@ -13,6 +13,20 @@ from typing import Any
 from unicodedata import normalize
 from uuid import uuid4
 
+TEMP = (
+    ".tmp",
+    ".bak",
+    ".swp",
+    ".tmp.md",
+    ".bak.md",
+    ".swp.md",
+    "~",
+    ".conflict",
+    ".backup",
+    ".sqlite",
+    ".db",
+)
+
 
 def canonical(name: str) -> str:
     return normalize("NFC", name).casefold()

@@ -15,6 +15,7 @@ from ruamel.yaml.error import YAMLError
 
 from second_brain.archive_facts import Facts, estimate
 from second_brain.archive_paths import (
+    TEMP,
     Layout,
     canonical,
     directory,
@@ -25,6 +26,7 @@ from second_brain.archive_paths import (
 from second_brain.archive_telegram import (
     SAVED,
     encode,
+    markers,
     media,
     message_issue,
     positive,
@@ -41,19 +43,6 @@ SERVICE = {
     ".second-brain-chat",
     ".second-brain-merges",
 }
-TEMP = (
-    ".tmp",
-    ".bak",
-    ".swp",
-    ".tmp.md",
-    ".bak.md",
-    ".swp.md",
-    "~",
-    ".conflict",
-    ".backup",
-    ".sqlite",
-    ".db",
-)
 
 
 @dataclass
@@ -262,7 +251,11 @@ def messages(root: Path, chat: dict[str, Any]) -> list[Entry]:
 
 
 def inspect(
-    layout: Layout, independent: tuple[str, ...] = (), *, step: str = "inspect"
+    layout: Layout,
+    independent: tuple[str, ...] = (),
+    *,
+    step: str = "inspect",
+    account: int | None = None,
 ) -> dict[str, Any]:
     folders: list[str] = []
     facts = Facts()
@@ -271,21 +264,26 @@ def inspect(
     )
     telegram: dict[str, Any] = {}
     if layout.telegram:
-        selected = saved_messages(layout.telegram)
+        selected = saved_messages(layout.telegram, account)
         raw = encode(selected)
         telegram = {
-            "id": selected["id"],
+            "id": selected.get("id", account),
+            "markers": markers(layout.telegram, Path("result.json")),
             "version": sha256(raw).hexdigest(),
             "size": len(raw),
         }
         by_path = {canonical(r.target): r for r in entries}
         directories = {canonical(name) for name in folders}
-        for row in messages(layout.telegram, selected):
+        for row in messages(layout.telegram, selected | {"id": telegram["id"]}):
+            row.private = bool(telegram["markers"]) or any(
+                item.get("markers") for item in row.attachments
+            )
             targets = [
                 row.target,
                 *[m["target"] for m in row.attachments if "target" in m],
             ]
             for target in targets:
+                private = False
                 path = Path(canonical(target))
                 if str(path) in directories:
                     row.skip("collision")
@@ -294,7 +292,11 @@ def inspect(
                         existing.skip("collision")
                         row.skip("collision")
                     if str(part / ".private") in by_path:
-                        row.private = True
+                        private = True
+                row.private |= private
+                for item in row.attachments:
+                    if item.get("target") == target:
+                        item["private"] = private
             entries.append(row)
     report: dict[str, Any] = {
         "plan": {
@@ -326,6 +328,10 @@ def inspect(
         "warnings": sum("warning" in item for item in attachments),
     }
     if telegram:
+        protected = dict(telegram["markers"])
+        for item in attachments:
+            protected.update(item.get("markers", {}))
+        telegram["marker_bytes"] = sum(m["size"] for m in protected.values())
         report["formats"]["telegram"] = {
             ".json": 1,
             **Counter(
@@ -354,7 +360,10 @@ def inspect(
             {row.path for row in entries if row.status == "ready"},
         ),
         space=estimate(
-            layout, report["plan"]["entries"], telegram.get("size", 0), step
+            layout,
+            report["plan"]["entries"],
+            telegram.get("size", 0) + telegram.get("marker_bytes", 0),
+            step,
         ),
         fingerprint=sha256(
             json.dumps(report["plan"], sort_keys=True).encode()

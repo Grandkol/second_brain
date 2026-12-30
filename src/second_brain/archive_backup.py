@@ -17,10 +17,14 @@ def manifest(report: dict[str, Any]) -> dict[Path, str]:
     files = {}
     if plan["telegram"]:
         files[Path("telegram/result.json")] = plan["telegram"]["version"]
+        for name, info in plan["telegram"]["markers"].items():
+            files[Path("telegram") / name] = info["version"]
     for row in plan["entries"]:
         if row["source"] == "vault" and row["version"] and row["status"] != "excluded":
             files[Path("vault") / row["path"]] = row["version"]
         for item in row["attachments"]:
+            for name, info in item.get("markers", {}).items():
+                files[Path("telegram") / name] = info["version"]
             if "version" in item:
                 files[Path("telegram") / item["path"]] = item["version"]
     return files
@@ -62,7 +66,11 @@ def snapshot(layout: Layout, report: dict[str, Any], *, create: bool) -> None:
             for path, version in files.items():
                 if path == Path("telegram/result.json"):
                     assert layout.telegram
-                    raw = encode(saved_messages(layout.telegram))
+                    raw = encode(
+                        saved_messages(
+                            layout.telegram, report["plan"]["telegram"]["id"]
+                        )
+                    )
                 else:
                     source = Path(layout.roots()[path.parts[0]])
                     raw = read_file(source, Path(*path.parts[1:]))

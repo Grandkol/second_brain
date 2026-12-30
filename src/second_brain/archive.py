@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Never
 
 from second_brain.archive_backup import snapshot
-from second_brain.archive_copy import WorkingConflict, prepare
+from second_brain.archive_copy import WorkingConflict, prepare, saved_summary
 from second_brain.archive_inspect import changes, inspect
 from second_brain.archive_paths import Layout, directory, read_file, write_json
 from second_brain.vault import private_directory
@@ -31,6 +31,11 @@ def run(argv: list[str] | None = None) -> int:
         parser.add_argument(
             "--" + key, type=Path, required=key not in {"vault", "telegram"}
         )
+    parser.add_argument(
+        "--saved-account",
+        type=int,
+        help="Подтверждённый ID аккаунта для экспорта без ID",
+    )
     parser.add_argument("--approve", help="Отпечаток согласованного плана")
     parser.add_argument(
         "--independent", action="append", help="Независимая копия с общим UUID"
@@ -57,13 +62,26 @@ def run(argv: list[str] | None = None) -> int:
                 for r in previous.get("plan", {}).get("entries", [])
                 if r["action"] == "new_id"
             ]
-        report = inspect(layout, tuple(independent), step=args.action)
+        account = args.saved_account
+        prior = previous.get("plan", {}).get("telegram", {})
+        if account is None and args.action != "inspect":
+            account = prior.get("id")
+        report = inspect(layout, tuple(independent), step=args.action, account=account)
+        if (
+            args.saved_account is None
+            and account is not None
+            and prior != report["plan"]["telegram"]
+            and layout.telegram
+        ):
+            # An earlier manual binding covers only the selected branch.
+            report = inspect(layout, tuple(independent), step=args.action)
         if previous.get("plan") == report["plan"] and previous.get("backup"):
             report["backup"] = previous["backup"]
         if previous:
             report["changes"] = changes(previous["plan"], report["plan"])
         else:
             report["changes"] = []
+        saved_summary(layout, folder, report)
         status = 0
         if args.action != "inspect":
             if previous.get("plan") != report["plan"]:
@@ -106,6 +124,18 @@ def run(argv: list[str] | None = None) -> int:
     print(
         f"Изменений в плане {len(report['changes'])} · предупреждений о вложениях {report['attachments']['warnings']}"
     )
+    if saved := report.get("saved"):
+        if saved["missing_journal"]:
+            print(
+                "Нет журнала для этого назначения. Сверьте его копию и рабочую папку."
+            )
+        else:
+            print(
+                f"Избранное · новых в плане {saved['new']} · записано {saved['written']} · "
+                f"без изменений {saved['unchanged']} · нет на месте {saved['missing']} · "
+                f"перемещено {saved['moved']} · изменено {saved['changed']} · "
+                f"изменений в экспорте у прежних записей {saved['source_changed']}"
+            )
     if "verified" in report.get("working", {}):
         print(
             f"Проверено файлов {report['working']['verified']} · изменившихся адресов {len(report['working']['links_changed'])}"

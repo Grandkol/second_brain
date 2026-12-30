@@ -16,6 +16,7 @@ from ruamel.yaml.error import YAMLError
 from second_brain.archive_facts import Facts
 from second_brain.archive_inspect import inventory
 from second_brain.archive_paths import Layout, directory, read_file, write_json
+from second_brain.archive_telegram import Export, encode
 from second_brain.tasks import frontmatter
 from second_brain.vault import private_directory, publish_new
 
@@ -45,14 +46,18 @@ def filename(key: str) -> str:
 
 
 def source_bytes(layout: Layout, op: dict[str, Any]) -> bytes:
-    assert layout.vault
-    raw = read_file(layout.vault, Path(op["path"]))
+    root = layout.telegram if op["source"] == "telegram" else layout.vault
+    assert root
+    raw = read_file(root, Path(op["path"]))
     if sha256(raw).hexdigest() != op["version"]:
         raise ValueError("Changed source")
     return raw
 
 
-def materialize(layout: Layout, op: dict[str, Any]) -> bytes:
+def materialize(layout: Layout, op: dict[str, Any], export: Export | None) -> bytes:
+    if op["kind"] == "message":
+        assert export
+        return export.render(op)
     raw = source_bytes(layout, op)
     if op["action"] == "new_id":
         match = re.search(rb"""(?m)^id:[ \t]*['"]?([0-9a-fA-F-]{36})""", raw)
@@ -66,29 +71,66 @@ def materialize(layout: Layout, op: dict[str, Any]) -> bytes:
 
 
 def planned(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return {
-        "vault/" + row["path"]: row
-        for row in sorted(
-            report["plan"]["entries"], key=lambda r: r["kind"] != "marker"
-        )
-        if row["source"] == "vault" and row["status"] == "ready"
+    rows: dict[str, dict[str, Any]] = {}
+    for row in sorted(report["plan"]["entries"], key=lambda r: r["kind"] != "marker"):
+        if row["status"] != "ready":
+            continue
+        key = row["source"] + "/" + row["path"]
+        for item in row["attachments"]:
+            if "version" in item:
+                rows[key + "/" + item["field"]] = {
+                    **item,
+                    "source": "telegram",
+                    "kind": "attachment",
+                    "action": "copy",
+                    "id": "",
+                }
+        rows[key] = row
+    return rows
+
+
+def scope(report: dict[str, Any]) -> str:
+    plan = report["plan"]
+    fixed = {
+        "roots": {k: v for k, v in plan["roots"].items() if k != "telegram"},
+        "directories": plan["directories"],
+        "vault": [r for r in plan["entries"] if r["source"] == "vault"],
+        "account": plan["telegram"].get("id"),
+        "markers": plan["telegram"].get("markers"),
     }
+    return sha256(encode(fixed)).hexdigest()
 
 
 def initialize(
-    layout: Layout, folder: int, report: dict[str, Any], operations: int
+    layout: Layout,
+    folder: int,
+    report: dict[str, Any],
+    operations: int,
+    export: Export | None,
+    previous: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    rows = planned(report)
+    existing = set()
+    if previous:
+        existing = set(previous["keys"])
+        if previous["scope"] != scope(report) or not existing <= rows.keys():
+            raise ValueError("Changed scope")
+        for key in existing:
+            operation(layout, key, rows[key])
     journal: dict[str, Any] = {
+        **(previous or {}),
+        "scope": scope(report),
         "target": str(layout.target),
         "approved": report["fingerprint"],
-        "keys": [],
+        "keys": list(rows),
     }
-    for key, row in planned(report).items():
+    for key, row in rows.items():
+        if key in existing:
+            continue
         op = {**row, "state": "planned"}
-        if row["action"] == "add_id":
+        if row["action"] in {"add_id", "message"}:
             op["id"] = str(uuid4())
-        journal["keys"].append(key)
-        op["result"] = sha256(materialize(layout, op)).hexdigest()
+        op["result"] = sha256(materialize(layout, op, export)).hexdigest()
         write_json(operations, filename(key), op)
     write_json(folder, "journal.json", journal)
     return journal
@@ -115,18 +157,73 @@ def records(
     rows = planned(report)
     if journal["keys"] != list(rows) or journal["approved"] != report["fingerprint"]:
         raise ValueError("Unapproved plan")
-    result = {}
-    for key, row in rows.items():
-        op = json.loads(read_file(layout.report / "operations", Path(filename(key))))
-        for field, value in row.items():
-            if field == "id" and row["action"] == "add_id":
-                continue
-            if op[field] != value:
-                raise ValueError("Journal mismatch")
-        if op["state"] not in {"planned", "pending", "done"}:
-            raise ValueError("Invalid operation")
-        result[key] = op
-    return result
+    return {key: operation(layout, key, row) for key, row in rows.items()}
+
+
+def operation(layout: Layout, key: str, row: dict[str, Any]) -> dict[str, Any]:
+    op: dict[str, Any] = json.loads(
+        read_file(layout.report / "operations", Path(filename(key)))
+    )
+    for field, value in row.items():
+        if field == "id" and row["action"] in {"add_id", "message"}:
+            continue
+        if op[field] != value:
+            raise ValueError("Journal mismatch")
+    if op["state"] not in {"planned", "pending", "done"}:
+        raise ValueError("Invalid operation")
+    return op
+
+
+def saved_summary(layout: Layout, folder: int, report: dict[str, Any]) -> None:
+    if not layout.telegram:
+        return
+    journal = read_journal(layout) if "journal.json" in os.listdir(folder) else None
+    known = set(journal["keys"]) if journal else set()
+    rows = planned(report)
+    counts = {
+        "new": sum(rows[k]["kind"] == "message" for k in rows.keys() - known),
+        "written": 0,
+        "unchanged": 0,
+        "missing": 0,
+        "moved": 0,
+        "changed": 0,
+        "pending": 0,
+        "source_changed": 0,
+    }
+    counts["missing_journal"] = not journal and (
+        layout.target.exists() or "operations" in os.listdir(folder)
+    )
+    report["saved"] = counts
+    if not journal or "identity" not in journal:
+        return
+    if identity(layout) != journal["identity"]:
+        raise ValueError("Replaced target")
+    current = {row.path: row for row in inventory(layout.target, [], Facts())}
+    ids = {row.id for row in current.values() if row.id}
+    for key in known:
+        if not key.startswith("telegram/") or key.count("/") != 1:
+            continue
+        op = operation(layout, key, {})
+        row = rows.get(key)
+        if (
+            not row
+            or op["version"] != row["version"]
+            or op["attachments"] != row["attachments"]
+        ):
+            counts["source_changed"] += 1
+        found = current.get(op["target"])
+        if op["state"] != "done":
+            counts["pending"] += 1
+        elif not found:
+            counts["moved" if op["id"] in ids else "missing"] += 1
+        elif (
+            found.version == op["result"]
+            and found.private == op["private"]
+            and found.status == "ready"
+        ):
+            counts["unchanged"] += 1
+        else:
+            counts["changed"] += 1
 
 
 def check_markers(layout: Layout, path: Path, markers: dict[Path, str]) -> None:
@@ -151,6 +248,7 @@ def publish(
     data: bytes,
     journal: dict[str, Any],
     markers: dict[Path, str],
+    export: Export | None,
 ) -> None:
     path = Path(op["target"])
     for folder in reversed(path.parents):
@@ -166,7 +264,23 @@ def publish(
                 raise OSError("Replaced target")
             try:
                 check_markers(layout, path, markers)
-                source_bytes(layout, op)
+                if op["source"] == "telegram":
+                    assert export
+                    export.check(op)
+                if op["kind"] != "message":
+                    source_bytes(layout, op)
+                else:
+                    for item in op["attachments"]:
+                        if "version" not in item:
+                            continue
+                        target = Path(item["target"])
+                        check_markers(layout, target, markers)
+                        source_bytes(layout, {**item, "source": "telegram"})
+                        if (
+                            sha256(read_file(layout.target, target)).hexdigest()
+                            != item["version"]
+                        ):
+                            raise ValueError("Changed attachment")
             except ValueError:
                 raise OSError("Source changed during publication") from None
 
@@ -233,15 +347,30 @@ def prepare(layout: Layout, folder: int, report: dict[str, Any], action: str) ->
         fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
         exists = "journal.json" in os.listdir(folder)
         if not exists and (
-            action != "prepare" or layout.target.name in os.listdir(parent)
+            action != "prepare"
+            or layout.target.name in os.listdir(parent)
+            or report.get("saved", {}).get("missing_journal")
         ):
             raise ValueError("Missing journal or occupied target")
         with private_directory(layout.report / "operations") as operations:
+            export = (
+                Export(layout.telegram, report["plan"]["telegram"])
+                if layout.telegram
+                else None
+            )
             journal = (
                 read_journal(layout)
                 if exists
-                else initialize(layout, folder, report, operations)
+                else initialize(layout, folder, report, operations, export)
             )
+            if (
+                exists
+                and action == "prepare"
+                and journal["approved"] != report["fingerprint"]
+            ):
+                journal = initialize(
+                    layout, folder, report, operations, export, journal
+                )
             ops = records(layout, report, journal)
             if "identity" not in journal and action != "verify":
                 with private_directory(layout.target) as target:
@@ -251,8 +380,11 @@ def prepare(layout: Layout, folder: int, report: dict[str, Any], action: str) ->
                     write_json(folder, "journal.json", journal)
             if identity(layout) != journal["identity"]:
                 raise ValueError("Replaced target")
-            verify_files(layout, report, ops, complete=action == "verify")
-            if action == "verify":
+            complete = action == "verify" or all(
+                op["state"] == "done" for op in ops.values()
+            )
+            verify_files(layout, report, ops, complete=complete)
+            if complete:
                 return
             markers = {
                 Path(op["target"]): op["result"]
@@ -266,7 +398,7 @@ def prepare(layout: Layout, folder: int, report: dict[str, Any], action: str) ->
                     continue
                 name = filename(key)
                 path = Path(op["target"])
-                data = materialize(layout, op)
+                data = materialize(layout, op, export)
                 if sha256(data).hexdigest() != op["result"]:
                     raise ValueError("Changed operation")
                 try:
@@ -274,8 +406,10 @@ def prepare(layout: Layout, folder: int, report: dict[str, Any], action: str) ->
                 except FileNotFoundError:
                     op["state"] = "pending"
                     write_json(operations, name, op)
-                    publish(layout, op, data, journal, markers)
+                    publish(layout, op, data, journal, markers, export)
                     current = read_file(layout.target, path)
+                    if op["kind"] == "message":
+                        report["saved"]["written"] += 1
                 if op["state"] != "pending" or current != data:
                     raise ValueError("Changed destination")
                 op["state"] = "done"
