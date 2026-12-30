@@ -9,6 +9,8 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from psycopg.types.json import Jsonb
+
 from second_brain import graph_attachments, graph_block
 from second_brain.graph_merge import (
     Blocked,
@@ -376,6 +378,14 @@ def execute(
     graph_attachments.verify(session.vault, plan.files, private)
     publish(db, session, plan, after, reverse)
     state = "undone" if reverse else "installed"
-    db.execute("UPDATE graph_merges SET state=%s WHERE operation=%s", (state, op))
+    versions = {
+        "primary": plan.primary,
+        "other": plan.other,
+        "installed": {k: sha256(raw.encode()).hexdigest() for k, raw in after.items()},
+    }
+    db.execute(
+        "UPDATE graph_merges SET state=%s, archive_versions=%s WHERE operation=%s",
+        (state, Jsonb(versions), op),
+    )
     db.commit()
     return state

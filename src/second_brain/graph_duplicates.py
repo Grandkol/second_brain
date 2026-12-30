@@ -7,6 +7,7 @@ from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
 from second_brain import (
+    embeddings,
     graph_archive,
     graph_entities,
     graph_merge,
@@ -61,7 +62,52 @@ def facts(doc: Document) -> Facts:
     )
 
 
-def reasons(a: Facts, b: Facts) -> list[str]:
+def similar(
+    db: Connection, session: TaskSession, docs: list[Document]
+) -> dict[int, set[int]]:
+    if len(docs) < 2:
+        return {}
+    try:
+        model = embeddings.configured(session)
+    except embeddings.Unavailable:
+        return {}
+    if not model:
+        return {}
+    # Only the document marker gives the version of all reused text chunks.
+    # Limit the inputs to one review scope before computing any distances.
+    rows = db.execute(
+        """
+        WITH current AS (
+            SELECT v.document_id, d.n FROM search_vectors v
+            JOIN unnest(%s::uuid[],%s::text[]) WITH ORDINALITY AS d(id,version,n)
+              ON v.document_id=d.id AND v.version=d.version
+            WHERE v.bot_id=%s AND v.owner_id=%s AND v.model=%s AND v.field='$document'
+        ), texts AS MATERIALIZED (
+            SELECT n, avg(embedding) AS embedding
+            FROM search_vectors JOIN current USING(document_id)
+            WHERE bot_id=%s AND owner_id=%s AND model=%s
+              AND field IN ('body','author','comment','meta.transcript','meta.comment')
+            GROUP BY n
+        )
+        SELECT a.n-1,b.n-1 FROM texts a JOIN texts b ON a.n>b.n
+        WHERE (a.embedding <=> b.embedding) <= 0.12
+        """,
+        (
+            [d.id for d in docs],
+            [d.version for d in docs],
+            *session[2:],
+            model.key,
+            *session[2:],
+            model.key,
+        ),
+    )
+    pairs: dict[int, set[int]] = {}
+    for i, j in rows:
+        pairs.setdefault(i, set()).add(j)
+    return pairs
+
+
+def reasons(a: Facts, b: Facts, semantic: bool) -> list[str]:
     result = []
     if a.text and a.text == b.text:
         result.append(GROUPS[0] + " · совпадает текст")
@@ -76,6 +122,8 @@ def reasons(a: Facts, b: Facts) -> list[str]:
         and 2 * len(common) >= 0.8 * (len(a.words) + len(b.words))
     ):
         result.append(GROUPS[2] + " · общие слова " + ", ".join(sorted(common)[:5]))
+    elif semantic and a.text != b.text and not result:
+        result.append(GROUPS[2] + " · близкие векторы текста")
     return result
 
 
@@ -116,17 +164,19 @@ def listing(
         k: [] for k in GROUPS
     }
     items = options(snapshot, private)
+    neighbors = similar(db, session, items)
     lookup: dict[str, list[int]] = {}
     seen: list[Facts] = []
     for i, doc in enumerate(items):
         b = facts(doc)
-        candidates: set[int] = set()
+        vectors = neighbors.get(i, set())
+        candidates = vectors.copy()
         for key in {b.text, b.source_digest, *b.sources, *b.words} - {""}:
             bucket = lookup.setdefault(key, [])
             candidates.update(bucket)
             bucket.append(i)
         for j in sorted(candidates):
-            if (why := reasons(seen[j], b)) and (
+            if (why := reasons(seen[j], b, j in vectors)) and (
                 pair_key(items[j], doc),
             ) not in skipped:
                 groups[why[0].split(" · ")[0]].append((items[j], doc, why))
@@ -439,7 +489,10 @@ def action(
                 **graph_review.context(db, session, d, other),
             )
         return view
-    text = "\n".join(reasons(facts(a), facts(b))) or "Выбрано вручную"
+    text = (
+        "\n".join(reasons(facts(a), facts(b), bool(similar(db, session, docs))))
+        or "Выбрано вручную"
+    )
     for doc in docs:
         raw = read_document(session.vault, doc.path)
         if sha256(bytes(doc.path) + b"\0" + raw).hexdigest() != doc.version:

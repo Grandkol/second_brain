@@ -386,3 +386,6 @@ def initialize(db: Connection) -> None:
         reversal uuid, reverse_digest text,
         state text NOT NULL, expires timestamptz NOT NULL, step integer NOT NULL DEFAULT 0,
         created timestamptz NOT NULL DEFAULT now())""")
+    db.execute(
+        "ALTER TABLE graph_merges ADD COLUMN IF NOT EXISTS archive_versions jsonb"
+    )

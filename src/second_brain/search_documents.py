@@ -218,6 +218,8 @@ def source_sections(
 
 
 EXCLUDED = {
+    "шаблоны",
+    "templates",
     ".trash",
     ".obsidian",
     ".stfolder",
@@ -281,7 +283,9 @@ def scan(
         else {}
     )
     for root, dirs, names in walk_active(vault):
-        dirs[:] = [d for d in dirs if d.casefold() not in EXCLUDED]
+        dirs[:] = [
+            d for d in dirs if not d.startswith(".") and d.casefold() not in EXCLUDED
+        ]
         conflicts = {
             name.casefold().split(".sync-conflict-", 1)[0] + ".md"
             for name in names

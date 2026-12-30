@@ -292,14 +292,14 @@ class WorkingConflict(ValueError):
 
 
 def verify_files(
-    layout: Layout,
+    target: Path,
     report: dict[str, Any],
     ops: dict[str, dict[str, Any]],
     *,
     complete: bool,
 ) -> None:
     facts = Facts()
-    rows = inventory(layout.target, [], facts)
+    rows = inventory(target, [], facts)
     expected = {op["target"]: op for op in ops.values()}
     paths = [r.path for r in rows]
     found = set(paths)
@@ -363,6 +363,18 @@ def prepare(layout: Layout, folder: int, report: dict[str, Any], action: str) ->
                 if exists
                 else initialize(layout, folder, report, operations, export)
             )
+            moved = (
+                "transfer" in journal and journal["approved"] != report["fingerprint"]
+            )
+            if moved:
+                keys = list(planned(report))
+                if (
+                    action != "prepare"
+                    or journal["scope"] != scope(report)
+                    or set(keys) != set(journal["keys"])
+                ):
+                    raise ValueError("Reconcile the transferred plan first")
+                journal = journal | {"keys": keys, "approved": report["fingerprint"]}
             if (
                 exists
                 and action == "prepare"
@@ -380,10 +392,17 @@ def prepare(layout: Layout, folder: int, report: dict[str, Any], action: str) ->
                     write_json(folder, "journal.json", journal)
             if identity(layout) != journal["identity"]:
                 raise ValueError("Replaced target")
+            if "transfer" in journal:
+                from second_brain.archive_registry import replay
+
+                replay(layout, report, journal, ops)
+                if moved:
+                    write_json(folder, "journal.json", journal)
+                return
             complete = action == "verify" or all(
                 op["state"] == "done" for op in ops.values()
             )
-            verify_files(layout, report, ops, complete=complete)
+            verify_files(layout.target, report, ops, complete=complete)
             if complete:
                 return
             markers = {
@@ -414,4 +433,4 @@ def prepare(layout: Layout, folder: int, report: dict[str, Any], action: str) ->
                     raise ValueError("Changed destination")
                 op["state"] = "done"
                 write_json(operations, name, op)
-            verify_files(layout, report, ops, complete=True)
+            verify_files(layout.target, report, ops, complete=True)
