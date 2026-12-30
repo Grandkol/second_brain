@@ -472,3 +472,40 @@ def test_registration_rechecks_transferred_markers_before_sampling(
     assert archive_analysis.main(["register", *args]) == 0
     assert archive_analysis.main(["local", *args]) == 0
     assert json.loads((report / "analysis.json").read_bytes())["private"] == 2
+
+
+def test_pause_after_reservation_allows_new_consent_only_for_unsent_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wire = Classifier()
+    app = prepared(tmp_path, wire, count=1)
+    switch(app)
+    initial = command(app, "local")["trial"]
+    close = psycopg.Connection.close
+    checking = False
+    paused = False
+
+    def interrupt(db: psycopg.Connection[tuple[object, ...]]) -> None:
+        nonlocal checking, paused
+        close(db)
+        if checking or paused:
+            return
+        checking = True
+        try:
+            if command(app, "local")["costs"]["trial"]["reserved"] == "0.10":
+                paused = True
+                command(app, "pause")
+        finally:
+            checking = False
+
+    with monkeypatch.context() as m:
+        m.setattr(psycopg.Connection, "close", interrupt)
+        report = command(app, "trial", "--approve", initial["approval"], "--limit", "1")
+    assert paused and not wire.requests
+    assert report["trial"]["documents"] == initial["documents"]
+    assert report["costs"]["trial"]["count"] == 0
+    command(app, "trial", "--approve", initial["approval"], "--limit", "1", status=2)
+    assert not wire.requests
+    assert run_paid(app)["costs"]["trial"]["spent"] == "0.10"
+    assert len(wire.requests) == 1

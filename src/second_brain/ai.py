@@ -965,6 +965,26 @@ class AI:
                 permitted = state == current and self._allowed(db, request.allowed)
             timeout = self._remaining(request.deadline)
             if not permitted or timeout <= 0:
+                if request.archive:
+                    # Only this branch proves that no provider request was made.
+                    # Release this reservation and invalidate its approval together.
+                    with psycopg.connect(self.session.database) as db:
+                        self.lock(db)
+                        removed = db.execute(
+                            "DELETE FROM ai_attempts WHERE attempt=%s AND actual IS NULL",
+                            (attempt,),
+                        ).rowcount
+                        if removed:
+                            db.execute(
+                                """DELETE FROM ai_jobs WHERE bot_id=%s AND owner_id=%s
+                                AND test=%s AND job=%s AND archive_stage IS NOT NULL""",
+                                key,
+                            )
+                            db.execute(
+                                "UPDATE archive_analysis SET epoch=epoch+1 WHERE bot_id=%s AND owner_id=%s",
+                                self.owner[:2],
+                            )
+                    return Result("denied" if not permitted else "late")
                 reply = Reply("denied" if not permitted else "late", Decimal(0))
             elif kind == "web":
                 assert self.provider.web
