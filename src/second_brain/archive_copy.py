@@ -143,8 +143,8 @@ def read_journal(layout: Layout) -> dict[str, Any]:
     return journal
 
 
-def identity(layout: Layout) -> list[int]:
-    with directory(layout.target, output=True) as target:
+def identity(layout: Layout, *, synchronized: bool = False) -> list[int]:
+    with directory(layout.target, output=True, synchronized=synchronized) as target:
         info = os.fstat(target)
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise OSError("Unsafe target permissions")
@@ -196,7 +196,7 @@ def saved_summary(layout: Layout, folder: int, report: dict[str, Any]) -> None:
     report["saved"] = counts
     if not journal or "identity" not in journal:
         return
-    if identity(layout) != journal["identity"]:
+    if identity(layout, synchronized="transfer" in journal) != journal["identity"]:
         raise ValueError("Replaced target")
     current = {row.path: row for row in inventory(layout.target, [], Facts())}
     ids = {row.id for row in current.values() if row.id}
@@ -299,7 +299,17 @@ def verify_files(
     complete: bool,
 ) -> None:
     facts = Facts()
-    rows = inventory(target, [], facts)
+    rows = [
+        row
+        for row in inventory(target, [], facts)
+        if not (
+            row.reason == "service"
+            and (
+                row.path == ".stignore"
+                or row.path.startswith((".stfolder/", ".stversions/"))
+            )
+        )
+    ]
     expected = {op["target"]: op for op in ops.values()}
     paths = [r.path for r in rows]
     found = set(paths)
@@ -390,7 +400,10 @@ def prepare(layout: Layout, folder: int, report: dict[str, Any], action: str) ->
                         raise ValueError("Occupied target")
                     journal["identity"] = identity(layout)
                     write_json(folder, "journal.json", journal)
-            if identity(layout) != journal["identity"]:
+            if (
+                identity(layout, synchronized="transfer" in journal)
+                != journal["identity"]
+            ):
                 raise ValueError("Replaced target")
             if "transfer" in journal:
                 from second_brain.archive_registry import replay

@@ -88,6 +88,14 @@ def bound(db: Connection, session: TaskSession) -> dict[str, Any]:
     return manifest
 
 
+def guard(vault: Path) -> Path:
+    # Fence a previously unpaired database from claiming an indexed copy
+    # before it has ever run a polling session. No content goes into the fence.
+    return vault.parent / (
+        ".second-brain-archive-" + sha256(vault.name.encode()).hexdigest()
+    )
+
+
 def bind(session: TaskSession, manifest: dict[str, Any]) -> None:
     folder = identity(session.vault)
     # Never bootstrap on top of a running bot, even when both use the same owner.
@@ -103,6 +111,9 @@ def bind(session: TaskSession, manifest: dict[str, Any]) -> None:
             )
             if identity(session.vault) != folder:
                 raise ValueError("Replaced destination")
+            guard(session.vault).mkdir(mode=0o700, exist_ok=True)
+            with directory(guard(session.vault), output=True):
+                pass
             db.execute("""CREATE TABLE archive_binding(
                 singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
                 bot_id bigint, owner_id bigint, vault text, folder text NOT NULL, manifest jsonb NOT NULL)""")

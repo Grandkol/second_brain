@@ -50,12 +50,14 @@ def redirected(info: os.stat_result) -> bool:
 
 
 @contextmanager
-def directory(path: Path, *, output: bool = False) -> Iterator[int]:
+def directory(
+    path: Path, *, output: bool = False, synchronized: bool = False
+) -> Iterator[int]:
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("Invalid directory")
     with ExitStack() as stack:
         parent = None
-        for part in path.parts:
+        for level, part in enumerate(path.parts, 1):
             fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             stack.callback(os.close, fd)
             if redirected(os.fstat(fd)):
@@ -64,6 +66,14 @@ def directory(path: Path, *, output: bool = False) -> Iterator[int]:
                 try:
                     info = os.stat(marker, dir_fd=fd, follow_symlinks=False)
                 except FileNotFoundError:
+                    continue
+                if (
+                    marker == ".stfolder"
+                    and synchronized
+                    and level == len(path.parts)
+                    and stat.S_ISDIR(info.st_mode)
+                    and not redirected(info)
+                ):
                     continue
                 if marker == ".git" and stat.S_ISDIR(info.st_mode):
                     git = os.open(marker, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -107,8 +117,18 @@ class Layout:
                 raise ValueError("Invalid path")
             output = path not in (self.vault, self.telegram)
             try:
-                with directory(path, output=output):
-                    pass
+                with directory(path, output=output, synchronized=path == self.target):
+                    if path == self.target and (path / ".stfolder").exists():
+                        try:
+                            journal = json.loads(
+                                read_file(self.report, Path("journal.json"))
+                            )
+                        except FileNotFoundError:
+                            raise ValueError("No transfer journal") from None
+                        if journal.get("target") != str(path) or not journal.get(
+                            "transfer"
+                        ):
+                            raise ValueError("Unregistered sync folder")
             except FileNotFoundError:
                 if not output:
                     raise

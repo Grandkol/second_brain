@@ -12,6 +12,7 @@ import psycopg
 from second_brain import (
     archive_copy,
     archive_registry,
+    archive_tasks,
     graph_block,
     graph_write,
     knowledge,
@@ -112,6 +113,7 @@ def register(session: TaskSession) -> int:
         )
         if binding(db, session) != key[-1]:
             raise ValueError("Wrong archive")
+        archive_tasks.register(db, session)
         include_unindexed(session.vault, docs)
         with db.cursor() as cursor:
             cursor.executemany(
@@ -200,9 +202,10 @@ def local(ai: AI, count: int, volume: int | None) -> tuple[Plan, dict[str, Any]]
 def main(argv: list[str] | None = None, *, ai: AI | None = None) -> int:
     parser = Parser(description="Проверка разметки архива", allow_abbrev=False)
     parser.add_argument(
-        "action", choices=["register", "local", "trial", "full", "pause"]
+        "action", choices=["register", "local", "trial", "full", "pause", "activate"]
     )
     parser.add_argument("--count", type=int, default=50)
+    parser.add_argument("--task", type=UUID)
     parser.add_argument("--volume", type=int)
     parser.add_argument("--approve")
     parser.add_argument("--limit", default="0")
@@ -224,8 +227,13 @@ def main(argv: list[str] | None = None, *, ai: AI | None = None) -> int:
             private_directory(args.report) as folder,
             directory(args.report, output=True),
         ):
-            if args.action == "register":
-                report: dict[str, Any] = {"registered": register(ai.session)}
+            report: dict[str, Any]
+            if args.action == "activate":
+                future = archive_tasks.activate(ai.session, args.task, ai.clock())
+                report = {"next": future}
+                print(f"Ближайшее напоминание {future}")
+            elif args.action == "register":
+                report = {"registered": register(ai.session)}
             else:
                 if not 1 <= args.count <= 50 or (
                     args.volume is not None and args.volume < 1

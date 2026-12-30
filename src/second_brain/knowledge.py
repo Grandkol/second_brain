@@ -50,6 +50,10 @@ def initialize(db: Connection) -> None:
             sample uuid[] NOT NULL, active boolean NOT NULL DEFAULT false, epoch bigint NOT NULL DEFAULT 0,
             PRIMARY KEY(bot_id,owner_id)
         );
+        CREATE TABLE IF NOT EXISTS archive_tasks (
+            bot_id bigint, owner_id bigint, path text, task_id uuid, version text NOT NULL,
+            activated timestamptz, PRIMARY KEY(bot_id,owner_id,path)
+        );
         CREATE TABLE IF NOT EXISTS archive_documents (
             bot_id bigint, owner_id bigint, note_id uuid, digest text NOT NULL,
             closed boolean NOT NULL, PRIMARY KEY(bot_id,owner_id,note_id)

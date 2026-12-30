@@ -171,7 +171,7 @@ def run(argv: list[str] | None) -> int:
             return 0
         if not target or str(target) == os.getenv("TEST_VAULT_PATH"):
             raise ValueError("Invalid destination")
-        with directory(target, output=True):
+        with directory(target, output=True, synchronized=True):
             session = session_for(target)
             bind(session, json.loads(read_file(report, Path(MANIFEST))))
             if args.action == "search":

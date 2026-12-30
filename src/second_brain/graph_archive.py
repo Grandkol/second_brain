@@ -30,10 +30,12 @@ from second_brain.undo import remove_note
 from second_brain.vault import private_directory, read_audio, read_document, store_audio
 
 
-def directory(session: TaskSession) -> Path:
+def directory(session: TaskSession, *, prefix: str = "") -> Path:
     vault = session.vault
     folder = Path(
-        os.environ.get("GRAPH_ARCHIVE_DIR", vault.parent / ".second-brain-merges")
+        os.environ.get(
+            prefix + "GRAPH_ARCHIVE_DIR", vault.parent / ".second-brain-merges"
+        )
     )
     if (
         not folder.is_absolute()
@@ -45,9 +47,9 @@ def directory(session: TaskSession) -> Path:
     return folder
 
 
-def read(session: TaskSession, op: UUID, digest: str) -> Plan:
+def read(session: TaskSession, op: UUID, digest: str, *, prefix: str = "") -> Plan:
     try:
-        with private_directory(directory(session)) as folder:
+        with private_directory(directory(session, prefix=prefix)) as folder:
             data = read_audio(folder, op.hex)
         if sha256(data).hexdigest() != digest:
             raise ValueError

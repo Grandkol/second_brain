@@ -234,6 +234,7 @@ class Task:
     status: str
     schedule: Schedule
     occurrence: str = ""
+    active_from: datetime | None = None
 
     @property
     def version(self) -> str:

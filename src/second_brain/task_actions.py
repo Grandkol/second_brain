@@ -11,6 +11,7 @@ import psycopg
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from psycopg.types.json import Jsonb
 
+from second_brain.archive_tasks import enrolled, scheduled
 from second_brain.dates import (
     EVENT,
     Clarify,
@@ -48,7 +49,6 @@ from second_brain.series import (
 )
 from second_brain.task_conflicts import conflict_notice, publish, versions
 from second_brain.task_display import snooze_feedback
-from second_brain.task_files import documents
 from second_brain.task_versions import (
     Connection,
     TaskKey,
@@ -602,7 +602,11 @@ def apply_action(
                 return None
             current = head(db, (bot_id, owner_id, task_id))
             task = next(
-                (doc.task for doc in documents(vault) if doc.identifier == task_id),
+                (
+                    doc.task
+                    for doc in scheduled(db, vault, (bot_id, owner_id))
+                    if doc.identifier == task_id
+                ),
                 None,
             )
             if (
@@ -637,7 +641,7 @@ def apply_action(
                 return EventNotice("Выбор устарел. Откройте /tasks.")
             pair = {
                 doc.task.id: doc.task
-                for doc in documents(vault)
+                for doc in scheduled(db, vault, (bot_id, owner_id))
                 if doc.task and doc.task.id in (task_id, peer_id)
             }
             if not clicked:
@@ -720,14 +724,18 @@ def apply_action(
         current = head(db, (bot_id, owner_id, task_id))
         if current and current.path != path and not current.conflict:
             moved = next(
-                (doc.task for doc in documents(vault) if doc.identifier == task_id),
+                (
+                    doc.task
+                    for doc in scheduled(db, vault, (bot_id, owner_id))
+                    if doc.identifier == task_id
+                ),
                 None,
             )
             if not moved or blocked(current, moved):
                 raise OSError("Unverified move")
             db.execute("UPDATE task_actions SET finished=true WHERE token=%s", (token,))
             return selected(moved, occurrence, now)
-        task = read_task(vault, Path(path))
+        task = enrolled(db, (bot_id, owner_id), read_task(vault, Path(path)))
         if task.id != task_id:
             raise OSError("Wrong task")
         if current and current.conflict and ":choice:" not in action:
@@ -1090,7 +1098,7 @@ def apply_action(
                 changes["snoozed_from"] = None
         if not any(
             doc.task and doc.path == task.path and doc.raw == task.raw
-            for doc in documents(vault)
+            for doc in scheduled(db, vault, (bot_id, owner_id))
         ):
             raise OSError("Ambiguous task")
         event_change = "due" in changes or series_edit
@@ -1105,7 +1113,7 @@ def apply_action(
         elif target != updated.version:
             raise OSError("Unexpected update")
         replace_document(vault, task.path, task.raw, updated.raw)
-        saved = read_task(vault, task.path)
+        saved = enrolled(db, (bot_id, owner_id), read_task(vault, task.path))
         if saved.raw != updated.raw:
             raise OSError("Task changed")
         result = selected(

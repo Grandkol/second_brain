@@ -1,0 +1,350 @@
+"""Rehearse file transfer and confirm one receiver on two independent stores."""
+
+import fcntl
+import json
+import os
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from second_brain import (
+    archive_analysis,
+    archive_copy,
+    archive_ledger,
+    archive_registry,
+    archive_search,
+    receiver,
+    task_files,
+)
+from second_brain.archive import Parser
+from second_brain.archive_backup import snapshot
+from second_brain.archive_facts import Facts
+from second_brain.archive_inspect import inspect, inventory
+from second_brain.archive_paths import Layout, directory, read_file, write_json
+from second_brain.task_versions import Connection, TaskSession
+from second_brain.task_write import replace_document
+from second_brain.undo import remove_note
+from second_brain.vault import private_directory
+
+
+def digest(value: object) -> str:
+    return sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def probe(key: UUID) -> tuple[Path, bytes]:
+    return Path(f"Проверка-{key.hex}.md"), f"Проверка обмена {key}\n".encode()
+
+
+def desktop(
+    db: Connection, session: TaskSession, report: Path, approval: str | None
+) -> None:
+    data = json.loads(read_file(report, Path("report.json")))
+    plan = data["plan"]
+    roots = plan["roots"]
+    layout = Layout(
+        Path(roots["vault"]) if "vault" in roots else None,
+        Path(roots["telegram"]) if "telegram" in roots else None,
+        report,
+        session.vault,
+        Path(roots["backup"]),
+    )
+    if roots != layout.roots():
+        raise ValueError("Wrong desktop")
+    layout.validate()
+    row = db.execute(
+        """SELECT h.probe,h.sources,h.approval,b.manifest,h.baseline FROM archive_handoff h
+           CROSS JOIN archive_binding b WHERE b.bot_id=%s AND b.owner_id=%s FOR UPDATE OF h""",
+        session[2:],
+    ).fetchone()
+    if (
+        not row
+        or (row[4] and not approval)
+        or data["fingerprint"] != row[3]["fingerprint"]
+    ):
+        raise ValueError("Wrong transfer")
+    journal = archive_copy.read_journal(layout)
+    if journal.get("identity") != archive_copy.identity(layout, synchronized=True):
+        raise ValueError("Replaced destination")
+    current = inspect(
+        layout,
+        tuple(e["path"] for e in plan["entries"] if e["action"] == "new_id"),
+        step="verify",
+        account=plan["telegram"].get("id"),
+    )
+    if current["plan"] != plan or current["fingerprint"] != data["fingerprint"]:
+        raise ValueError("Source changed")
+    snapshot(layout, current, create=False)
+    ops = archive_copy.records(layout, current, journal)
+    if not row[1]:
+        path, raw = probe(row[0])
+        if approval or read_file(session.vault, path) != raw:
+            raise ValueError("Reverse transfer incomplete")
+        remove_note(session.vault, path, raw, f".{uuid4().hex}.tmp")
+    archive_registry.replay(layout, current, journal, ops)
+    if approval:
+        if not row[1] or approval != row[2]:
+            raise ValueError("Unconfirmed review")
+        db.execute("UPDATE archive_handoff SET confirmed=now()")
+    else:
+        db.execute(
+            "UPDATE archive_handoff SET sources=%s,approval=NULL,confirmed=NULL",
+            (
+                Jsonb(
+                    {
+                        "totals": data["totals"],
+                        "warnings": data["attachments"]["warnings"],
+                    }
+                ),
+            ),
+        )
+
+
+def stand(db: Connection, session: TaskSession, *, prefix: str = "") -> dict[str, Any]:
+    row = db.execute(
+        """SELECT vault,folder,journal,merges,next_update,attempted,last_message FROM polling
+                      WHERE bot_id=%s AND owner_id=%s""",
+        session[2:],
+    ).fetchone()
+    if not row or row[:4] != receiver.storage(session, prefix=prefix) or not row[4]:
+        raise ValueError("Missing or stale polling boundary")
+    files = inventory(session.vault, [], Facts())
+    tasks = task_files.documents(session.vault)
+    pending = db.execute("""SELECT
+       (SELECT count(*) FROM polling WHERE receiving)
+       +(SELECT count(*) FROM telegram_captures WHERE NOT answered OR pending_text IS NOT NULL)
+       +(SELECT count(*) FROM task_actions WHERE clicked IS NOT NULL AND NOT finished)
+       +(SELECT count(*) FROM task_signals WHERE state NOT IN ('sent','missed_sent','reported_sent'))
+       +(SELECT count(*) FROM daily_digests WHERE state IN ('unknown','deferred','rejected','unverified'))
+       +(SELECT count(*) FROM task_recovery WHERE unverified_through IS NOT NULL)
+       +(SELECT count(*) FROM capture_reports WHERE delivery IN ('ready','unknown'))
+       +(SELECT count(*) FROM article_jobs WHERE NOT notified)
+       +(SELECT count(*) FROM note_reminders WHERE state='publishing')
+       +(SELECT count(*) FROM chat_turns WHERE status='pending')
+       +(SELECT count(*) FROM graph_merges WHERE state NOT IN ('installed','undone')),
+       (SELECT count(*) FROM ai_jobs WHERE state IN ('running','waiting','approval','approved','temporary','key') OR answer_hold>0),
+       (SELECT coalesce(sum(actual),0) FROM ai_attempts),
+       (SELECT coalesce(sum(upper_bound),0) FROM ai_attempts WHERE actual IS NULL)
+    """).fetchone()
+    assert pending
+    return {
+        "offset": row[4],
+        "last_message": row[6],
+        "attempted": row[5],
+        "pair": digest(row[:4]),
+        "ledger": archive_ledger.stamp(db, session, prefix=prefix),
+        "files": digest(sorted((e.path, e.version, e.reason) for e in files)),
+        "notes": sum(e.kind == "note" for e in files) - len(tasks),
+        "tasks": sum(not d.task or d.task.status == "active" for d in tasks),
+        "pending": pending[0],
+        "operations": pending[1],
+        "spent": str(pending[2]),
+        "reserved": str(pending[3]),
+    }
+
+
+def run(
+    action: str, report: Path, target: Path, folder: int, approval: str | None
+) -> int:
+    session = archive_registry.session_for(target)
+    if action in ("proof", "confirm"):
+        if (action == "confirm") != bool(approval):
+            raise ValueError("Missing approval")
+        with psycopg.connect(session.database) as db:
+            desktop(db, session, report, approval)
+        print("Исходники, резерв и рабочая копия сверены.")
+        return 0
+    manifest = json.loads(read_file(report, Path(archive_registry.MANIFEST)))
+    archive_search.verify_binding(session, manifest["fingerprint"])
+    archive_analysis.register(session)
+    with psycopg.connect(session.database) as db:
+        if archive_registry.bound(db, session) != manifest:
+            raise ValueError("Changed manifest")
+        if action == "probe":
+            if archive_analysis.active(db, session):
+                raise ValueError("Already active")
+            db.execute("""CREATE TABLE IF NOT EXISTS archive_handoff(
+                singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+                probe uuid NOT NULL,sources jsonb,approval text,confirmed timestamptz,baseline jsonb)""")
+            key = uuid4()
+            db.execute("INSERT INTO archive_handoff(probe) VALUES(%s)", (key,))
+            path, raw = probe(key)
+            replace_document(target, path, None, raw)
+            print("Дождитесь контрольной заметки на компьютере и выполните proof.")
+            return 0
+        row = db.execute("""SELECT sources,approval,confirmed>now()-interval '10 minutes',baseline
+                          FROM archive_handoff FOR UPDATE""").fetchone()
+        if not row or not row[0]:
+            raise ValueError("No desktop verification")
+        old = TaskSession(
+            os.environ["TEST_DATABASE_URL"],
+            Path(os.environ["TEST_VAULT_PATH"]),
+            *session[2:],
+        )
+        if old.vault.is_relative_to(target) or target.is_relative_to(old.vault):
+            raise ValueError("Overlapping stores")
+        with psycopg.connect(old.database) as previous:
+            if action != "check":
+                receiver.lock(previous, old.bot_id)
+                receiver.lock(db, session.bot_id)
+            if previous.execute("SELECT enabled FROM polling").fetchall() != [
+                (not bool(row[3]),)
+            ]:
+                raise ValueError("Unexpected receiver state")
+            if action != "check":
+                db.execute("SELECT 1 FROM archive_analysis FOR UPDATE")
+            before = stand(previous, old, prefix="TEST_")
+            if row[3]:
+                if action != "rollback" or approval != row[1]:
+                    raise ValueError("Already switched")
+                latest = stand(db, session)
+                differences = [
+                    key
+                    for key, value in latest.items()
+                    if row[3]["archive"].get(key) != value
+                ]
+                if row[3]["stand"] != before:
+                    differences.append("stand")
+                if not row[2]:
+                    differences.append("desktop")
+                if differences:
+                    write_json(
+                        folder,
+                        "switch.json",
+                        {
+                            "approval": row[1],
+                            "differences": differences,
+                            "baseline": row[3],
+                            "stand": before,
+                            "archive": latest,
+                        },
+                    )
+                    print(
+                        "Возврат остановлен. Сохраните обе версии, сверьте журнал приёма, платежи и доставки по switch.json."
+                    )
+                    return 2
+                if not archive_analysis.active(db, session):
+                    raise ValueError("Inactive receiver")
+                archive_analysis.set_active(db, session, False)
+                db.execute("UPDATE polling SET enabled=false")
+                db.execute("UPDATE archive_handoff SET confirmed=NULL")
+                db.commit()
+                previous.execute("UPDATE polling SET enabled=true")
+                previous.commit()
+                print("Возврат завершён. Запустите только прежнего получателя.")
+                return 0
+            files, _ = archive_registry.current_files(db, session, manifest)
+            archive_copy.verify_files(
+                target,
+                {"links": []},
+                {f["key"]: f | {"state": "done"} for f in files},
+                complete=True,
+            )
+            index = archive_search.coverage(session)
+            result = {
+                **row[0],
+                "stand": before,
+                "indexed": index["words"],
+                "vectors": index["vectors"],
+                "plan": manifest["fingerprint"],
+                "private": index["private"],
+                "obsidian": sum(
+                    bool(f["id"]) and f["source"] == "vault" for f in files
+                ),
+                "saved": sum(f["kind"] == "message" for f in files),
+            }
+            print(
+                f"Obsidian · {result['obsidian']} · Избранное · {result['saved']} · предупреждений {result['warnings']} · в индексе {result['indexed']}"
+            )
+            print(
+                f"На стенде заметок {before['notes']} · активных задач {before['tasks']} · незавершённых доставок {before['pending']} · операций AI {before['operations']} · расходы ${before['spent']} · резерв ${before['reserved']}"
+            )
+            blocked = any(before[k] for k in ("tasks", "pending", "operations")) or any(
+                index[k] for k in ("missing", "pending", "incomplete")
+            )
+            if action == "check":
+                result["approval"] = None if blocked else digest(result)
+                db.execute(
+                    "UPDATE archive_handoff SET approval=%s,confirmed=NULL",
+                    (result["approval"],),
+                )
+                write_json(folder, "switch.json", result)
+                print(
+                    "Устраните расхождения и повторите проверку."
+                    if blocked
+                    else "Проверьте switch.json и подтвердите решение на компьютере."
+                )
+                return 2 if blocked else 0
+            if (
+                blocked
+                or not approval
+                or row[1] != approval
+                or not row[2]
+                or approval != digest(result)
+            ):
+                raise ValueError("Stale approval")
+            if action != "switch" or row[3] or archive_analysis.active(db, session):
+                raise ValueError("Unsupported action")
+            if set(archive_ledger.stores(old, prefix="TEST_")) & set(
+                archive_ledger.stores(session)
+            ):
+                raise ValueError("Shared auxiliary storage")
+            receiver.initialize(db)
+            archive_ledger.transfer(previous, old, db, session)
+            db.execute(
+                """INSERT INTO polling(bot_id,owner_id,vault,folder,journal,merges,next_update,last_message) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (
+                    *session[2:],
+                    *receiver.storage(session),
+                    before["offset"],
+                    before["last_message"],
+                ),
+            )
+            archive_analysis.set_active(db, session, True)
+            baseline = {"stand": before, "archive": stand(db, session)}
+            db.execute(
+                "UPDATE archive_handoff SET baseline=%s,confirmed=NULL",
+                (Jsonb(baseline),),
+            )
+            # Both session locks survive the commits. Disable the former
+            # receiver first so a crash can leave at most one side enabled.
+            previous.execute("UPDATE polling SET enabled=false")
+            previous.commit()
+            db.commit()
+            print("Рабочая копия подключена. Запустите только нового получателя.")
+            return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = Parser(description="Смена хранилища и возврат", allow_abbrev=False)
+    parser.add_argument(
+        "action", choices=("probe", "proof", "check", "confirm", "switch", "rollback")
+    )
+    parser.add_argument("--target", required=True, type=Path)
+    parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--approve")
+    try:
+        args = parser.parse_args(argv)
+        if args.target.is_relative_to(args.report) or args.report.is_relative_to(
+            args.target
+        ):
+            raise ValueError("Overlapping directories")
+        with (
+            directory(args.target),
+            directory(args.report, output=True),
+            private_directory(args.report) as folder,
+        ):
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return run(args.action, args.report, args.target, folder, args.approve)
+    except (ValueError, OSError, TypeError, KeyError, psycopg.Error):
+        print(
+            "Остановлено. Сохраните обе стороны. Сверьте план, папки, базу, журнал и новые события. Повторите проверку."
+        )
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -9,6 +9,7 @@ import psycopg
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 
+from second_brain.archive_tasks import scheduled
 from second_brain.event_choices import EventNotice, event_notices
 from second_brain.notifications import notify
 from second_brain.occurrences import occurrences
@@ -20,7 +21,7 @@ from second_brain.task_conflicts import (
     record_prompt_rejection,
     versions,
 )
-from second_brain.task_files import documents, with_id
+from second_brain.task_files import with_id
 from second_brain.task_versions import (
     Connection,
     TaskSession,
@@ -130,7 +131,7 @@ def scan(
             (f"scan:{bot_id}:{owner_id}",),
         )
         readings = reading_sources(db, owner)
-        files = documents(vault)
+        files = scheduled(db, vault, owner)
         paths = {
             Path(path): task_id
             for task_id, path in db.execute(

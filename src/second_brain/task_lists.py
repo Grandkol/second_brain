@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import psycopg
 
 from second_brain import task_files
+from second_brain.archive_tasks import scheduled
 from second_brain.calendar_series import CALENDAR
 from second_brain.occurrences import occurrence_key, occurrences
 from second_brain.series import paused
@@ -44,16 +45,17 @@ def active_tasks(vault: Path, database: str, bot_id: int, owner_id: int) -> list
                 (bot_id, owner_id),
             ).fetchall()
         )
-    try:
+        try:
+            files = scheduled(db, vault, (bot_id, owner_id))
+        except OSError:
+            return []
         return [
             task
-            for doc in task_files.documents(vault)
+            for doc in files
             if (task := doc.task)
             and task.status == "active"
             and versions.get(task.id) == task.version
         ]
-    except OSError:
-        return []
 
 
 def local_due(task: Task, now: datetime) -> date | None:

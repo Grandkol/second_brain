@@ -165,18 +165,20 @@ def ready(db: Connection, ai: AI) -> bool:
     )
 
 
-def directory(ai: AI) -> Path:
+def directory(ai: AI, *, prefix: str = "") -> Path:
     vault = ai.session.vault
     folder = Path(
-        os.environ.get("CHAT_RESTRICTIONS_DIR", vault.parent / ".second-brain-chat")
+        os.environ.get(
+            prefix + "CHAT_RESTRICTIONS_DIR", vault.parent / ".second-brain-chat"
+        )
     )
     if folder.is_relative_to(vault) or vault.is_relative_to(folder):
         raise OSError("Policy store overlaps Vault")
     return folder
 
 
-def journal_name(ai: AI) -> str:
-    if "CHAT_RESTRICTIONS_DIR" in os.environ:
+def journal_name(ai: AI, *, prefix: str = "") -> str:
+    if prefix + "CHAT_RESTRICTIONS_DIR" in os.environ:
         return "journal.json"
     # Several separate Vaults can share the same parent directory.
     return sha256(ai.session.vault.name.encode()).hexdigest() + ".json"
