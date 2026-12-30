@@ -65,10 +65,12 @@ def eligible(db: Connection, session: TaskSession, snapshot: Snapshot) -> set[UU
             scope(session),
         )
     )
+    archive = knowledge.imported(db, session)
     return {
         d.id
         for d in snapshot.documents.values()
-        if d.fields.get("source") != "import"
+        if (d.id in archive or d.fields.get("source") != "import")
+        and archive.get(d.id) != knowledge.content(d)
         and baseline.get(d.id) != knowledge.content(d)
     }
 

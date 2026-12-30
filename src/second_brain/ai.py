@@ -106,6 +106,7 @@ def initialize_ai(db: Connection) -> None:
                             ADD COLUMN IF NOT EXISTS chat_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_accounts ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS access_epoch bigint NOT NULL DEFAULT 0;
+        ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS archive_stage text;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS output_limit int NOT NULL DEFAULT 1024;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS blocked text;
         ALTER TABLE ai_jobs ADD COLUMN IF NOT EXISTS answer_hold numeric NOT NULL DEFAULT 0,
@@ -166,6 +167,13 @@ class Account(NamedTuple):
     web: bool
 
 
+class ArchiveRequest(NamedTuple):
+    stage: str
+    document: UUID
+    version: str
+    dictionary: UUID | None
+
+
 @dataclass(frozen=True)
 class Request:
     identifier: UUID
@@ -178,6 +186,7 @@ class Request:
     validate: Callable[[Object], bool] | None
     max_output: int
     answer: tuple[UUID, Decimal] | None
+    archive: ArchiveRequest | None
 
 
 class Result(NamedTuple):
@@ -507,6 +516,14 @@ class AI:
                 GROUP BY day,model,kind ORDER BY day DESC""",
                 (*self.owner, period),
             ).fetchall()
+            archive_rows = db.execute(
+                """SELECT archive_stage,coalesce(sum(actual),0),
+                          coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0)
+                   FROM ai_attempts JOIN ai_jobs USING(bot_id,owner_id,test,job)
+                   WHERE bot_id=%s AND owner_id=%s AND test=%s AND archive_stage IS NOT NULL
+                     AND date_trunc('month',day)=%s GROUP BY archive_stage ORDER BY archive_stage""",
+                (*self.owner, period),
+            ).fetchall()
             conversations = db.execute(
                 """SELECT conversation,coalesce(sum(actual),0),
                           coalesce(sum(upper_bound) FILTER(WHERE actual IS NULL),0) + coalesce(sum(answer_hold),0)
@@ -543,6 +560,10 @@ class AI:
                 f"Освобождено {dollars(amounts[0], exact=True)} · На сверке {dollars(amounts[1], exact=True)}",
                 f"Организация знаний · Лимит {dollars(knowledge_limit, exact=True)} · Потрачено {dollars(classified, exact=True)}",
                 f"Резерв {dollars(held, exact=True)} · Доступно {dollars(available, exact=True)}",
+                *(
+                    f"{'Проба архива' if stage == 'trial' else 'Анализ архива'} · Потрачено {dollars(cost, exact=True)} · Резерв {dollars(reserve, exact=True)}"
+                    for stage, cost, reserve in archive_rows
+                ),
                 *(
                     f"Диалог {identifier.hex[:8]} · {dollars(cost, exact=True)} · Резерв {dollars(held, exact=True)}"
                     for identifier, cost, held in conversations
@@ -690,6 +711,7 @@ class AI:
         validate: Callable[[Object], bool] | None = None,
         max_output: int = 1024,
         answer: tuple[UUID, Decimal] | None = None,
+        archive: ArchiveRequest | None = None,
     ) -> Result:
         if self.retired(kind):
             return Result("disabled")
@@ -720,6 +742,7 @@ class AI:
             validate,
             max_output,
             answer,
+            archive,
         )
         if not interactive:
             return self._run(request)
@@ -860,7 +883,7 @@ class AI:
                         request.max_output,
                     )
                     if (
-                        not previous
+                        (not previous and not request.archive)
                         or not request.background
                         or len(json.dumps(body).encode())
                         > model.knowledge_capacity(test=self.owner[2])
@@ -869,7 +892,16 @@ class AI:
                     if db.execute(
                         """SELECT 1 FROM ai_jobs WHERE bot_id=%s AND owner_id=%s AND test=%s
                         AND kind='knowledge' AND subject=%s AND job<>%s AND fingerprint=%s""",
-                        (*self.owner, previous[7], request.identifier, fingerprint),
+                        (
+                            *self.owner,
+                            request.archive.document
+                            if request.archive
+                            else previous[7]
+                            if previous
+                            else None,
+                            request.identifier,
+                            fingerprint,
+                        ),
                     ).fetchone():
                         return self._stop_waiting(db, request.identifier, "stale")
                     reason = self.knowledge_blocked(db, state, day, upper)
@@ -911,6 +943,12 @@ class AI:
                         state.access_epoch,
                     ),
                 )
+                if request.archive:
+                    db.execute(
+                        """UPDATE ai_jobs SET archive_stage=%s,subject=%s,source_version=%s,dictionary=%s
+                        WHERE bot_id=%s AND owner_id=%s AND test=%s AND job=%s""",
+                        (*request.archive, *key),
+                    )
                 if request.answer:
                     db.execute(
                         """UPDATE ai_jobs SET subject=%s,answer_hold=%s

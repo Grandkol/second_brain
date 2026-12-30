@@ -180,6 +180,12 @@ def available(
         if parent not in sources:
             sources.add(parent)
             parents.extend(snapshot.documents[parent].sources)
+    if db.execute(
+        """SELECT 1 FROM archive_documents WHERE bot_id=%s AND owner_id=%s
+        AND ((note_id=%s AND digest=%s) OR (note_id=ANY(%s) AND closed))""",
+        (*session[2:], doc.id, knowledge.content(doc), list(sources)),
+    ).fetchone():
+        return False
     if knowledge.waiting_sources(db, session).intersection(sources) or not open_sources(
         session.vault, sources, db, session[2:]
     ):

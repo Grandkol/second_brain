@@ -45,6 +45,15 @@ STARTER = {
 def initialize(db: Connection) -> None:
     personal_rules.initialize(db)
     db.execute("""
+        CREATE TABLE IF NOT EXISTS archive_analysis (
+            bot_id bigint, owner_id bigint, binding text NOT NULL,
+            sample uuid[] NOT NULL, active boolean NOT NULL DEFAULT false, epoch bigint NOT NULL DEFAULT 0,
+            PRIMARY KEY(bot_id,owner_id)
+        );
+        CREATE TABLE IF NOT EXISTS archive_documents (
+            bot_id bigint, owner_id bigint, note_id uuid, digest text NOT NULL,
+            closed boolean NOT NULL, PRIMARY KEY(bot_id,owner_id,note_id)
+        );
         CREATE TABLE IF NOT EXISTS knowledge_notes (
             bot_id bigint, owner_id bigint, note_id uuid, content text NOT NULL,
             observed jsonb NOT NULL, blocked jsonb NOT NULL DEFAULT '{}',
@@ -229,6 +238,34 @@ def study_task(fields: dict[str, object], body: str) -> bool:
             )
         )
     )
+
+
+def imported(db: Connection, session: TaskSession) -> dict[UUID, str]:
+    return dict(
+        db.execute(
+            "SELECT note_id,digest FROM archive_documents WHERE bot_id=%s AND owner_id=%s",
+            session[2:],
+        )
+    )
+
+
+def close_archive(
+    db: Connection, session: TaskSession, docs: dict[UUID, Document]
+) -> None:
+    """Losing an observed privacy marker must not reopen an old paid result."""
+    closed = [i for i, d in docs.items() if d.private]
+    if closed:
+        db.execute(
+            """UPDATE archive_documents SET closed=true
+            WHERE bot_id=%s AND owner_id=%s AND note_id=ANY(%s) AND NOT closed""",
+            (*session[2:], closed),
+        )
+        db.execute(
+            """DELETE FROM knowledge_suggestions s USING archive_documents a
+            WHERE (s.bot_id,s.owner_id,s.note_id,s.content)=(a.bot_id,a.owner_id,a.note_id,a.digest)
+            AND s.bot_id=%s AND s.owner_id=%s AND a.closed AND s.ai_job IS NOT NULL AND s.status='pending'""",
+            session[2:],
+        )
 
 
 def eligible(doc: Document, *, projects: bool = False) -> bool:
@@ -739,8 +776,12 @@ def classify(
     doc: Document,
     state: State,
     vocabulary: Labels,
+    *,
+    propose_only: bool = False,
 ) -> UUID | None:
     if doc.kind == "task" and "source_id" in doc.fields:
+        if propose_only:
+            return None
         source = reading_source(doc, scan(db, session).documents)
         assert source is not None
         return inherit(db, session, doc, state, vocabulary, source)
@@ -846,6 +887,11 @@ def classify(
     ):
         if len(value) <= 80 and normalized(value) not in known:
             suggest(db, session, doc, "tags", value, "Новый тег в тексте")
+    if propose_only:
+        for key, additions in difference(target, state.observed).items():
+            for value in additions:
+                suggest(db, session, doc, key, value, reason, list(examples))
+        return None
     operation = apply(db, session, doc, state, target, reason, examples=examples)
     state.pending = False
     state.save(db, session, doc.id)
@@ -888,6 +934,10 @@ def process(session: TaskSession, ai: AI | None = None) -> None:
             return
         snapshot = scan(db, session)
         waiting = waiting_sources(db, session)
+        archive = imported(db, session)
+        if archive:
+            close_archive(db, session, snapshot.documents)
+            db.commit()
         verified = {
             identifier: (digest, values, stamp)
             for identifier, digest, values, stamp in db.execute(
@@ -915,8 +965,12 @@ def process(session: TaskSession, ai: AI | None = None) -> None:
                 stamp = source_stamp(session, doc, source) if source else None
                 if verified.get(doc.id) == (content(doc), labels(doc), stamp):
                     continue
-                state = observe(db, session, doc)
-                if (
+                historical = archive.get(doc.id) == content(doc)
+                state = observe(db, session, doc, baseline=historical)
+                if historical:
+                    state.source_stamp = stamp
+                    state.save(db, session, doc.id)
+                elif (
                     source
                     and (state.pending or state.source_stamp != stamp)
                     and not uncertain(db, session, doc.id)
