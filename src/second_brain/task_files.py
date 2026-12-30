@@ -7,7 +7,7 @@ from uuid import UUID
 from ruamel.yaml.error import YAMLError
 
 from second_brain.tasks import Task, frontmatter, parse_task
-from second_brain.vault import read_document
+from second_brain.vault import conflicts, read_document
 
 DIGEST_PATH = Path("Сводки/Задачи.md")
 
@@ -55,6 +55,7 @@ def documents(vault: Path) -> list[Document]:
     counts: Counter[UUID] = Counter()
     for root, folders, names in os.walk(vault, onerror=fail):
         folders[:] = [folder for folder in folders if not folder.startswith(".")]
+        blocked = conflicts(names)
         for name in names:
             path = (Path(root) / name).relative_to(vault)
             if name.startswith(".") or path.suffix.lower() != ".md":
@@ -62,6 +63,8 @@ def documents(vault: Path) -> list[Document]:
             if (
                 doc := inspect(path, read_document(vault, path), counts)
             ) and path != DIGEST_PATH:
+                if name.casefold() in blocked:
+                    doc = doc._replace(task=None, problem="конфликтная копия")
                 results.append(doc)
     return [
         doc._replace(task=None, problem=doc.problem or "повтор UUID")

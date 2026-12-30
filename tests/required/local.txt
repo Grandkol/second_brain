@@ -109,3 +109,13 @@ tests/test_backup.py::test_timer_resumes_before_upload[resume]
 tests/test_backup.py::test_timer_resumes_before_upload[overlap]
 tests/test_backup.py::test_timer_resumes_before_upload[link]
 tests/test_backup.py::test_timer_resumes_before_upload[missing]
+tests/test_stabilization.py::test_conflicting_task_without_same_uuid_blocks_original
+tests/test_stabilization.py::test_diagnostics_drop_stack_and_unsafe_names
+tests/test_stabilization.py::test_durable_history_and_expiry
+tests/test_stabilization.py::test_conflict_blocks_replace_and_delete
+tests/test_stabilization.py::test_watchdog_debounces_repeats_and_retries_delivery
+tests/test_stabilization.py::test_watchdog_does_not_log_command_secrets
+tests/test_stabilization.py::test_watchdog_alert_contains_only_known_codes
+tests/test_stabilization.py::test_probe_survives_missing_vault_and_stopped_bot
+tests/test_stabilization.py::test_changed_incident_is_not_recovery
+tests/test_stabilization.py::test_corrupt_history_does_not_block_expiry

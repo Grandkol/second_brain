@@ -48,6 +48,8 @@ def initialize_search(db: Connection) -> None:
         ADD COLUMN IF NOT EXISTS attempts int NOT NULL DEFAULT 0,
         ADD COLUMN IF NOT EXISTS outcomes text[] NOT NULL DEFAULT '{}'
     """)
+    db.execute("""CREATE INDEX IF NOT EXISTS search_pending_ready
+        ON search_pending(bot_id,owner_id,available_at,queued_at,document_id)""")
 
 
 def reconcile(
@@ -155,7 +157,7 @@ def refresh_words(
                 """WITH work AS (
                     SELECT document_id FROM search_pending
                     WHERE bot_id=%s AND owner_id=%s AND available_at<=now()
-                    ORDER BY queued_at,document_id LIMIT %s FOR UPDATE SKIP LOCKED
+                    ORDER BY available_at,queued_at,document_id LIMIT %s FOR UPDATE SKIP LOCKED
                 )
                 UPDATE search_pending SET
                     lease=%s, available_at=now()+interval '1 minute', attempts=attempts+1,
@@ -189,7 +191,7 @@ def refresh_words(
             except psycopg.Error as error:
                 outcome = error.sqlstate or "database"
             db.execute(
-                """UPDATE search_pending SET lease=NULL, queued_at=now(),
+                """UPDATE search_pending SET lease=NULL,
                    available_at=now()+interval '5 seconds',
                    outcomes=array_append(outcomes,%s)
                    WHERE bot_id=%s AND owner_id=%s AND document_id=%s AND lease=%s""",

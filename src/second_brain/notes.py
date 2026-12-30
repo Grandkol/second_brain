@@ -22,7 +22,7 @@ from second_brain.article_http import Unavailable, check_url
 from second_brain.privacy import open_folder, open_sources, privacy_mode
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import Task, frontmatter
-from second_brain.vault import read_document, walk_active
+from second_brain.vault import conflicts, read_document, walk_active
 
 
 class Note(NamedTuple):
@@ -113,6 +113,7 @@ def read_note(
     for folder, dirs, names in walk_active(session.vault):
         if folder == session.vault and ".trash" in dirs:
             dirs.remove(".trash")
+        blocked_names = conflicts(names)
         for name in names:
             path = (folder / name).relative_to(session.vault)
             if path.suffix.lower() != ".md":
@@ -127,7 +128,7 @@ def read_note(
                 continue
             if (
                 found
-                or ".sync-conflict-" in name.lower()
+                or name.casefold() in blocked_names
                 or fields.get("type", "note")
                 not in (
                     ("forward",)

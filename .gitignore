@@ -52,6 +52,8 @@ backups/
 *.sqlite*
 *.dump
 *.pgdump
+*.sbv
+.version-error
 *.pgsql
 *dump*.sql
 *backup*.sql

@@ -59,9 +59,16 @@ def test_restic_round_trip_without_source(
     state = root / "state"
     before = recovery.tree(root / "source")
     repo = Repository()
+    from second_brain import versions
+
+    history = root / "config/history"
+    history.mkdir(mode=0o700)
+    monkeypatch.setenv("VAULT_HISTORY_DIR", str(history))
+    versions.preserve(root / "source", Path("note.md"), b"before editing")
     repo.command("init")
     backup.run(["capture"])
     assert recovery.tree(root / "work/bundle/vault") == before
+    assert recovery.tree(root / "work/bundle/config/history") == recovery.tree(history)
     assert (root / "work/bundle/config/settings").read_text() == "settings"
     assert (root / "work/bundle/merges/undo").read_bytes() == b"synthetic undo"
     abandoned = repo.upload(root / "work/bundle")

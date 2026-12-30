@@ -20,6 +20,7 @@ from second_brain.task_versions import Connection, TaskSession, head, remember
 from second_brain.task_write import atomic_rename, changed, matches, replace_document
 from second_brain.tasks import InvalidTask, frontmatter, read_task
 from second_brain.vault import (
+    conflicts,
     document_directory,
     publication_directory,
     publish_file,
@@ -27,6 +28,7 @@ from second_brain.vault import (
     read_document,
     walk_active,
 )
+from second_brain.versions import preserve
 
 
 def initialize_undo(db: Connection) -> None:
@@ -66,9 +68,12 @@ def remove_note(vault: Path, path: Path, expected: bytes, temporary: str) -> Non
     # inode before unlinking, including on restart after an interrupted move.
     with document_directory(vault, path.parent / "marker.md") as folder:
         names = os.listdir(folder)
+        if path.name.casefold() in conflicts(names):
+            raise OSError("Unresolved sync conflict")
         if path.name in names:
             if not matches(folder, path.name, expected):
                 raise OSError("Note changed")
+            preserve(vault, path, expected)
             atomic_rename(folder, path.name, temporary)
         if temporary in os.listdir(folder):
             with document_directory(vault, path.parent / "marker.md") as current:

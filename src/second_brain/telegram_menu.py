@@ -10,6 +10,7 @@ from aiogram.types import (
 )
 
 from second_brain.article_documents import Receipt
+from second_brain.diagnostics import COMMANDS
 from second_brain.task_lists import VIEWS
 from second_brain.vault import DocumentKind
 
@@ -37,6 +38,7 @@ async def register_commands(bot: Bot, owner_id: int) -> None:
         "/task": "Новая задача",
         "/note": "Новая заметка",
         **VIEWS,
+        **COMMANDS,
         "/settings": "Настройки сводки",
     }
     await bot.set_my_commands(

@@ -18,7 +18,7 @@ from second_brain.notes import source_address
 from second_brain.privacy import capture_ids, open_folder, reply_sources, saved_copies
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import frontmatter, parse_task
-from second_brain.vault import read_document, walk_active
+from second_brain.vault import conflicts, read_document, walk_active
 
 
 @dataclass(frozen=True)
@@ -312,11 +312,7 @@ def scan(
             if d.casefold() not in EXCLUDED
             and not (archive and (d.startswith(".") or d.casefold() in TEMPLATES))
         ]
-        conflicts = {
-            name.casefold().split(".sync-conflict-", 1)[0] + ".md"
-            for name in names
-            if ".sync-conflict-" in name.casefold() and name.lower().endswith(".md")
-        }
+        blocked_names = conflicts(names)
         for name in names:
             path = (root / name).relative_to(vault)
             if (
@@ -346,11 +342,7 @@ def scan(
                     (path, hidden or "source_id" in fields or "source_link" in fields)
                 )
                 duplicate = len(copies) > 1
-                if (
-                    duplicate
-                    or ".sync-conflict-" in name.casefold()
-                    or name.casefold() in conflicts
-                ):
+                if duplicate or name.casefold() in blocked_names:
                     documents.pop(identifier, None)
                     incomplete = True
                     continue
