@@ -13,6 +13,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from psycopg.types.json import Jsonb
 from ruamel.yaml.error import YAMLError
 
+from second_brain.archive_tasks import scheduled
 from second_brain.dates import Clarify, parse_schedule, with_known_part
 from second_brain.occurrences import change_occurrence, occurrences
 from second_brain.preferences import Preferences, read_preferences
@@ -27,7 +28,6 @@ from second_brain.series import (
     strings,
 )
 from second_brain.task_actions import finish_action, move_event
-from second_brain.task_files import documents
 from second_brain.task_versions import Connection, TaskSession, archive, blocked, head
 from second_brain.task_write import changed, replace_document
 from second_brain.tasks import Task, read_task, schedule
@@ -156,7 +156,7 @@ def find(
     if request.name or request.operation == "group":
         tasks = [
             doc.task
-            for doc in documents(vault)
+            for doc in scheduled(db, vault, (bot_id, owner_id))
             if doc.task
             and doc.task.status == "active"
             and (request.operation == "group" or matches(doc.task, request.name))
@@ -514,7 +514,11 @@ def context_request(
             db.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (str(key),)
             )
-        files = {doc.task.id: doc.task for doc in documents(vault) if doc.task}
+        files = {
+            doc.task.id: doc.task
+            for doc in scheduled(db, vault, (bot_id, owner_id))
+            if doc.task
+        }
         targets = []
         tasks = []
         lines = []

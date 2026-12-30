@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -9,6 +10,7 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup
 
+from second_brain.archive_tasks import enrolled
 from second_brain.dates import Clarify, local_time
 from second_brain.digests import initialize_digests, send_digest
 from second_brain.notifications import notify
@@ -104,6 +106,7 @@ def reconcile(
     now: datetime | None = None,
 ) -> None:
     key = (bot_id, owner_id, task.id)
+    task = enrolled(db, (bot_id, owner_id), task)
     if task.status == "active" and "series_id" in task.properties:
         zone = task.schedule.zone
         day = now.astimezone(ZoneInfo(zone)).date() if now else None
@@ -135,6 +138,8 @@ def reconcile(
         if item.status != "active":
             continue
         for at, kind in signals(item, now):
+            if task.active_from and at <= task.active_from:
+                continue
             if created and at < created and kind == "separate":
                 continue
             db.execute(
@@ -189,6 +194,7 @@ class Signal(NamedTuple):
     at: datetime
     kind: str
     occurrence: str
+    active_from: datetime | None = None
 
 
 def due_signals(
@@ -199,7 +205,9 @@ def due_signals(
             Signal(*row)
             for row in db.execute(
                 """
-            SELECT id,task_id,path,version,at,kind,occurrence FROM task_signals
+            SELECT id,task_id,path,version,at,kind,occurrence,
+                (SELECT activated FROM archive_tasks a WHERE a.task_id=task_signals.task_id
+                 AND a.bot_id=task_signals.bot_id AND a.owner_id=task_signals.owner_id) FROM task_signals
             WHERE bot_id=%s AND owner_id=%s AND at<=%s
             AND ((state='pending' AND NOT deferred AND at>%s) OR (state IN ('requested','rejected') AND retry_at<=%s))
             ORDER BY at,id""",
@@ -210,7 +218,13 @@ def due_signals(
 
 def current_task(vault: Path, signal: Signal, now: datetime) -> Task | None:
     try:
-        task = selected(read_task(vault, Path(signal.path)), signal.occurrence, now)
+        task = selected(
+            replace(
+                read_task(vault, Path(signal.path)), active_from=signal.active_from
+            ),
+            signal.occurrence,
+            now,
+        )
         if (
             task.id != signal.task_id
             or task.status != "active"

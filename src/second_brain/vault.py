@@ -381,14 +381,23 @@ def publish_file(vault: Path, path: Path, data: bytes, *, create: bool = True) -
 
         verify()
         if create and path.name not in os.listdir(directory):
-            fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=directory)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(fd)
-                _link_verified(directory, fd, path.name, verify)
+            publish_new(directory, path.name, data, verify)
         else:
             os.fsync(directory)
         if read_audio(directory, path.name) != data:
             raise OSError("Published content differs")
         verify()
+
+
+def publish_new(
+    directory: int, name: str, data: bytes, verify: Callable[[], None]
+) -> None:
+    """Link completed bytes at an unoccupied name in a verified open directory."""
+    if not name or Path(name).name != name or name == "..":
+        raise ValueError("Invalid publication name")
+    fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(fd)
+        _link_verified(directory, fd, name, verify)

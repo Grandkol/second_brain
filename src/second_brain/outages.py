@@ -9,12 +9,12 @@ import psycopg
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from second_brain.archive_tasks import scheduled
 from second_brain.notifications import notify
 from second_brain.preferences import read_preferences
 from second_brain.reminders import Signal, current_task
 from second_brain.summary_pages import Entry, paginate
 from second_brain.task_conflicts import conflict_notice
-from second_brain.task_files import documents
 from second_brain.task_lists import active_tasks, telegram_entry, views
 from second_brain.task_versions import TaskSession
 from second_brain.task_views import daily_lines
@@ -35,7 +35,7 @@ def record_restart(
         )
         if fresh.rowcount:
             try:
-                missing = bool(documents(vault))
+                missing = bool(scheduled(db, vault, owner))
             except OSError:
                 missing = True
         else:
@@ -138,7 +138,9 @@ def claim_summary(
             owner,
         )
         rows = db.execute(
-            """SELECT id,task_id,path,version,at,kind,occurrence,state FROM task_signals
+            """SELECT id,task_id,path,version,at,kind,occurrence,
+                (SELECT activated FROM archive_tasks a WHERE a.task_id=task_signals.task_id
+                 AND a.bot_id=task_signals.bot_id AND a.owner_id=task_signals.owner_id),state FROM task_signals
             WHERE bot_id=%s AND owner_id=%s AND at<=%s
             AND ((state='pending' AND (deferred OR at<=%s)) OR
                  (state='unknown' AND attempted_at<=%s) OR
@@ -258,7 +260,9 @@ def claim_summary(
             selected = set(ids) | tokens.keys()
             if selected:
                 reserved = db.execute(
-                    """SELECT id,task_id,path,version,at,kind,occurrence,state FROM task_signals
+                    """SELECT id,task_id,path,version,at,kind,occurrence,
+                (SELECT activated FROM archive_tasks a WHERE a.task_id=task_signals.task_id
+                 AND a.bot_id=task_signals.bot_id AND a.owner_id=task_signals.owner_id),state FROM task_signals
                     WHERE id=ANY(%s) ORDER BY at,id FOR UPDATE SKIP LOCKED""",
                     (list(selected),),
                 ).fetchall()

@@ -156,6 +156,13 @@ def occurrences(
                 unclear.append(day)
             continue
         effective = date.fromisoformat(actual[:10])
+        if task.active_from:
+            cutoff = task.active_from.astimezone(zone)
+            if isinstance(plan.due, datetime):
+                if plan.due <= cutoff:
+                    continue
+            elif plan.due and plan.due < cutoff.date():
+                continue
         status = task.status
         closed = ""
         for state in ("completed", "cancelled", "skipped"):

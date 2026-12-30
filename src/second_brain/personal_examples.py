@@ -118,10 +118,12 @@ def process(session: TaskSession) -> None:
         for choice in personal_rules.choices(db, session, config.vocabulary, docs):
             if choice.positive:
                 evidence[choice.doc.id][choice.field, choice.value] = choice.decision
+        archive = knowledge.imported(db, session)
         for identifier, digest, private, blocked in rows:
             doc = docs.get(identifier)
             if (
                 doc
+                and archive.get(identifier) != digest
                 and doc.private == private
                 and knowledge.eligible(doc)
                 and knowledge.content(doc) == digest

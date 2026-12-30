@@ -50,6 +50,7 @@ def groups(db: Connection, session: TaskSession) -> Groups:
     if not rows:
         return {}
     docs = scan(db, session).documents
+    knowledge.close_archive(db, session, docs)
     result: Groups = {}
     config = knowledge.settings(db, session)
     confirmed = {}
@@ -572,7 +573,8 @@ def apply(
             if not published(db, session, review, item.doc.id):
                 failed[identifier] = version
                 continue
-        resolve(db, session, review.key, item, "accepted")
+        corrected = knowledge.normalized(review.value) != review.key.value
+        resolve(db, session, review.key, item, "corrected" if corrected else "accepted")
         db.commit()
     changed = len(operations(db, session, review))
     view = View(

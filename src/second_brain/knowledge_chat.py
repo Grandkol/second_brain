@@ -585,8 +585,17 @@ def note_action(
         )
         title = "Разметка сохранена."
     elif command == "classify" and not uncertain:
-        knowledge.classify(db, session, doc, state, config.vocabulary)
-        title = "Классификация завершена."
+        historical = knowledge.imported(db, session).get(doc.id) == knowledge.content(
+            doc
+        )
+        knowledge.classify(
+            db, session, doc, state, config.vocabulary, propose_only=historical
+        )
+        title = (
+            "Архив не изменён. Проверьте предложения в /review."
+            if historical
+            else "Классификация завершена."
+        )
     else:
         return View(STALE)
     if uncertain:

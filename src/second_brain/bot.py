@@ -96,6 +96,7 @@ from second_brain.notifications import heading
 from second_brain.outages import delivery_status, record_restart, request_retry
 from second_brain.preferences import preferences, settings
 from second_brain.privacy import privacy_command
+from second_brain.receiver import Receiver, lease
 from second_brain.recognition import Fast
 from second_brain.reminder_rules import CATEGORIES
 from second_brain.reminders import interrupted, send_due
@@ -1973,6 +1974,14 @@ async def run_bot(
     clock: Clock = utc_now,
     provider: Provider | None = None,
 ) -> None:
+    with lease(TaskSession(database, vault, bot.id, owner_id), bot) as receiver:
+        await serve(bot, receiver, clock, provider)
+
+
+async def serve(
+    bot: Bot, receiver: Receiver, clock: Clock, provider: Provider | None
+) -> None:
+    database, vault, _, owner_id = receiver.session
     speech = configured_speech()
     provider = provider or configured_provider()
     dispatcher = create_dispatcher(
@@ -2097,15 +2106,16 @@ async def run_bot(
 
     async def receive(pending: asyncio.TaskGroup | None) -> None:
         await dispatcher.emit_startup(bot=bot, schedules_ready=schedules_ready)
-        offset = None
         while True:
             try:
                 updates = await bot.get_updates(
-                    offset=offset,
+                    offset=receiver.offset,
                     timeout=30,
                     allowed_updates=["message", "callback_query"],
                 )
                 for update in updates:
+                    if not receiver.accept(update):
+                        continue
                     if pending and update.message:
                         await register_update(pending, update)
                     elif (
@@ -2129,12 +2139,17 @@ async def run_bot(
                     elif update.message or update.callback_query:
                         await dispatcher.feed_update(bot, update)
                     # Only the next getUpdates request acknowledges this update.
-                    offset = update.update_id + 1
-            except (TelegramNetworkError, OSError):
+                    receiver.acknowledge(update.update_id)
+            except TelegramNetworkError as exc:
+                if receiver.archive and exc.method.__api_method__ == "sendMessage":
+                    receiver.acknowledge(update.update_id)
+                await asyncio.sleep(1)
+            except OSError:
                 await asyncio.sleep(1)
 
     async with bot:
         identity = await bot.me()
+        receiver.connected()
         if identity.username:
             with suppress(TelegramAPIError, OSError):
                 await register_commands(bot, owner_id)
@@ -2185,6 +2200,10 @@ def main() -> None:
     except (psycopg.Error, RegistrationError):
         raise SystemExit(
             "Проверьте сервер, TEST_DATABASE_URL и доступ к базе данных."
+        ) from None
+    except (ValueError, OSError):
+        raise SystemExit(
+            "Сверьте пару БД и Vault, журналы, маркеры приватности и допуск получателя."
         ) from None
     except Exception:  # noqa: BLE001 - prevent third-party exceptions leaking credentials
         raise SystemExit(
