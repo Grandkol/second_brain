@@ -176,6 +176,7 @@
 
 ## Проверки и эксплуатация
 
+- [Локальный осмотр архива и план импорта](docs/operations/import.md).
 - [Приёмка окружения](docs/operations/acceptance.md) и автоматические проверки [заметок](docs/operations/capture-acceptance.md) и [задач](docs/operations/tasks-acceptance.md) в WSL и GitHub Actions.
 - [Синхронизация Windows и VPS через Syncthing и Tailscale](docs/operations/vault-sync.md).
 - [Запуск, восстановление и остановка тестового стенда](docs/operations/device-acceptance.md#управление-тестовым-стендом).

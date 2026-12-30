@@ -1,0 +1,356 @@
+"""Read-only inventory of a selected archive."""
+
+import json
+import os
+import stat
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+
+from second_brain.archive_facts import Facts, estimate
+from second_brain.archive_paths import (
+    Layout,
+    canonical,
+    directory,
+    read_file,
+    redirected,
+    valid_name,
+)
+from second_brain.archive_telegram import (
+    SAVED,
+    encode,
+    media,
+    message_issue,
+    positive,
+    saved_messages,
+)
+from second_brain.search_documents import EXCLUDED
+
+SERVICE = {
+    ".obsidian",
+    ".trash",
+    ".stversions",
+    ".stfolder",
+    ".git",
+    ".second-brain-chat",
+    ".second-brain-merges",
+}
+TEMP = (
+    ".tmp",
+    ".bak",
+    ".swp",
+    ".tmp.md",
+    ".bak.md",
+    ".swp.md",
+    "~",
+    ".conflict",
+    ".backup",
+    ".sqlite",
+    ".db",
+)
+
+
+@dataclass
+class Entry:
+    source: str
+    path: str
+    target: str
+    kind: str
+    size: int = 0
+    version: str = ""
+    status: str = "ready"
+    reason: str = ""
+    action: str = "copy"
+    private: bool = False
+    index: bool = False
+    id: str = ""
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+
+    def skip(self, reason: str, status: str = "review") -> None:
+        self.reason = reason
+        self.status = status
+        self.index = False
+        self.action = "skip"
+
+
+def markdown(entry: Entry, raw: bytes, facts: Facts) -> None:
+    try:
+        body = raw.decode("utf-8-sig").replace("\r\n", "\n")
+    except UnicodeError:
+        entry.skip("encoding")
+        return
+    if "\x00" in body:
+        entry.skip("encoding")
+        return
+    fields: dict[str, Any] = {}
+    if body.startswith("---\n"):
+        try:
+            header, sep, body = body[3:].partition("\n---\n")
+            fields = YAML(typ="safe").load(header) if header.strip() else {}
+            if not sep or not isinstance(fields, dict):
+                entry.skip("invalid_yaml")
+                return
+        except (YAMLError, ValueError, TypeError, OverflowError, RecursionError):
+            entry.skip("invalid_yaml")
+            return
+    entry.private |= (
+        fields.get("private", False) is not False or fields.get("type") == "digest"
+    )
+    if "id" in fields:
+        try:
+            entry.id = str(UUID(str(fields["id"])))
+        except ValueError:
+            entry.skip("invalid_id")
+            return
+    else:
+        entry.action = "add_id"
+    if not body.strip():
+        entry.skip("empty")
+        return
+    facts.note(entry.path, fields, body)
+    entry.index = not any(
+        p.startswith(".") or p.casefold() in EXCLUDED | {"шаблоны", "templates"}
+        for p in Path(entry.path).parts
+    ) and fields.get("type", "note") in (
+        "note",
+        "task",
+        "article",
+        "bookmark",
+        "project",
+        "forward",
+        "summary",
+    )
+
+
+def inventory(root: Path, folders: list[str], facts: Facts) -> list[Entry]:
+    entries: list[Entry] = []
+
+    def walk(folder: Path, private: bool = False, problem: str = "") -> None:
+        with directory(root / folder) as fd:
+            before = os.fstat(fd)
+            names = sorted(os.listdir(fd))
+            counts = Counter(canonical(name) for name in names)
+            if counts[".private"]:
+                private = True
+                try:
+                    if counts[".private"] != 1 or ".private" not in names:
+                        raise OSError("Uncertain marker")
+                    read_file(root, folder / ".private")
+                except OSError:
+                    problem = "unsafe_marker"
+            conflicts = {
+                canonical(name).split(".sync-conflict-")[0]
+                + Path(name).suffix.casefold()
+                for name in names
+                if ".sync-conflict-" in name.casefold()
+            }
+            for name in names:
+                path = folder / name
+                key = canonical(name)
+                issue = problem
+                if not valid_name(name):
+                    issue = "invalid_name"
+                elif counts[key] > 1:
+                    issue = "collision"
+                elif key in conflicts or ".sync-conflict-" in key:
+                    issue = "conflict"
+                elif (
+                    key in SERVICE
+                    or canonical(str(path)) == "09 архив/версии"
+                    or key.startswith(("~", ".syncthing."))
+                    or key.endswith(TEMP)
+                    or key == ".stignore"
+                ):
+                    issue = "service"
+                kind = (
+                    "note"
+                    if key.endswith(".md")
+                    else "marker"
+                    if key == ".private"
+                    else "attachment"
+                )
+                row = Entry("vault", str(path), str(path), kind, private=private)
+                try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if redirected(info) or info.st_dev != os.fstat(fd).st_dev:
+                        raise OSError("Redirection")
+                    if stat.S_ISDIR(info.st_mode):
+                        folders.append(str(path))
+                        if key != ".git":
+                            walk(path, private, issue)
+                        continue
+                    row.size = info.st_size
+                    raw = read_file(root, path)
+                    row.version = sha256(raw).hexdigest()
+                    if issue:
+                        row.skip(issue, "excluded" if issue == "service" else "review")
+                    elif kind == "note":
+                        markdown(row, raw, facts)
+                except OSError:
+                    row.skip("unavailable")
+                entries.append(row)
+            with directory(root / folder) as current:
+                if (
+                    not os.path.sameopenfile(fd, current)
+                    or os.fstat(fd).st_ctime_ns != before.st_ctime_ns
+                ):
+                    raise ValueError("Source directory changed")
+
+    walk(Path())
+    ids = Counter(row.id for row in entries if row.id)
+    for row in entries:
+        if ids[row.id] > 1:
+            row.skip("duplicate_id")
+    return entries
+
+
+def messages(root: Path, chat: dict[str, Any]) -> list[Entry]:
+    entries = []
+    seen: Counter[int] = Counter()
+    for i, message in enumerate(chat["messages"]):
+        record = message if isinstance(message, dict) else {}
+        identifier = record.get("id")
+        key = f"{chat['id']}-{identifier}" if positive(identifier) else f"unknown-{i}"
+        raw = encode(message)
+        row = Entry(
+            "telegram",
+            key,
+            f"{SAVED}/{key}.md",
+            "message",
+            len(raw),
+            sha256(raw).hexdigest(),
+            action="message",
+            index=True,
+        )
+        if issue := message_issue(record):
+            row.skip(issue, "excluded" if issue == "service" else "review")
+        else:
+            row.attachments = media(root, record, key)
+        if isinstance(identifier, int) and positive(identifier):
+            seen[identifier] += 1
+            if seen[identifier] > 1:
+                row.path += f"-{seen[identifier]}"
+        entries.append(row)
+    by_target = Counter(row.target for row in entries)
+    for row in entries:
+        if by_target[row.target] > 1:
+            row.skip("duplicate_message")
+    return entries
+
+
+def inspect(layout: Layout) -> dict[str, Any]:
+    folders: list[str] = []
+    facts = Facts()
+    entries = inventory(layout.vault, folders, facts) if layout.vault else []
+    telegram: dict[str, Any] = {}
+    if layout.telegram:
+        selected = saved_messages(layout.telegram)
+        raw = encode(selected)
+        telegram = {
+            "id": selected["id"],
+            "version": sha256(raw).hexdigest(),
+            "size": len(raw),
+        }
+        by_path = {canonical(r.target): r for r in entries}
+        directories = {canonical(name) for name in folders}
+        for row in messages(layout.telegram, selected):
+            targets = [
+                row.target,
+                *[m["target"] for m in row.attachments if "target" in m],
+            ]
+            for target in targets:
+                path = Path(canonical(target))
+                if str(path) in directories:
+                    row.skip("collision")
+                for part in (path, *path.parents):
+                    if existing := by_path.get(str(part)):
+                        existing.skip("collision")
+                        row.skip("collision")
+                    if str(part / ".private") in by_path:
+                        row.private = True
+            entries.append(row)
+    report: dict[str, Any] = {
+        "plan": {
+            "telegram": telegram,
+            "roots": layout.roots(),
+            "entries": [asdict(e) for e in entries],
+            "directories": folders,
+        },
+        "totals": {},
+        "formats": {},
+        "bytes": {},
+    }
+    for source in ("vault", "telegram"):
+        if source not in layout.roots():
+            continue
+        rows = [r for r in entries if r.source == source]
+        report["totals"][source] = {
+            status: sum(r.status == status for r in rows)
+            for status in ("ready", "excluded", "review")
+        }
+        report["formats"][source] = dict(
+            Counter(Path(r.path).suffix.casefold() for r in rows)
+        )
+        report["bytes"][source] = sum(r.size for r in rows)
+    attachments = [item for row in entries for item in row.attachments]
+    report["attachments"] = {
+        "available": sum("version" in item for item in attachments)
+        + sum(r.kind == "attachment" and r.status == "ready" for r in entries),
+        "warnings": sum("warning" in item for item in attachments),
+    }
+    if telegram:
+        report["formats"]["telegram"] = {
+            ".json": 1,
+            **Counter(
+                Path(item["path"]).suffix.casefold()
+                for item in attachments
+                if "path" in item
+            ),
+        }
+        report["bytes"]["telegram"] = telegram["size"] + sum(
+            item.get("size", 0) for item in attachments
+        )
+    duplicates: dict[tuple[str, bool], list[str]] = defaultdict(list)
+    for row in entries:
+        if row.kind == "note" and row.status == "ready":
+            duplicates[(row.version, row.private)].append(row.path)
+    report.update(
+        tags=facts.tags,
+        categories=facts.categories,
+        headings=facts.headings,
+        suggestions={
+            "topics": dict(facts.words.most_common(30)),
+            "duplicates": [paths for paths in duplicates.values() if len(paths) > 1],
+        },
+        links=facts.links(
+            [row.path for row in entries if row.status != "excluded"],
+            {row.path for row in entries if row.status == "ready"},
+        ),
+        space=estimate(layout, report["plan"]["entries"], telegram.get("size", 0)),
+        fingerprint=sha256(
+            json.dumps(report["plan"], sort_keys=True).encode()
+        ).hexdigest(),
+    )
+    return report
+
+
+def changes(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
+    def versions(plan: dict[str, Any]) -> dict[str, Any]:
+        return (
+            {r["source"] + "/" + r["path"]: r for r in plan["entries"]}
+            | {"root/" + k: v for k, v in plan["roots"].items()}
+            | {"vault/" + p + "/": True for p in plan["directories"]}
+            | {"telegram/result.json": plan["telegram"]}
+        )
+
+    before = versions(old)
+    after = versions(new)
+    return sorted(
+        key for key in before.keys() | after.keys() if before.get(key) != after.get(key)
+    )
