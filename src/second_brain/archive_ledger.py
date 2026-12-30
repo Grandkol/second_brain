@@ -1,17 +1,20 @@
 """Carry only owner settings, restrictions and accounting records across databases."""
 
 import json
+import os
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from psycopg import sql
 
 from second_brain import chat_policy, graph_archive
 from second_brain.ai import AI
+from second_brain.archive_paths import write_json
 from second_brain.task_versions import Connection, TaskSession
 from second_brain.tasks import utc_now
-from second_brain.vault import private_directory, read_audio
+from second_brain.vault import private_directory, read_audio, store_audio
 
 SETTINGS = (
     "daily_digests",
@@ -35,32 +38,39 @@ def stores(session: TaskSession, *, prefix: str = "") -> tuple[Path, Path]:
     ), graph_archive.directory(session, prefix=prefix)
 
 
+def journal_record(db: Connection, session: TaskSession) -> dict[str, Any]:
+    row = db.execute(
+        """SELECT id,revision,erased FROM chat_journal
+        WHERE bot_id=%s AND owner_id=%s AND trusted""",
+        session[2:],
+    ).fetchone()
+    if not row:
+        raise ValueError("Untrusted journal")
+    return {
+        "id": str(row[0]),
+        "revision": row[1],
+        "erased": sorted(map(str, row[2])),
+        "blocked": sorted(map(str, chat_policy.roots(db, AI(session, None, utc_now)))),
+    }
+
+
 def check_journal(
     db: Connection, session: TaskSession, *, prefix: str = "", recover: bool = False
 ) -> dict[str, Any]:
     journal, _ = stores(session, prefix=prefix)
     with private_directory(journal.parent) as folder:
         item: dict[str, Any] = json.loads(read_audio(folder, journal.name))
-    row = db.execute(
-        """SELECT id,revision,erased FROM chat_journal
-        WHERE bot_id=%s AND owner_id=%s AND trusted""",
-        session[2:],
-    ).fetchone()
+    expected = journal_record(db, session)
+    if type(item["revision"]) is not int:
+        raise ValueError("Invalid revision")
     if (
         recover
-        and row
-        and item["id"] == str(row[0])
-        and type(item["revision"]) is int
-        and item["revision"] > row[1]
+        and item["id"] == expected["id"]
+        and item["revision"] > expected["revision"]
     ):
         chat_policy.recover(db, AI(session, None, utc_now))
         return check_journal(db, session)
-    if not row or item != {
-        "id": str(row[0]),
-        "revision": row[1],
-        "erased": sorted(map(str, row[2])),
-        "blocked": sorted(map(str, chat_policy.roots(db, AI(session, None, utc_now)))),
-    }:
+    if item != expected:
         raise ValueError("Check independent restrictions")
     for op, digest in db.execute(
         """SELECT operation,digest FROM graph_merges
@@ -71,8 +81,7 @@ def check_journal(
     return item
 
 
-def stamp(db: Connection, session: TaskSession, *, prefix: str = "") -> str:
-    check_journal(db, session, prefix=prefix)
+def stamp(db: Connection, session: TaskSession) -> str:
     digest = sha256()
     for name in LEDGER:
         query = sql.SQL(
@@ -84,6 +93,31 @@ def stamp(db: Connection, session: TaskSession, *, prefix: str = "") -> str:
     return digest.hexdigest()
 
 
+def journal_hash(item: dict[str, Any]) -> str:
+    return sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+
+
+def publish(db: Connection, session: TaskSession, prior: str | None) -> None:
+    """Replay only the committed handoff, even after a crash following rename."""
+    expected = journal_record(db, session)
+    journal, _ = stores(session)
+    with private_directory(journal.parent) as folder:
+        try:
+            current = journal_hash(json.loads(read_audio(folder, journal.name)))
+        except FileNotFoundError:
+            if prior is not None:
+                raise ValueError("Missing previous journal") from None
+            store_audio(folder, journal.name, json.dumps(expected).encode())
+        else:
+            if current == journal_hash(expected):
+                os.fsync(folder)
+            elif current == prior:
+                write_json(folder, journal.name, expected)
+            else:
+                raise ValueError("Unexpected journal")
+    check_journal(db, session)
+
+
 def transfer(
     previous: Connection,
     old: TaskSession,
@@ -91,7 +125,7 @@ def transfer(
     session: TaskSession,
     *,
     refresh: bool = False,
-) -> None:
+) -> str | None:
     if refresh:
         # A clean rollback leaves only the previous sender's accounting mirror.
         # Never discard a charge missing from the current authoritative ledger.
@@ -113,13 +147,23 @@ def transfer(
     ).fetchone():
         raise ValueError("No account")
     source = check_journal(previous, old, prefix="TEST_")
-    ai = AI(session, None, utc_now)
+    prior = None
     if db.execute("SELECT 1 FROM chat_journal").fetchone():
         current = check_journal(db, session)
+        prior = journal_hash(current)
         if any(not set(current[k]) <= set(source[k]) for k in ("blocked", "erased")):
             raise ValueError("Conflicting journal")
     else:
-        chat_policy.recover(db, ai)
+        journal, _ = stores(session)
+        if (
+            os.path.lexists(journal)
+            or db.execute("SELECT 1 FROM chat_turns LIMIT 1").fetchone()
+        ):
+            raise ValueError("Unpaired destination journal")
+        db.execute(
+            "INSERT INTO chat_journal(bot_id,owner_id,id) VALUES(%s,%s,%s)",
+            (*session[2:], uuid4()),
+        )
     query: sql.Composable
     insert: sql.Composable
     for name in (*SETTINGS, "ai_jobs", "ai_attempts"):
@@ -157,8 +201,7 @@ def transfer(
         with db.cursor() as cursor:
             cursor.executemany(insert, previous.execute(query, old[2:]).fetchall())
     db.execute(
-        "UPDATE chat_journal SET erased=%s::uuid[] WHERE bot_id=%s AND owner_id=%s",
+        "UPDATE chat_journal SET revision=revision+1,erased=%s::uuid[] WHERE bot_id=%s AND owner_id=%s",
         (source["erased"], *session[2:]),
     )
-    chat_policy.save(db, ai)
-    check_journal(db, session)
+    return prior

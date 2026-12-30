@@ -928,3 +928,328 @@ def test_new_switch_after_clean_return_reconciles_the_updated_stand(
     assert "Потрачено $0,10" in app.messages[-1].text
     with pytest.raises(ValueError):
         poll(app, DB, app.vault)
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_switch_survives_failure_before_destination_commit(
+    tmp_path: Path, rehearsal: Scenario, refresh: bool
+) -> None:
+    app = rehearsal
+    prepare(tmp_path, {"text": "Датчик"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    poll(app, DB, app.vault, message(8, "/note До перехода"))
+    if refresh:
+        first = connect(tmp_path)
+        step(tmp_path, "confirm", "--approve", first)
+        step(tmp_path, "rollback", "--approve", first)
+    token = step(tmp_path, "check")["approval"]
+    step(tmp_path, "confirm", "--approve", token)
+    original = psycopg.Connection.commit
+    interrupted = False
+
+    def interrupt(db: psycopg.Connection[tuple[object, ...]]) -> None:
+        nonlocal interrupted
+        if db.info.dbname == "archive_rehearsal" and db.execute(
+            "SELECT phase FROM archive_handoff"
+        ).fetchone() in (("prepared",), ("publishing",)):
+            interrupted = True
+            raise psycopg.OperationalError("Target commit lost")
+        original(db)
+
+    with patch.object(psycopg.Connection, "commit", interrupt):
+        step(tmp_path, "switch", "--approve", token, blocked=True)
+    assert interrupted
+    with psycopg.connect(DB) as old:
+        assert old.execute("SELECT enabled FROM polling").fetchone() == (True,)
+    with pytest.raises(ValueError):
+        poll(app, ARCHIVE, server(tmp_path))
+    step(tmp_path, "switch", "--approve", token)
+    assert poll(app, ARCHIVE, server(tmp_path)) == [9]
+    with pytest.raises(ValueError):
+        poll(app, DB, app.vault)
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_recover_new_database_and_disk(
+    tmp_path: Path,
+    rehearsal: Scenario,
+    archive: bool,
+    database: psycopg.Connection[tuple[object, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from second_brain import receiver
+    from second_brain.archive_registry import guard
+    from second_brain.task_versions import TaskSession
+
+    app = rehearsal
+    poll(app, DB, app.vault, message(14, "/note На стенде"))
+    source, dsn = app.vault, DB
+    if archive:
+        prepare(tmp_path, {"text": "Датчик"})
+        transfer(tmp_path)
+        paired(tmp_path)
+        connect(tmp_path)
+        source, dsn = server(tmp_path), ARCHIVE
+    poll(app, dsn, source, message(15, "/note Контрольная запись"))
+    original = TaskSession(dsn, source, app.bot.id, OWNER)
+    revision = uuid4()
+    with psycopg.connect(dsn) as db:
+        db.execute(
+            """INSERT INTO graph_preferences(bot_id,owner_id,vault,revision,enabled)
+            VALUES (%s,%s,%s,%s,false) ON CONFLICT(bot_id,owner_id,vault)
+            DO UPDATE SET revision=excluded.revision""",
+            (*original[2:], str(source), revision),
+        )
+    second = tmp_path / "restored"
+    second.mkdir()
+    target = second / source.name
+    copytree(source, target)
+    journal, merges = receiver.storage(original)[2:]
+    copytree(Path(journal).parent, second / Path(journal).parent.name)
+    if Path(merges).exists():
+        copytree(merges, second / Path(merges).name)
+    if archive:
+        copytree(guard(source), guard(target))
+    restored = DATABASE + " dbname=new_vps"
+    database.execute(
+        "CREATE DATABASE new_vps TEMPLATE "
+        + ("archive_rehearsal" if archive else "recovery")
+    )
+    try:
+        with pytest.raises(ValueError):
+            poll(app, restored, target)
+        from second_brain import recovery
+
+        monkeypatch.setenv("TEST_DATABASE_URL", dsn)
+        monkeypatch.setenv("TEST_VAULT_PATH", str(source))
+        capsys.readouterr()
+        assert recovery.main(["seal"]) == 0
+        seal = capsys.readouterr().out.split()[-1]
+        monkeypatch.setenv("TEST_DATABASE_URL", restored)
+        monkeypatch.setenv("TEST_VAULT_PATH", str(target))
+        check = ["check", "--seal", seal]
+        assert recovery.main(check) == 0
+        token = capsys.readouterr().out.split()[-1]
+        restore = ["restore", "--seal", seal, "--approve", token]
+        assert recovery.main(restore) == 2
+        restore.append("--source-offline")
+        assert recovery.main([*restore[:-2], "wrong", "--source-offline"]) == 2
+        with pytest.raises(ValueError):
+            poll(app, restored, target)
+        extra = target / "extra.bin"
+        extra.write_bytes(b"synthetic")
+        assert recovery.main(restore) == 2
+        extra.unlink()
+        with psycopg.connect(restored, autocommit=True) as db:
+            receiver.lock(db, app.bot.id)
+            assert recovery.main(restore) == 2
+        assert recovery.main(restore) == 0
+        assert poll(app, restored, target) == [16]
+        assert poll(
+            app, restored, target, message(16, "/note После восстановления")
+        ) == [16, 17]
+        with psycopg.connect(restored) as db:
+            assert db.execute(
+                "SELECT next_update,last_message FROM polling"
+            ).fetchone() == (17, 16)
+            assert db.execute(
+                "SELECT vault FROM graph_preferences WHERE revision=%s", (revision,)
+            ).fetchone() == (str(target),)
+        assert recovery.main(restore) == 2
+    finally:
+        database.execute("DROP DATABASE new_vps")
+
+
+@pytest.mark.parametrize("after_write", [False, True])
+@pytest.mark.parametrize("refresh", [False, True])
+def test_interrupted_journal_publication_is_idempotent(
+    tmp_path: Path, rehearsal: Scenario, after_write: bool, refresh: bool
+) -> None:
+    from second_brain import archive_ledger
+
+    app = rehearsal
+    prepare(tmp_path, {"text": "Датчик"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    poll(app, DB, app.vault, message(8, "/note До перехода"))
+    if refresh:
+        first = connect(tmp_path)
+        step(tmp_path, "confirm", "--approve", first)
+        step(tmp_path, "rollback", "--approve", first)
+    token = step(tmp_path, "check")["approval"]
+    step(tmp_path, "confirm", "--approve", token)
+    original = archive_ledger.publish
+
+    def fail(*args: Any) -> None:
+        if after_write:
+            original(*args)
+        raise OSError("Interrupted publication")
+
+    with patch.object(archive_ledger, "publish", fail):
+        step(tmp_path, "switch", "--approve", token, blocked=True)
+    with psycopg.connect(ARCHIVE) as db:
+        assert db.execute("SELECT phase FROM archive_handoff").fetchone() == (
+            "publishing",
+        )
+        row = db.execute("SELECT journal FROM polling").fetchone()
+        assert row
+        journal = Path(str(row[0]))
+        expected = db.execute("SELECT id, revision FROM chat_journal").fetchone()
+    with pytest.raises(ValueError):
+        poll(app, ARCHIVE, server(tmp_path))
+    assert poll(app, DB, app.vault) == [9]
+    assert journal.exists() == (after_write or refresh)
+    journal.parent.mkdir(exist_ok=True, mode=0o700)
+    prior = journal.read_bytes() if journal.exists() else None
+    journal.write_bytes(b'{"id":"other"}')
+    step(tmp_path, "switch", "--approve", token, blocked=True)
+    assert journal.read_bytes() == b'{"id":"other"}'
+    if prior:
+        journal.write_bytes(prior)
+    else:
+        journal.unlink()
+    step(tmp_path, "switch", "--approve", token)
+    with psycopg.connect(ARCHIVE) as db:
+        assert db.execute("SELECT id,revision FROM chat_journal").fetchone() == expected
+    assert poll(app, ARCHIVE, server(tmp_path)) == [9]
+    with pytest.raises(ValueError):
+        poll(app, DB, app.vault)
+
+
+@pytest.mark.parametrize("phase", ["review", "returned", "retired"])
+def test_restore_never_activates_offline_pair(
+    tmp_path: Path,
+    rehearsal: Scenario,
+    phase: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from second_brain import recovery
+
+    app = rehearsal
+    prepare(tmp_path, {"text": "Датчик"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    poll(app, DB, app.vault, message(8, "/note До перехода"))
+    if phase != "review":
+        token = connect(tmp_path)
+        if phase == "returned":
+            step(tmp_path, "confirm", "--approve", token)
+            step(tmp_path, "rollback", "--approve", token)
+    target, dsn = (app.vault, DB) if phase == "retired" else (server(tmp_path), ARCHIVE)
+    monkeypatch.setenv("TEST_DATABASE_URL", dsn)
+    monkeypatch.setenv("TEST_VAULT_PATH", str(target))
+    assert recovery.main(["seal"]) == 0
+    seal = capsys.readouterr().out.split()[-1]
+    old = target.rename(target.with_name("old-vault"))
+    copytree(old, target)
+    assert recovery.main(["check", "--seal", seal]) == 0
+    approval = capsys.readouterr().out.split()[-1]
+    assert (
+        recovery.main(
+            ["restore", "--seal", seal, "--approve", approval, "--source-offline"]
+        )
+        == 0
+    )
+    with pytest.raises(ValueError):
+        poll(app, dsn, target)
+    if phase != "retired":
+        monkeypatch.setenv("TEST_DATABASE_URL", DB)
+        monkeypatch.setenv("TEST_VAULT_PATH", str(app.vault))
+        connect(tmp_path)
+        assert poll(app, ARCHIVE, target) == [9]
+    else:
+        step(tmp_path, "confirm", "--approve", token)
+        step(tmp_path, "rollback", "--approve", token)
+        assert poll(app, DB, target) == [9]
+
+
+def test_restore_replays_newer_journal_only_with_fresh_consent(
+    tmp_path: Path,
+    rehearsal: Scenario,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from second_brain import receiver, recovery
+    from second_brain.task_versions import TaskSession
+
+    app = rehearsal
+    poll(app, DB, app.vault, message(8, "/note До восстановления"))
+    session = TaskSession(DB, app.vault, app.bot.id, OWNER)
+    journal = Path(receiver.storage(session)[2])
+    assert recovery.main(["seal"]) == 0
+    seal = capsys.readouterr().out.split()[-1]
+    old = app.vault.rename(tmp_path / "old")
+    copytree(old, app.vault)
+    check = ["check", "--seal", seal]
+    assert recovery.main(check) == 0
+    approval = capsys.readouterr().out.split()[-1]
+    restore = ["restore", "--source-offline", "--seal", seal, "--approve"]
+    saved = json.loads(journal.read_bytes())
+    journal.write_text(json.dumps(saved | {"id": str(uuid4())}))
+    assert recovery.main(check) == 2
+    journal.write_text(json.dumps(saved | {"revision": saved["revision"] - 1}))
+    assert recovery.main(check) == 2
+    blocked, erased = uuid4(), uuid4()
+    journal.write_text(
+        json.dumps(
+            saved
+            | {
+                "revision": saved["revision"] + 1,
+                "blocked": [str(blocked)],
+                "erased": [str(erased)],
+            }
+        )
+    )
+    assert recovery.main([*restore, approval]) == 2
+    assert recovery.main(check) == 0
+    updated = capsys.readouterr().out.split()[-1]
+    assert approval != updated
+    with psycopg.connect(DB, autocommit=True) as db:
+        assert not db.execute("SELECT source FROM chat_limits").fetchall()
+        db.execute("UPDATE polling SET next_update=12")
+        assert recovery.main([*restore, updated]) == 2
+        db.execute("UPDATE polling SET next_update=9")
+        assert recovery.main([*restore, updated]) == 0
+        assert db.execute("SELECT source FROM chat_limits").fetchall() == [(blocked,)]
+        assert db.execute("SELECT erased FROM chat_journal").fetchone() == ([erased],)
+    assert poll(app, DB, app.vault) == [9]
+
+
+@pytest.mark.parametrize("old_enabled", [False, True])
+def test_interrupted_return_rechecks_both_receivers(
+    tmp_path: Path, rehearsal: Scenario, old_enabled: bool
+) -> None:
+    app = rehearsal
+    prepare(tmp_path, {"text": "Датчик"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    poll(app, DB, app.vault, message(8, "/note До перехода"))
+    token = connect(tmp_path)
+    step(tmp_path, "confirm", "--approve", token)
+    commit = psycopg.Connection.commit
+    interrupted = False
+
+    def stop(db: psycopg.Connection[tuple[object, ...]]) -> None:
+        nonlocal interrupted
+        commit(db)
+        if db.info.dbname == ("recovery" if old_enabled else "archive_rehearsal") and (
+            old_enabled
+            or db.execute("SELECT phase FROM archive_handoff").fetchone()
+            == ("returning",)
+        ):
+            interrupted = True
+            raise psycopg.OperationalError("Return interrupted after commit")
+
+    with patch.object(psycopg.Connection, "commit", stop):
+        step(tmp_path, "rollback", "--approve", token, blocked=True)
+    assert interrupted
+    with pytest.raises(ValueError):
+        poll(app, ARCHIVE, server(tmp_path))
+    with psycopg.connect(DB) as db:
+        assert db.execute("SELECT enabled FROM polling").fetchone() == (old_enabled,)
+    step(tmp_path, "rollback", "--approve", token)
+    assert poll(app, DB, app.vault) == [9]
+    with pytest.raises(ValueError):
+        poll(app, ARCHIVE, server(tmp_path))
