@@ -9,9 +9,20 @@ from pathlib import Path
 from typing import Any, Never
 
 from second_brain.archive_backup import snapshot
-from second_brain.archive_copy import WorkingConflict, prepare, saved_summary
+from second_brain.archive_copy import (
+    WorkingConflict,
+    prepare,
+    read_journal,
+    saved_summary,
+)
 from second_brain.archive_inspect import changes, inspect
-from second_brain.archive_paths import Layout, directory, read_file, write_json
+from second_brain.archive_paths import (
+    Layout,
+    directory,
+    pause_file,
+    read_file,
+    write_json,
+)
 from second_brain.vault import private_directory
 
 
@@ -44,17 +55,28 @@ def run(argv: list[str] | None = None) -> int:
     layout = Layout(args.vault, args.telegram, args.report, args.target, args.backup)
     layout.validate()
     with private_directory(args.report) as folder:
-        if args.action == "stop":
-            write_json(folder, "stop.json", {})
-            print("Запрошена остановка до следующей записи.")
-            return 0
-        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.action == "resume" and "stop.json" in os.listdir(folder):
-            os.unlink("stop.json", dir_fd=folder)
-            os.fsync(folder)
+        if args.action != "stop":
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
         previous: dict[str, Any] = {}
         if "report.json" in os.listdir(folder):
             previous = json.loads(read_file(layout.report, Path("report.json")))
+        if args.action in ("stop", "resume"):
+            journal = read_journal(layout)
+            if (
+                previous["plan"]["roots"] != layout.roots()
+                or previous["fingerprint"] != journal["approved"]
+            ):
+                raise ValueError("Wrong import")
+            pause_file(
+                layout.report,
+                folder,
+                "stop.json",
+                journal["approved"],
+                stop=args.action == "stop",
+            )
+            if args.action == "stop":
+                print("Запрошена остановка до следующей записи.")
+                return 0
         independent = args.independent or []
         if args.action != "inspect":
             independent = [

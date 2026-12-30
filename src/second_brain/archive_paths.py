@@ -162,6 +162,19 @@ def read_file(root: Path, relative: Path) -> bytes:
             return raw
 
 
+def pause_file(
+    report: Path, folder: int, name: str, fingerprint: str, *, stop: bool
+) -> None:
+    from second_brain.undo import remove_note
+    from second_brain.vault import store_audio
+
+    expected = json.dumps({"plan": fingerprint, "operation": name}).encode()
+    if stop:
+        store_audio(folder, name, expected)
+    elif name in os.listdir(folder):
+        remove_note(report, Path(name), expected, f".{uuid4().hex}.tmp")
+
+
 def write_json(folder: int, name: str, report: dict[str, Any]) -> None:
     temp = uuid4().hex
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)

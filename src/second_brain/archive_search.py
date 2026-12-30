@@ -24,7 +24,7 @@ from second_brain import (
 )
 from second_brain.ai import AI
 from second_brain.archive import Parser
-from second_brain.archive_paths import directory, read_file, write_json
+from second_brain.archive_paths import directory, pause_file, read_file, write_json
 from second_brain.archive_quality import local_search, measure
 from second_brain.archive_registry import (
     MANIFEST,
@@ -160,7 +160,10 @@ def run(argv: list[str] | None) -> int:
         raise ValueError("Overlapping directories")
     with directory(report, output=True), private_directory(report) as folder:
         if args.action == "stop":
-            write_json(folder, "search-stop.json", {})
+            plan = json.loads(read_file(report, Path(MANIFEST)))
+            pause_file(
+                report, folder, "search-stop.json", plan["fingerprint"], stop=True
+            )
             print("Запрошена остановка после текущей группы.")
             return 0
         fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -203,8 +206,10 @@ def run(argv: list[str] | None) -> int:
             start = monotonic()
             previous = None
             if args.action == "resume" and "search-stop.json" in os.listdir(folder):
-                os.unlink("search-stop.json", dir_fd=folder)
-                os.fsync(folder)
+                plan = json.loads(read_file(report, Path(MANIFEST)))
+                pause_file(
+                    report, folder, "search-stop.json", plan["fingerprint"], stop=False
+                )
             while "search-stop.json" not in os.listdir(folder):
                 search_index.refresh(session, batch_size=32)
                 stats = coverage(session)

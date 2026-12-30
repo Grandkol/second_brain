@@ -333,3 +333,20 @@ def test_moved_uuid_and_occupied_name_are_reported_without_replacement(
     ]
     assert original.read_bytes() == b"manual"
     assert moved.read_bytes() == raw
+
+
+def test_stop_and_resume_never_replace_foreign_files(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "One.md").write_text("Пример")
+    folder = tmp_path / "report"
+    folder.mkdir(mode=0o700)
+    path = folder / "stop.json"
+    for registered in (False, True):
+        if registered:
+            assert run(tmp_path, "prepare", "--approve", backed_up(tmp_path)) == 0
+        path.write_bytes(b"{}")
+        for action in ("stop", "resume"):
+            assert run(tmp_path, action) != 0
+            assert path.read_bytes() == b"{}"
+        path.unlink()
