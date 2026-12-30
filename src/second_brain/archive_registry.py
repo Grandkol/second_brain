@@ -78,13 +78,31 @@ def identity(target: Path) -> str:
         return f"{info.st_dev}:{info.st_ino}"
 
 
+def registration(db: Connection, session: TaskSession) -> str:
+    """Fingerprint immutable enrollment separately from activation and access changes."""
+    row = db.execute(
+        """SELECT sample,
+          (SELECT jsonb_agg(jsonb_build_array(note_id,digest) ORDER BY note_id)
+             FROM archive_documents WHERE bot_id=a.bot_id AND owner_id=a.owner_id),
+          (SELECT jsonb_agg(jsonb_build_array(path,task_id,version) ORDER BY path)
+             FROM archive_tasks WHERE bot_id=a.bot_id AND owner_id=a.owner_id)
+        FROM archive_analysis a WHERE bot_id=%s AND owner_id=%s""",
+        session[2:],
+    ).fetchone()
+    if not row:
+        raise ValueError("Missing registration")
+    return sha256(json.dumps(row, default=str).encode()).hexdigest()
+
+
 def bound(db: Connection, session: TaskSession) -> dict[str, Any]:
     row = db.execute(
-        "SELECT manifest FROM archive_binding WHERE bot_id=%s AND owner_id=%s AND vault=%s AND folder=%s",
+        "SELECT manifest,registration FROM archive_binding WHERE bot_id=%s AND owner_id=%s AND vault=%s AND folder=%s",
         (*scope(session), identity(session.vault)),
     ).fetchone()
     if not row:
         raise ValueError("Wrong Vault")
+    if row[1] is not None and row[1] != registration(db, session):
+        raise ValueError("Incomplete registration")
     manifest: dict[str, Any] = row[0]
     return manifest
 
@@ -117,7 +135,7 @@ def bind(session: TaskSession, manifest: dict[str, Any]) -> None:
                 pass
             db.execute("""CREATE TABLE archive_binding(
                 singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
-                bot_id bigint, owner_id bigint, vault text, folder text NOT NULL, manifest jsonb NOT NULL)""")
+                bot_id bigint, owner_id bigint, vault text, folder text NOT NULL, manifest jsonb NOT NULL, registration text)""")
             db.execute(
                 "INSERT INTO archive_binding(bot_id,owner_id,vault,folder,manifest) VALUES (%s,%s,%s,%s,%s)",
                 (*scope(session), folder, Jsonb(manifest)),

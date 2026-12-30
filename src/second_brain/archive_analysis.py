@@ -91,13 +91,17 @@ def register(session: TaskSession) -> int:
     with psycopg.connect(session.database) as db:
         knowledge.lock(db, session)
         key = (*session[2:], binding(db, session))
+        registered = db.execute("SELECT to_regclass('archive_binding')").fetchone() != (
+            None,
+        )
+        if registered:
+            manifest = archive_registry.bound(db, session)
         if db.execute(
             "SELECT 1 FROM archive_analysis WHERE bot_id=%s AND owner_id=%s AND binding=%s",
             key,
         ).fetchone():
             return len(knowledge.imported(db, session))
-        if db.execute("SELECT to_regclass('archive_binding')").fetchone() != (None,):
-            manifest = archive_registry.bound(db, session)
+        if registered:
             files, _ = archive_registry.current_files(db, session, manifest)
             archive_copy.verify_files(
                 session.vault,
@@ -117,12 +121,18 @@ def register(session: TaskSession) -> int:
         include_unindexed(session.vault, docs)
         with db.cursor() as cursor:
             cursor.executemany(
-                """INSERT INTO archive_documents VALUES (%s,%s,%s,%s,%s)
-                   ON CONFLICT DO NOTHING""",
+                "INSERT INTO archive_documents VALUES (%s,%s,%s,%s,%s)",
                 [
                     (*session[2:], d.id, knowledge.content(d), d.private)
                     for d in docs.values()
                 ],
+            )
+        if registered:
+            if set(docs) != {UUID(f["id"]) for f in files if f["id"]}:
+                raise ValueError("Incomplete archive")
+            db.execute(
+                "UPDATE archive_binding SET registration=%s",
+                (archive_registry.registration(db, session),),
             )
         return len(docs)
 

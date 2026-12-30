@@ -35,7 +35,7 @@ def stores(session: TaskSession, *, prefix: str = "") -> tuple[Path, Path]:
 
 
 def check_journal(
-    db: Connection, session: TaskSession, *, prefix: str = ""
+    db: Connection, session: TaskSession, *, prefix: str = "", recover: bool = False
 ) -> dict[str, Any]:
     journal, _ = stores(session, prefix=prefix)
     with private_directory(journal.parent) as folder:
@@ -45,6 +45,15 @@ def check_journal(
         WHERE bot_id=%s AND owner_id=%s AND trusted""",
         session[2:],
     ).fetchone()
+    if (
+        recover
+        and row
+        and item["id"] == str(row[0])
+        and type(item["revision"]) is int
+        and item["revision"] > row[1]
+    ):
+        chat_policy.recover(db, AI(session, None, utc_now))
+        return check_journal(db, session)
     if not row or item != {
         "id": str(row[0]),
         "revision": row[1],

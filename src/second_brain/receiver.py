@@ -170,12 +170,14 @@ def lease(session: TaskSession, bot: Bot) -> Iterator[Receiver]:
                     != entry["result"]
                 ):
                     raise ValueError("Check privacy markers")
-            check_journal(db, session)
         pair = storage(session)
         if row and (
             row[0] != pair[0] or row[1] and row[1] != pair[1] or row[2:4] != pair[2:]
         ):
             raise ValueError("Wrong Vault")
+        if archive:
+            with db.transaction():
+                check_journal(db, session, recover=True)
         receiver = Receiver(
             db, session, row[4] if row else None, archive, row[5] if row else 0
         )

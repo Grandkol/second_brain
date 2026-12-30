@@ -597,3 +597,63 @@ def test_separate_protected_folders_and_command_after_switch(
             poll(app, ARCHIVE, new)
     finally:
         database.execute("DROP DATABASE archive_rehearsal")
+
+
+def test_incomplete_registration_blocks_archive_restart_and_reregistration(
+    tmp_path: Path, rehearsal: Scenario
+) -> None:
+    from second_brain.archive_analysis import main
+    from tests.integration.test_task_search import record
+
+    record(
+        tmp_path / "vault/old.md",
+        "Старое дело",
+        'type: task\nstatus: active\ndue: "2026-10-06T09:00"\ntimezone: Europe/Moscow\n',
+    )
+    prepare(tmp_path, {"text": "Рабочая запись"})
+    args = transfer(tmp_path)
+    paired(tmp_path)
+    poll(rehearsal, DB, rehearsal.vault, message(8, "/note До перехода"))
+    connect(tmp_path)
+    # Simulate partial restores. Assert only the owner's commands and receiver behavior.
+    with psycopg.connect(ARCHIVE, autocommit=True) as db:
+        for table in ("archive_tasks", "archive_documents"):
+            db.execute(f"CREATE TEMP TABLE saved AS TABLE {table}")
+            db.execute(f"DELETE FROM {table}")
+            with pytest.raises(ValueError):
+                poll(rehearsal, ARCHIVE, server(tmp_path), message(9, "/note Лишняя"))
+            assert main(["register", *args]) == 2
+            assert not (server(tmp_path) / "Inbox").exists()
+            db.execute(f"INSERT INTO {table} SELECT * FROM saved")
+            db.execute("DROP TABLE saved")
+    assert poll(rehearsal, ARCHIVE, server(tmp_path)) == [9]
+
+
+def test_newer_matching_chat_restrictions_replay_before_polling(
+    tmp_path: Path,
+    rehearsal: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepare(tmp_path, {"text": "План для мастерской"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    poll(rehearsal, DB, rehearsal.vault, message(8, "/note До перехода"))
+    connect(tmp_path)
+    target = server(tmp_path)
+    with psycopg.connect(ARCHIVE, autocommit=True) as db:
+        db.execute("CREATE TEMP TABLE saved AS TABLE chat_journal")
+        with monkeypatch.context() as m:
+            m.setattr("tests.integration.scenario.DB", ARCHIVE)
+            app = Scenario(target)
+            app.click(
+                app.message("Забудь всё про мастерскую", 9), "Исключить выбранные"
+            )
+            assert "План" not in app.message("/ask мастерской", 10).text
+        # Restore just the old restrictions snapshot, retaining the current file.
+        db.execute(
+            "DELETE FROM chat_limits; DELETE FROM chat_journal; INSERT INTO chat_journal TABLE saved"
+        )
+    poll(rehearsal, ARCHIVE, target, message(11, "/ask мастерской"))
+    assert "План" not in rehearsal.messages[-1].text
+    poll(rehearsal, ARCHIVE, target, message(12, "/search мастерской"))
+    assert "План" in rehearsal.messages[-1].text
