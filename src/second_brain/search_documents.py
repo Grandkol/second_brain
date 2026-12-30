@@ -217,9 +217,8 @@ def source_sections(
     yield base + start, base + len(doc.body), " › ".join(headings.values()), field
 
 
+TEMPLATES = {"шаблоны", "templates"}
 EXCLUDED = {
-    "шаблоны",
-    "templates",
     ".trash",
     ".obsidian",
     ".stfolder",
@@ -268,6 +267,30 @@ def scan(
     vault = session.vault
     if vault.resolve() != vault:
         raise OSError("Unsafe vault")
+    archive_parents: dict[UUID, set[UUID]] = {}
+    closed: set[UUID] = set()
+    archive = db.execute("SELECT to_regclass('archive_binding')").fetchone() != (None,)
+    if archive:
+        from second_brain.archive_registry import bound
+
+        manifest = bound(db, session)
+        closed = {
+            UUID(entry["id"])
+            for entry in manifest["files"]
+            if entry["id"] and entry["private"]
+        }
+        closed.update(
+            key
+            for (key,) in db.execute(
+                "SELECT note_id FROM archive_documents WHERE bot_id=%s AND owner_id=%s AND closed",
+                session[2:],
+            )
+        )
+        archive_parents = {
+            UUID(entry["id"]): {UUID(key) for key in entry["parents"]}
+            for entry in manifest["files"]
+            if entry["id"]
+        }
     documents: dict[UUID, Document] = {}
     paths: set[Path] = set()
     seen: dict[UUID, list[tuple[Path, bool]]] = {}
@@ -284,7 +307,10 @@ def scan(
     )
     for root, dirs, names in walk_active(vault):
         dirs[:] = [
-            d for d in dirs if not d.startswith(".") and d.casefold() not in EXCLUDED
+            d
+            for d in dirs
+            if d.casefold() not in EXCLUDED
+            and not (archive and (d.startswith(".") or d.casefold() in TEMPLATES))
         ]
         conflicts = {
             name.casefold().split(".sync-conflict-", 1)[0] + ".md"
@@ -310,8 +336,10 @@ def scan(
                 else:
                     fields, body = frontmatter(raw)
                 identifier = UUID(str(fields["id"]))
-                hidden = fields.get("private", False) is not False or not open_folder(
-                    vault, path.parent
+                hidden = (
+                    identifier in closed
+                    or fields.get("private", False) is not False
+                    or not open_folder(vault, path.parent)
                 )
                 copies = seen.setdefault(identifier, [])
                 copies.append(
@@ -439,7 +467,7 @@ def scan(
             # Offline metadata edits cannot turn an assistant response into owner evidence.
             doc = replace(doc, fields=doc.fields | {"chat_turn_ids": []})
         private, parents = captures.get(key, (False, []))
-        sources = set()
+        sources = set(archive_parents.get(key, ()))
         for parent in set(parents):
             ids = reply_sources(
                 db, *owner, parent, include_private=True, direct_only=True

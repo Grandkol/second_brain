@@ -386,3 +386,76 @@ def test_pause_between_batches_and_resume_without_repeating_completed_embeddings
         and not final["pending"]
     )
     assert len(set(batches)) == len(batches)
+
+
+def test_saved_replies_follow_all_album_sources_before_external_chat(
+    tmp_path: Path, model: None
+) -> None:
+    from second_brain.archive_search import main
+    from tests.integration.test_task_chat import ChatWire
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "Сад.md").write_text("Оранжерея открыта")
+    prepare(
+        tmp_path,
+        {"text": "Первая часть", "grouped_id": 321},
+        {"text": "Другая часть", "photo": "photo.jpg", "grouped_id": 321},
+        {"text": "Оранжерея тайныйответ", "reply_to_message_id": 1},
+        {"text": "Оранжерея неизвестныйответ", "reply_to_message_id": 555},
+    )
+    target = tmp_path / "target"
+    assert (
+        main(["index", "--target", str(target), "--report", str(tmp_path / "report")])
+        == 0
+    )
+    wire = ChatWire()
+    app = Scenario(target, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    part = target / "Избранное Telegram/12-2.md"
+    part.write_text(part.read_text().replace("type: note", "type: note\nprivate: true"))
+    app.message("/ask Оранжерея", 2)
+    sent = str(wire.payload())
+    assert (
+        "открыта" in sent
+        and "тайныйответ" not in sent
+        and "неизвестныйответ" not in sent
+    )
+    assert "тайныйответ" in app.message("/private Оранжерея", 3).text
+
+
+def test_removed_import_marker_cannot_open_material_in_running_chat(
+    tmp_path: Path, model: None
+) -> None:
+    from second_brain.archive_search import main
+    from tests.integration.test_task_chat import ChatWire
+
+    vault = tmp_path / "vault"
+    (vault / "Сад").mkdir(parents=True)
+    (vault / "Сад/.private").touch()
+    (vault / "Сад/Цветы.md").write_text("Оранжерея тайнаязапись")
+    prepare(tmp_path, {"text": "Оранжерея открыта"})
+    target = tmp_path / "target"
+    assert (
+        main(["index", "--target", str(target), "--report", str(tmp_path / "report")])
+        == 0
+    )
+    wire = ChatWire()
+    app = Scenario(target, provider=wire.provider())
+    app.message("/ai чат вкл", 1)
+    (target / "Сад/.private").unlink()
+    app.message("/ask Оранжерея", 2)
+    sent = str(wire.payload())
+    assert "открыта" in sent and "тайнаязапись" not in sent
+    assert "тайнаязапись" in app.message("/private Оранжерея", 3).text
+
+
+def test_unregistered_stand_keeps_search_in_templates_and_custom_hidden_folders(
+    tmp_path: Path,
+) -> None:
+    from tests.integration.test_task_search import record
+
+    for folder in ("Templates", "Шаблоны", ".custom"):
+        record(tmp_path / folder / f"{folder.strip('.')}.md", f"Реестр {folder}")
+    text = Scenario(tmp_path).message("/search Реестр", 1).text
+    assert all(name in text for name in ("Templates", "Шаблоны", "custom"))

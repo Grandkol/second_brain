@@ -338,6 +338,12 @@ def test_private_media_closes_note_and_marker_is_part_of_backup(tmp_path: Path) 
     first, second = sorted((tmp_path / "target").rglob("*.md"))
     assert "private: true" in first.read_text()
     assert "private:" not in second.read_text()
+    marker = next((tmp_path / "target").rglob("p.pdf")).parent.parent / ".private"
+    assert marker.read_bytes() == b""
+    marker.unlink()
+    assert run(tmp_path, "verify") != 0
+    marker.touch()
+    assert run(tmp_path, "verify") == 0
     (folder / ".private").unlink()
     assert run(tmp_path, "resume") != 0
     assert prepare(tmp_path) != 0

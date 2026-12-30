@@ -50,6 +50,7 @@ def export(report: Path, folder: int) -> None:
             },
             "key": sha256(key.encode()).hexdigest(),
             "index": op.get("index", False),
+            "parents": [ops["telegram/" + p]["id"] for p in op.get("parents", [])],
         }
         for key, op in ops.items()
     ]

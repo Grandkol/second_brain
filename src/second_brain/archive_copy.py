@@ -55,6 +55,8 @@ def source_bytes(layout: Layout, op: dict[str, Any]) -> bytes:
 
 
 def materialize(layout: Layout, op: dict[str, Any], export: Export | None) -> bytes:
+    if op["action"] == "protect":
+        return b""
     if op["kind"] == "message":
         assert export
         return export.render(op)
@@ -77,6 +79,15 @@ def planned(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
             continue
         key = row["source"] + "/" + row["path"]
         for item in row["attachments"]:
+            if marker := item.get("marker"):
+                rows[key + "/.private"] = {
+                    "source": "telegram",
+                    "target": marker,
+                    "kind": "marker",
+                    "action": "protect",
+                    "private": True,
+                    "id": "",
+                }
             if "version" in item:
                 rows[key + "/" + item["field"]] = {
                     **item,
@@ -226,7 +237,9 @@ def saved_summary(layout: Layout, folder: int, report: dict[str, Any]) -> None:
             counts["changed"] += 1
 
 
-def check_markers(layout: Layout, path: Path, markers: dict[Path, str]) -> None:
+def check_markers(
+    layout: Layout, path: Path, markers: dict[Path, dict[str, Any]]
+) -> None:
     for folder in path.parents:
         marker = folder / ".private"
         if marker == path:
@@ -238,7 +251,14 @@ def check_markers(layout: Layout, path: Path, markers: dict[Path, str]) -> None:
                 current = sha256(read_file(root, marker)).hexdigest()
             except FileNotFoundError:
                 current = None
-            if current != markers.get(marker):
+            planned_marker = markers.get(marker)
+            if (
+                root == layout.vault
+                and planned_marker
+                and planned_marker["source"] != "vault"
+            ):
+                planned_marker = None
+            if current != (planned_marker["result"] if planned_marker else None):
                 raise OSError("Privacy marker changed")
 
 
@@ -247,7 +267,7 @@ def publish(
     op: dict[str, Any],
     data: bytes,
     journal: dict[str, Any],
-    markers: dict[Path, str],
+    markers: dict[Path, dict[str, Any]],
     export: Export | None,
 ) -> None:
     path = Path(op["target"])
@@ -267,6 +287,8 @@ def publish(
                 if op["source"] == "telegram":
                     assert export
                     export.check(op)
+                if op["action"] == "protect":
+                    return
                 if op["kind"] != "message":
                     source_bytes(layout, op)
                 else:
@@ -419,9 +441,7 @@ def prepare(layout: Layout, folder: int, report: dict[str, Any], action: str) ->
             if complete:
                 return
             markers = {
-                Path(op["target"]): op["result"]
-                for op in ops.values()
-                if op["kind"] == "marker"
+                Path(op["target"]): op for op in ops.values() if op["kind"] == "marker"
             }
             for key, op in ops.items():
                 if "stop.json" in os.listdir(folder):

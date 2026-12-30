@@ -32,7 +32,7 @@ from second_brain.archive_telegram import (
     positive,
     saved_messages,
 )
-from second_brain.search_documents import EXCLUDED
+from second_brain.search_documents import EXCLUDED, TEMPLATES
 
 SERVICE = {
     ".obsidian",
@@ -59,6 +59,7 @@ class Entry:
     private: bool = False
     index: bool = False
     id: str = ""
+    parents: list[str] = field(default_factory=list)
     attachments: list[dict[str, Any]] = field(default_factory=list)
 
     def skip(self, reason: str, status: str = "review") -> None:
@@ -111,7 +112,7 @@ def markdown(entry: Entry, raw: bytes, facts: Facts) -> None:
         return
     facts.note(entry.path, fields, body)
     entry.index = not any(
-        p.startswith(".") or p.casefold() in EXCLUDED | {"шаблоны", "templates"}
+        p.startswith(".") or p.casefold() in EXCLUDED | TEMPLATES
         for p in Path(entry.path).parts
     ) and fields.get("type", "note") in (
         "note",
@@ -219,6 +220,9 @@ def inventory(
 def messages(root: Path, chat: dict[str, Any]) -> list[Entry]:
     entries = []
     seen: Counter[int] = Counter()
+    groups: dict[str, list[Entry]] = defaultdict(list)
+    albums: dict[str, str] = {}
+    replies: dict[str, str] = {}
     for i, message in enumerate(chat["messages"]):
         record = message if isinstance(message, dict) else {}
         identifier = record.get("id")
@@ -234,6 +238,20 @@ def messages(root: Path, chat: dict[str, Any]) -> list[Entry]:
             action="message",
             index=True,
         )
+        for name in ("album_id", "media_group_id", "grouped_id"):
+            if name in record:
+                group = record[name]
+                if type(group) not in (str, int) or not group or key in albums:
+                    row.private = True
+                else:
+                    albums[key] = str(group)
+                    groups[str(group)].append(row)
+        if "reply_to_message_id" in record:
+            reply = record["reply_to_message_id"]
+            if positive(reply):
+                replies[key] = f"{chat['id']}-{reply}"
+            else:
+                row.private = True
         if issue := message_issue(record):
             row.skip(issue, "excluded" if issue == "service" else "review")
         else:
@@ -247,6 +265,16 @@ def messages(root: Path, chat: dict[str, Any]) -> list[Entry]:
     for row in entries:
         if by_target[row.target] > 1:
             row.skip("duplicate_message")
+    ready = {row.path: row for row in entries if row.status == "ready"}
+    for key, parent in replies.items():
+        if key not in ready:
+            continue
+        row = ready[key]
+        group = groups[albums[parent]] if parent in albums else []
+        if parent not in ready or any(part.status != "ready" for part in group):
+            row.private = True
+        else:
+            row.parents = sorted(part.path for part in group) or [parent]
     return entries
 
 
@@ -274,8 +302,9 @@ def inspect(
         }
         by_path = {canonical(r.target): r for r in entries}
         directories = {canonical(name) for name in folders}
-        for row in messages(layout.telegram, selected | {"id": telegram["id"]}):
-            row.private = bool(telegram["markers"]) or any(
+        saved = messages(layout.telegram, selected | {"id": telegram["id"]})
+        for row in saved:
+            row.private |= bool(telegram["markers"]) or any(
                 item.get("markers") for item in row.attachments
             )
             targets = [
@@ -297,6 +326,17 @@ def inspect(
                 for item in row.attachments:
                     if item.get("target") == target:
                         item["private"] = private
+        ready = {r.path: r for r in saved if r.status == "ready"}
+        for row in saved:
+            if any(parent not in ready for parent in row.parents):
+                row.private = True
+                row.parents = []
+            for item in row.attachments:
+                if row.private and "target" in item and not item["private"]:
+                    marker = Path(item["target"]).parent.parent / ".private"
+                    item.update(private=True, marker=str(marker))
+                    if canonical(str(marker.parent)) in directories:
+                        row.skip("collision")
             entries.append(row)
     report: dict[str, Any] = {
         "plan": {
