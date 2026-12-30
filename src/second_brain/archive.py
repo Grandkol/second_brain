@@ -54,12 +54,21 @@ def run(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     layout = Layout(args.vault, args.telegram, args.report, args.target, args.backup)
     layout.validate()
+    if args.action != "inspect":
+        with directory(layout.report, output=True):
+            pass
     with private_directory(args.report) as folder:
         if args.action != "stop":
             fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
         previous: dict[str, Any] = {}
         if "report.json" in os.listdir(folder):
             previous = json.loads(read_file(layout.report, Path("report.json")))
+            if previous["plan"]["roots"]["report"] != str(layout.report) or previous[
+                "plan"
+            ]["roots"]["target"] != str(layout.target):
+                raise ValueError("Wrong report directory")
+        elif args.action != "inspect" or os.listdir(folder):
+            raise ValueError("Unclaimed report directory")
         if args.action in ("stop", "resume"):
             journal = read_journal(layout)
             if (

@@ -350,3 +350,19 @@ def test_stop_and_resume_never_replace_foreign_files(tmp_path: Path) -> None:
             assert run(tmp_path, action) != 0
             assert path.read_bytes() == b"{}"
         path.unlink()
+
+
+def test_unclaimed_report_path_remains_untouched_until_inspection(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    folder = tmp_path / "report"
+    for action in ("stop", "resume"):
+        assert run(tmp_path, action) != 0
+        assert not folder.exists()
+    folder.mkdir(mode=0o700)
+    existing = folder / "report.json"
+    existing.write_bytes(b"{}")
+    assert run(tmp_path, "inspect") != 0
+    assert existing.read_bytes() == b"{}"
