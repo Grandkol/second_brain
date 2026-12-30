@@ -319,6 +319,7 @@ def verify_files(
     ops: dict[str, dict[str, Any]],
     *,
     complete: bool,
+    registered: bool = False,
 ) -> None:
     facts = Facts()
     rows = [
@@ -329,6 +330,7 @@ def verify_files(
             and (
                 row.path == ".stignore"
                 or row.path.startswith((".stfolder/", ".stversions/"))
+                or (registered and row.path.startswith(".obsidian/"))
             )
         )
     ]

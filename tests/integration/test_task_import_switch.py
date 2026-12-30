@@ -657,3 +657,79 @@ def test_newer_matching_chat_restrictions_replay_before_polling(
     assert "План" not in rehearsal.messages[-1].text
     poll(rehearsal, ARCHIVE, target, message(12, "/search мастерской"))
     assert "План" in rehearsal.messages[-1].text
+
+
+def test_probe_can_be_repeated_after_an_interrupted_desktop_proof(
+    tmp_path: Path,
+    rehearsal: Scenario,
+) -> None:
+    prepare(tmp_path, {"text": "Датчик"})
+    transfer(tmp_path)
+    step(tmp_path, "probe")
+    (probe,) = server(tmp_path).glob("Проверка-*.md")
+    copy2(probe, tmp_path / "target")
+    extra = tmp_path / "target/Правка.md"
+    extra.write_text("Сохранить")
+    step(tmp_path, "proof", blocked=True)
+    assert extra.read_text() == "Сохранить"
+    extra.rename(tmp_path / "Правка.md")
+    if not (tmp_path / "target" / probe.name).exists():
+        probe.unlink()
+    paired(tmp_path)
+
+
+def test_cutover_waits_for_local_classification_before_paid_dispatch(
+    tmp_path: Path,
+    rehearsal: Scenario,
+) -> None:
+    from second_brain import knowledge
+    from second_brain.ai import AI
+    from second_brain.task_versions import TaskSession
+    from tests.integration.test_task_knowledge import enable
+    from tests.integration.test_task_knowledge_ai import SAMPLE, Classifier
+    from tests.integration.test_task_personal_rules import mark
+    from tests.integration.test_task_search import record
+    from tests.integration.test_task_search_semantic import Topics
+
+    app = rehearsal
+    wire = Classifier()
+    app.provider = wire.provider()
+    prepare(tmp_path, {"text": "Датчик"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    poll(app, DB, app.vault, message(8, "/budget"))
+    enable(app)
+    with patch("second_brain.embeddings.configured", return_value=Topics()):
+        sources = [
+            record(app.vault / f"source{i}.md", f"прогноз снега {i}") for i in range(3)
+        ]
+        app.restart()
+        for source in sources:
+            mark(source)
+        app.restart()
+        app.message("/ai разметка вкл", 10)
+        record(app.vault / "новая.md", SAMPLE)
+        session = TaskSession(DB, app.vault, app.bot.id, OWNER)
+        knowledge.process(session, AI(session, app.provider, lambda: app.now))
+    result = step(tmp_path, "check", blocked=True)
+    assert result["stand"]["operations"] == 1 and not wire.requests
+
+
+def test_digest_already_delivered_before_cutover_is_not_sent_a_second_time(
+    tmp_path: Path,
+    rehearsal: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = rehearsal
+    prepare(tmp_path, {"text": "Датчик"})
+    transfer(tmp_path)
+    paired(tmp_path)
+    poll(app, DB, app.vault, message(8, "/budget"))
+    assert len(app.tick("2026-10-06T10:00:03+03:00")) == 1
+    connect(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr("tests.integration.scenario.DB", ARCHIVE)
+        app.vault = server(tmp_path)
+        app.restart()
+        assert not app.tick("2026-10-06T10:00:45+03:00")
+        assert len(app.tick("2026-10-07T10:00+03:00")) == 1

@@ -329,6 +329,11 @@ def test_relocated_export_replay_requires_registered_history_and_matching_versio
     target = tmp_path / "target"
     assert main(["index", "--report", str(report), "--target", str(target)]) == 0
     before = {p: p.read_bytes() for p in target.rglob("*.md")}
+    settings = target / ".obsidian/workspace.json"
+    settings.parent.mkdir()
+    settings.write_text("локальные настройки")
+    assert archive.main(["verify", *replay[1:-2]]) == 0
+    assert settings.read_text() == "локальные настройки"
     with monkeypatch.context() as offline:
         offline.delenv("ARCHIVE_DATABASE_URL")
         assert archive.main(replay) != 0

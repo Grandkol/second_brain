@@ -14,6 +14,7 @@ from second_brain.tasks import utc_now
 from second_brain.vault import private_directory, read_audio
 
 SETTINGS = (
+    "daily_digests",
     "task_preferences",
     "voice_preferences",
     "reminder_preferences",

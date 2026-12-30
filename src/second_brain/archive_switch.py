@@ -44,17 +44,7 @@ def desktop(
 ) -> None:
     data = json.loads(read_file(report, Path("report.json")))
     plan = data["plan"]
-    roots = plan["roots"]
-    layout = Layout(
-        Path(roots["vault"]) if "vault" in roots else None,
-        Path(roots["telegram"]) if "telegram" in roots else None,
-        report,
-        session.vault,
-        Path(roots["backup"]),
-    )
-    if roots != layout.roots():
-        raise ValueError("Wrong desktop")
-    layout.validate()
+    layout = Layout.from_report(report, data, expected_target=session.vault)
     row = db.execute(
         """SELECT h.probe,h.sources,h.approval,b.manifest,h.baseline FROM archive_handoff h
            CROSS JOIN archive_binding b WHERE b.bot_id=%s AND b.owner_id=%s FOR UPDATE OF h""",
@@ -125,9 +115,10 @@ def stand(db: Connection, session: TaskSession, *, prefix: str = "") -> dict[str
        +(SELECT count(*) FROM note_reminders WHERE state='publishing')
        +(SELECT count(*) FROM chat_turns WHERE status='pending')
        +(SELECT count(*) FROM graph_merges WHERE state NOT IN ('installed','undone')),
-       (SELECT count(*) FROM ai_jobs WHERE state IN ('running','waiting','approval','approved','temporary','key') OR answer_hold>0),
+       (SELECT count(*) FROM ai_jobs WHERE state IN ('local','running','waiting','approval','approved','temporary','key') OR answer_hold>0),
        (SELECT coalesce(sum(actual),0) FROM ai_attempts),
-       (SELECT coalesce(sum(upper_bound),0) FROM ai_attempts WHERE actual IS NULL)
+       (SELECT coalesce(sum(upper_bound),0) FROM ai_attempts WHERE actual IS NULL),
+       (SELECT max(day)::text FROM daily_digests WHERE state='sent')
     """).fetchone()
     assert pending
     return {
@@ -143,6 +134,7 @@ def stand(db: Connection, session: TaskSession, *, prefix: str = "") -> dict[str
         "operations": pending[1],
         "spent": str(pending[2]),
         "reserved": str(pending[3]),
+        "last_digest": pending[4],
     }
 
 
@@ -169,10 +161,22 @@ def run(
             db.execute("""CREATE TABLE IF NOT EXISTS archive_handoff(
                 singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
                 probe uuid NOT NULL,sources jsonb,approval text,confirmed timestamptz,baseline jsonb)""")
-            key = uuid4()
-            db.execute("INSERT INTO archive_handoff(probe) VALUES(%s)", (key,))
-            path, raw = probe(key)
-            replace_document(target, path, None, raw)
+            db.execute(
+                "INSERT INTO archive_handoff(probe) VALUES(%s) ON CONFLICT DO NOTHING",
+                (uuid4(),),
+            )
+            db.commit()
+            current = db.execute(
+                "SELECT probe FROM archive_handoff WHERE sources IS NULL FOR UPDATE"
+            ).fetchone()
+            if not current:
+                raise ValueError("Already verified")
+            path, raw = probe(current[0])
+            try:
+                if read_file(target, path) != raw:
+                    raise ValueError("Edited probe")
+            except FileNotFoundError:
+                replace_document(target, path, None, raw)
             print("Дождитесь контрольной заметки на компьютере и выполните proof.")
             return 0
         row = db.execute("""SELECT sources,approval,confirmed>now()-interval '10 minutes',baseline

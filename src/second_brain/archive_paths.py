@@ -7,9 +7,10 @@ import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from itertools import combinations
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Self
 from unicodedata import normalize
 from uuid import uuid4
 
@@ -68,7 +69,7 @@ def directory(
                 except FileNotFoundError:
                     continue
                 if (
-                    marker == ".stfolder"
+                    marker in (".stfolder", ".obsidian")
                     and synchronized
                     and level == len(path.parts)
                     and stat.S_ISDIR(info.st_mode)
@@ -96,6 +97,28 @@ class Layout:
     def roots(self) -> dict[str, str]:
         return {key: str(path) for key, path in vars(self).items() if path is not None}
 
+    @classmethod
+    def from_report(
+        cls, report: Path, data: dict[str, Any], *, expected_target: Path | None = None
+    ) -> Self:
+        roots = data["plan"]["roots"]
+        layout = cls(
+            Path(roots["vault"]) if "vault" in roots else None,
+            Path(roots["telegram"]) if "telegram" in roots else None,
+            report,
+            Path(roots["target"]),
+            Path(roots["backup"]),
+        )
+        if (
+            roots != layout.roots()
+            or (expected_target is not None and expected_target != layout.target)
+            or sha256(json.dumps(data["plan"], sort_keys=True).encode()).hexdigest()
+            != data["fingerprint"]
+        ):
+            raise ValueError("Invalid report")
+        layout.validate()
+        return layout
+
     def validate(self) -> None:
         if not (self.vault or self.telegram):
             raise ValueError("Missing source")
@@ -118,7 +141,9 @@ class Layout:
             output = path not in (self.vault, self.telegram)
             try:
                 with directory(path, output=output, synchronized=path == self.target):
-                    if path == self.target and (path / ".stfolder").exists():
+                    if path == self.target and any(
+                        (path / name).exists() for name in (".stfolder", ".obsidian")
+                    ):
                         try:
                             journal = json.loads(
                                 read_file(self.report, Path("journal.json"))

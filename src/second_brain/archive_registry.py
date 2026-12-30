@@ -20,21 +20,7 @@ MANIFEST = "search-manifest.json"
 
 def export(report: Path, folder: int) -> None:
     data = json.loads(read_file(report, Path("report.json")))
-    roots = data["plan"]["roots"]
-    layout = Layout(
-        Path(roots["vault"]) if "vault" in roots else None,
-        Path(roots["telegram"]) if "telegram" in roots else None,
-        report,
-        Path(roots["target"]),
-        Path(roots["backup"]),
-    )
-    if (
-        roots != layout.roots()
-        or sha256(json.dumps(data["plan"], sort_keys=True).encode()).hexdigest()
-        != data["fingerprint"]
-    ):
-        raise ValueError("Invalid report")
-    layout.validate()
+    layout = Layout.from_report(report, data)
     journal = archive_copy.read_journal(layout)
     ops = archive_copy.records(layout, data, journal)
     if journal.get("identity") != archive_copy.identity(layout) or any(
@@ -124,6 +110,8 @@ def bind(session: TaskSession, manifest: dict[str, Any]) -> None:
                 "SELECT 1 FROM pg_tables WHERE schemaname=current_schema()"
             ).fetchone():
                 raise ValueError("Database is not empty")
+            if (session.vault / ".obsidian").exists():
+                raise ValueError("Unregistered Obsidian Vault")
             files = {f["key"]: f | {"state": "done"} for f in manifest["files"]}
             archive_copy.verify_files(
                 session.vault, {"links": []}, files, complete=True
@@ -208,7 +196,9 @@ def replay(
     except psycopg.Error:
         raise ValueError("Archive history unavailable") from None
     expected = {f["key"]: f | {"state": "done"} for f in files}
-    archive_copy.verify_files(layout.target, report, expected, complete=True)
+    archive_copy.verify_files(
+        layout.target, report, expected, complete=True, registered=True
+    )
     report["working"]["merged"] = merged
     if "saved" in report:
         report["saved"].update(
