@@ -32,8 +32,18 @@ from second_brain.task_versions import (
     snapshot,
 )
 from second_brain.task_write import replace_document
-from second_brain.tasks import InvalidTask
-from second_brain.vault import read_document
+from second_brain.tasks import InvalidTask, Task
+from second_brain.vault import document_directory, read_document
+
+
+def still_current(vault: Path, task: Task) -> bool:
+    """Recheck the enumerated file after acquiring the task lock."""
+    try:
+        return read_document(vault, task.path) == task.raw
+    except FileNotFoundError:
+        # A rename can wait for the next scan. A missing directory is an outage.
+        with document_directory(vault, task.path):
+            return False
 
 
 def stable(
@@ -232,6 +242,11 @@ def scan(
                     settling = True
                 if current and blocked(current, task):
                     archive(db, key, task.raw)
+                    # A Telegram writer can commit after enumeration but before this lock.
+                    # A stale scan is not evidence of an independent desktop edit.
+                    if ready and not still_current(vault, task):
+                        settling = True
+                        continue
                     if ready and (
                         not current.conflict or current.conflict.startswith("choice:")
                     ):
@@ -307,7 +322,8 @@ def scan(
                     or current.path != str(task.path)
                     or current.version != task.version
                 ):
-                    if read_document(vault, task.path) != task.raw:
+                    if not still_current(vault, task):
+                        settling = True
                         continue
                     remember(
                         db, key, task, local_edit=bool(current and current.local_edit)
